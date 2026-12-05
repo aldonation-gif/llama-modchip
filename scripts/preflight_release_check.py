@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Mandatory Release Preflight Gate for synchopate/llama-modchip.
-Blocks tagging/publishing if docs, paper/, ABI enums, rc_*.h headers, SHA-256s,
+Blocks tagging/publishing if docs, paper/, the in-repo llama.cpp/ tree, ABI enums, rc_*.h headers, SHA-256s,
 benchmark tables, platform launchers, tests, or OPSEC checks drift.
 
 Usage:
@@ -86,11 +86,18 @@ def run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> subprocess.CompletedProces
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
 
 
-def git_tracked_files() -> list[Path]:
+# the vendored engine source (ggml-org/llama.cpp + llama-modchip), skipped by the doc/OPSEC/syntax scans
+VENDORED_PREFIXES = ("llama.cpp/",)
+
+
+def git_tracked_files(include_vendored: bool = False) -> list[Path]:
     res = run_cmd(["git", "ls-files", "-z"])
     if res.returncode != 0:
         raise RuntimeError(f"git ls-files failed: {res.stderr}")
-    return [REPO_ROOT / p for p in res.stdout.split("\0") if p and (REPO_ROOT / p).exists()]
+    return [
+        REPO_ROOT / p for p in res.stdout.split("\0")
+        if p and (REPO_ROOT / p).exists() and (include_vendored or not p.startswith(VENDORED_PREFIXES))
+    ]
 
 
 def sha256_file(path: Path) -> str:
@@ -155,44 +162,31 @@ def check_version_and_build_parity(manifest: dict[str, Any], g: GateResult) -> N
         if not has_build_num:
             g.fail(f"{rel}: missing -DLLAMA_BUILD_NUMBER={build_num}")
 
-    # Check top-level patches/ ambiguity
-    top_patches = sorted((REPO_ROOT / "patches").glob("llama-modchip-v*.patch"))
-    expected_patch = REPO_ROOT / manifest["patch_file"]
-    if len(top_patches) > 1:
-        g.warn(
-            f"Multiple top-level patches in patches/: {[p.name for p in top_patches]} "
-            "(move older patches to patches/archive/)"
-        )
-    if not expected_patch.exists():
-        g.fail(f"Active patch missing: {manifest['patch_file']}")
-    else:
-        actual_sha = sha256_file(expected_patch)
-        if actual_sha != manifest["patch_sha256"]:
-            g.fail(
-                f"{manifest['patch_file']} SHA-256 mismatch: "
-                f"actual={actual_sha}, manifest={manifest['patch_sha256']}"
-            )
-        for doc in ("README.md", "RELEASE_NOTES.md", "modchip"):
-            txt = (REPO_ROOT / doc).read_text(encoding="utf-8")
-            if actual_sha not in txt:
-                g.fail(f"{doc}: missing active patch SHA-256 {actual_sha[:12]}...")
+    # The engine source lives in the repo (no patch applied at build time)
+    src_dir = REPO_ROOT / manifest["source_dir"]
+    if not (src_dir / "CMakeLists.txt").exists():
+        g.fail(f"Engine source tree missing: {manifest['source_dir']}/CMakeLists.txt")
+    stale = sorted((REPO_ROOT / "patches").glob("**/*.patch")) if (REPO_ROOT / "patches").exists() else []
+    if stale:
+        g.fail(f"Stale patch files (the engine source is in {manifest['source_dir']}/): {[p.name for p in stale]}")
 
 
 # ---------------------------------------------------------------------------
-# Gate 2: ABI Enum Extraction from Active Patch vs gguf_tensor_type.py & Docs
+# Gate 2: ABI Enum Extraction from the In-Repo ggml.h vs gguf_tensor_type.py & Docs
 # ---------------------------------------------------------------------------
 def check_abi_enums(manifest: dict[str, Any], g: GateResult) -> None:
-    patch_path = REPO_ROOT / manifest["patch_file"]
-    if not patch_path.exists():
-        g.fail(f"Cannot verify ABI enums; missing {patch_path}")
+    hdr_rel = f"{manifest['source_dir']}/ggml/include/ggml.h"
+    hdr_path = REPO_ROOT / hdr_rel
+    if not hdr_path.exists():
+        g.fail(f"Cannot verify ABI enums; missing {hdr_rel}")
         return
-    patch_txt = patch_path.read_text(encoding="utf-8", errors="replace")
+    hdr_txt = hdr_path.read_text(encoding="utf-8", errors="replace")
 
     for num_str, spec in manifest["abi_enums"].items():
         c_name = spec["c_name"]
         pat = rf"\b{re.escape(c_name)}\s*=\s*{re.escape(num_str)}\b"
-        if not re.search(pat, patch_txt):
-            g.fail(f"{manifest['patch_file']}: missing expected enum '{c_name} = {num_str}'")
+        if not re.search(pat, hdr_txt):
+            g.fail(f"{hdr_rel}: missing expected enum '{c_name} = {num_str}'")
 
     py_tool = REPO_ROOT / "scripts/gguf_tensor_type.py"
     if not py_tool.exists():
@@ -227,54 +221,27 @@ def check_abi_enums(manifest: dict[str, Any], g: GateResult) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Gate 3: speculative/cpp/rc_*.h Byte-Identity Inside Active Patch
+# Gate 3: speculative/cpp/rc_*.h Byte-Identity with the In-Repo Engine Tree
 # ---------------------------------------------------------------------------
-def extract_new_file_from_patch(patch_txt: str, target_rel: str) -> str | None:
-    header = f"+++ b/{target_rel}\n"
-    idx = patch_txt.find(header)
-    if idx == -1:
-        return None
-    rest = patch_txt[idx + len(header) :]
-    out: list[str] = []
-    in_hunk = False
-    for line in rest.splitlines(keepends=True):
-        if line.startswith("diff --git "):
-            break
-        if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if not in_hunk:
-            continue
-        if line.startswith("+"):
-            out.append(line[1:])
-        elif line.startswith(" "):
-            out.append(line[1:])
-    return "".join(out) if out else None
-
-
 def check_rc_header_sync(manifest: dict[str, Any], g: GateResult) -> None:
-    patch_path = REPO_ROOT / manifest["patch_file"]
-    if not patch_path.exists():
-        return
-    patch_txt = patch_path.read_text(encoding="utf-8", errors="replace")
+    src_dir = REPO_ROOT / manifest["source_dir"]
     for hdr in manifest.get("rc_synced_headers", []):
         if "/" in hdr:
-            patch_rel = hdr
+            engine_rel = hdr
             local_name = Path(hdr).name
         else:
-            patch_rel = f"common/{hdr}"
+            engine_rel = f"common/{hdr}"
             local_name = hdr
         local_p = REPO_ROOT / "speculative/cpp" / local_name
         if not local_p.exists():
             g.fail(f"Missing header speculative/cpp/{local_name}")
             continue
-        embedded = extract_new_file_from_patch(patch_txt, patch_rel)
-        if embedded is None:
-            g.fail(f"{manifest['patch_file']}: {patch_rel} not found as added file in patch")
+        engine_p = src_dir / engine_rel
+        if not engine_p.exists():
+            g.fail(f"{manifest['source_dir']}/{engine_rel} not found")
             continue
-        local_txt = local_p.read_text(encoding="utf-8")
-        if local_txt != embedded:
-            g.fail(f"Header drift: speculative/cpp/{local_name} != {patch_rel} inside {manifest['patch_file']}")
+        if local_p.read_bytes().replace(b"\r\n", b"\n") != engine_p.read_bytes().replace(b"\r\n", b"\n"):
+            g.fail(f"Header drift: speculative/cpp/{local_name} != {manifest['source_dir']}/{engine_rel}")
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +667,7 @@ def check_opsec(manifest: dict[str, Any], g: GateResult) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Gate 11: Remote Dual-Mirror Verification (GitHub Release + HF Mirror + SHA256SUMS + Remote Patch)
+# Gate 11: Remote Dual-Mirror Verification (GitHub Release + HF Mirror + SHA256SUMS)
 # ---------------------------------------------------------------------------
 def _extract_hex64(val: str | None) -> str | None:
     if not val:
@@ -772,10 +739,8 @@ def check_remote_mirrors(manifest: dict[str, Any], g: GateResult) -> None:
         except Exception as exc:
             g.fail(f"GitHub release asset unreachable for {artifact}: {url} ({exc})")
 
-    # 3. Verify remote GitHub Release SHA256SUMS covers every binary, tarball, and active patch with exact SHA-256
+    # 3. Verify remote GitHub Release SHA256SUMS covers every binary and tarball with exact SHA-256
     sums_url = f"{gh_base}/SHA256SUMS"
-    patch_name = Path(manifest["patch_file"]).name
-    patch_sha = manifest["patch_sha256"]
     try:
         req = urllib.request.Request(sums_url, method="GET", headers=headers)
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -790,7 +755,6 @@ def check_remote_mirrors(manifest: dict[str, Any], g: GateResult) -> None:
         expected_remote: dict[str, str] = {}
         expected_remote.update(manifest.get("artifacts", {}))
         expected_remote.update(manifest.get("github_only_artifacts", {}))
-        expected_remote[patch_name] = patch_sha
         for name, exp_sha in expected_remote.items():
             got = remote_sums.get(name)
             if got is None:
@@ -799,23 +763,6 @@ def check_remote_mirrors(manifest: dict[str, Any], g: GateResult) -> None:
                 g.fail(f"GitHub SHA256SUMS mismatch for {name}: remote={got[:12]}... vs manifest={exp_sha[:12]}...")
     except Exception as exc:
         g.fail(f"GitHub SHA256SUMS unreachable ({sums_url}): {exc}")
-
-    # 4. Download & verify live remote patch SHA-256 on BOTH GitHub Release and HF mirror
-    for label, url in (("GitHub", f"{gh_base}/{patch_name}"), ("HF", f"{hf_base}/{patch_name}")):
-        try:
-            req = urllib.request.Request(url, method="GET", headers=headers)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                if resp.status != 200:
-                    g.fail(f"{label} remote patch HTTP {resp.status}: {url}")
-                    continue
-                got_sha = hashlib.sha256(resp.read()).hexdigest()
-                if got_sha != patch_sha:
-                    g.fail(
-                        f"{label} remote {patch_name} SHA-256 drift: "
-                        f"remote={got_sha[:12]}... vs manifest={patch_sha[:12]}..."
-                    )
-        except Exception as exc:
-            g.fail(f"{label} remote patch unreachable ({url}): {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -842,9 +789,9 @@ def main() -> int:
         return 2
 
     gates: list[tuple[str, Callable[[GateResult], None]]] = [
-        ("1. Version, Commit, Build Number & Patch SHA-256", lambda g: check_version_and_build_parity(manifest, g)),
+        ("1. Version, Commit, Build Number & In-Repo Engine Source", lambda g: check_version_and_build_parity(manifest, g)),
         ("2. ABI Enum Parity (ggml.h <-> gguf_tensor_type.py <-> Active Docs)", lambda g: check_abi_enums(manifest, g)),
-        ("3. RouteCrack 2.0 Header Sync (speculative/cpp/rc_*.h <-> Patch)", lambda g: check_rc_header_sync(manifest, g)),
+        ("3. RouteCrack 2.0 Header Sync (speculative/cpp/rc_*.h <-> llama.cpp/)", lambda g: check_rc_header_sync(manifest, g)),
         ("4. Artifact SHA-256 Parity & Pinned HF MODEL_REV", lambda g: check_hashes_and_pinned_revs(manifest, g)),
         ("5. Benchmark JSON <-> Markdown Reconciliation", lambda g: check_benchmarks_vs_docs(manifest, g)),
         ("6. Technical Paper (main.tex <-> PDF <-> arxiv-submission.tar.gz)", lambda g: check_paper(manifest, g)),
@@ -854,7 +801,7 @@ def main() -> int:
         ("10. OPSEC & Proprietary Separation (Files + PDF + Figures)", lambda g: check_opsec(manifest, g)),
     ]
     if args.verify_remote:
-        gates.append(("11. Remote Dual-Mirror Sync (GitHub + HF + SHA256SUMS + Patch)", lambda g: check_remote_mirrors(manifest, g)))
+        gates.append(("11. Remote Dual-Mirror Sync (GitHub + HF + SHA256SUMS)", lambda g: check_remote_mirrors(manifest, g)))
     if not args.allow_dirty:
         gates.append(("12. Clean Git Working Tree", check_clean_git))
 

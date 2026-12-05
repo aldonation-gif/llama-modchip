@@ -31,7 +31,7 @@ set -euo pipefail
 
 # If piped via `curl ... | bash`, bootstrap the repository first and re-exec
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
-if [[ -z "$SCRIPT_SOURCE" ]] || [[ ! -f "$(dirname "$SCRIPT_SOURCE")/patches/llama-modchip-v3.3.patch" ]]; then
+if [[ -z "$SCRIPT_SOURCE" ]] || [[ ! -f "$(dirname "$SCRIPT_SOURCE")/llama.cpp/CMakeLists.txt" ]]; then
     echo "=============================================================================="
     echo " [*] Bootstrapping llama-modchip v3.3.0 repository..."
     echo "=============================================================================="
@@ -697,7 +697,7 @@ if [[ "$ENGINE_MODE_EXPLICIT" == "0" ]]; then
             echo "     Unified Qwen4 + SealKV + RouteCrack 2.0 binary serving Qwen4, Qwen3.8, DeepSeek-V4 284B, Nemotron-30B & Inkling-2-Mini"
             echo "     (static libgomp/libstdc++, GLIBC <= 2.30; zero C++ compiler required)."
             echo "  2) Compile unified v3.3.0 engine from source"
-            echo "     Applies patches/llama-modchip-v3.3.patch onto pinned llama.cpp."
+            echo "     Builds the in-repo llama.cpp/ source tree (llama.cpp b13013 + llama-modchip v3.3.0)."
             echo "------------------------------------------------------------------------------"
             printf " Select engine mode [1-2, Enter=1]: "
             read -r USER_ENGINE_CHOICE < /dev/tty || USER_ENGINE_CHOICE=""

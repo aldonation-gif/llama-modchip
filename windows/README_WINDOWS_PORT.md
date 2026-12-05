@@ -13,7 +13,7 @@ With MSYS2 MinGW-w64 UCRT64 (`gcc >= 14`), Git, CMake, and Ninja on `PATH`:
 powershell -ExecutionPolicy Bypass -File windows\build_patched_engine.ps1
 ```
 
-`build_patched_engine.ps1` clones `ggml-org/llama.cpp` at pinned commit **`017c3a785`** (`017c3a785bf2118947b3593f5f7696d4225f0306`, `b12981`), applies [`patches/llama-modchip-v3.3.patch`](../patches/llama-modchip-v3.3.patch) (including `RouteCrack 2.0` + `RouteCrack 2.0 L1 Micro-Arbiter`, Quantized Split-KV Decode, Native C++ Chained-Prefix HARP-Cache v2, `FRACTAL_64 = 44`, `VQ3_64 = 45`, `qwen4exp` AVX-512 GDN + 3D MoE `mmap` repack preservation, `deepseek4` ConeCollapse, unaligned `vmovdqu64` `.rdata` loads, Windows x64 `XMM6..XMM15` ABI safety, and `16 MB` stack size `-Wl,--stack,16777216`), and outputs static `windows\bin-modchip\llama-server.exe`, `llama-cli.exe`, and `llama-bench.exe`.
+`build_patched_engine.ps1` clones `ggml-org/llama.cpp` at pinned commit **`489b7443e`** (`489b7443e8611f256bef3bdd0d3344ec4510060d`, `b13013`), applies [`llama.cpp/`](../llama.cpp/) (including `RouteCrack 2.0` + `RouteCrack 2.0 L1 Micro-Arbiter`, Quantized Split-KV Decode, Native C++ Chained-Prefix HARP-Cache v2, `FRACTAL_64 = 44`, `VQ3_64 = 45`, `qwen4exp` AVX-512 GDN + 3D MoE `mmap` repack preservation, `deepseek4` ConeCollapse, unaligned `vmovdqu64` `.rdata` loads, Windows x64 `XMM6..XMM15` ABI safety, and `16 MB` stack size `-Wl,--stack,16777216`), and outputs static `windows\bin-modchip\llama-server.exe`, `llama-cli.exe`, and `llama-bench.exe`.
 
 ## 2. Run
 

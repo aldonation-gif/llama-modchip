@@ -2,11 +2,10 @@
   "schema_version": 1,
   "release_version": "3.3.0",
   "release_tag": "v3.3.0",
-  "patch_file": "patches/llama-modchip-v3.3.patch",
-  "patch_sha256": "792c03df9916fcd039bebbac58877e5b9a5b08f26c5599090df547c1c0356259",
+  "source_dir": "llama.cpp",
   "upstream_llama_cpp": {
-    "commit": "017c3a785",
-    "build_number": 12981
+    "commit": "489b7443e",
+    "build_number": 13013
   },
   "abi_enums": {
     "41": {

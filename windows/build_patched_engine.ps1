@@ -9,7 +9,8 @@
     [string]$SrcRoot = ""
 )
 
-# Builds the unified llama-modchip v3.3.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA).
+# Builds the llama-modchip v3.3.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA) from the in-repo llama.cpp\ tree
+# (llama.cpp b13013 @ 489b7443e + llama-modchip v3.3.0 + CPU decode/prefill optimizations).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
 #   - GGML_TYPE_Q2_0       = 42 (upstream 18 B/64 untouched)
 #   - GGML_TYPE_F8_E4M3    = 43 (upstream untouched)
@@ -22,12 +23,12 @@ $WindowsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = Split-Path -Parent $WindowsDir
 if (-not $SrcRoot) { $SrcRoot = Join-Path $RepoRoot "workspace" }
 
-$BaseCommit = "017c3a785bf2118947b3593f5f7696d4225f0306"
-$env:HF_UI_VERSION = "b12981"
-$PatchFile  = Join-Path $RepoRoot "patches\llama-modchip-v3.3.patch"
-$LlamaDir   = Join-Path $SrcRoot "llama.cpp-src"
+$BaseCommit = "489b7443e8611f256bef3bdd0d3344ec4510060d"
+$BuildNum   = "13013"
+$env:HF_UI_VERSION = "b$BuildNum"
+$LlamaDir   = Join-Path $RepoRoot "llama.cpp"
 $OutDir     = if ($Cuda) { Join-Path $WindowsDir "bin-modchip-cuda" } else { Join-Path $WindowsDir "bin-modchip" }
-$BuildDir   = if ($Cuda) { Join-Path $LlamaDir "build-cuda" } else { Join-Path $LlamaDir "build-mingw" }
+$BuildDir   = if ($Cuda) { Join-Path $SrcRoot "build-cuda" } else { Join-Path $SrcRoot "build-mingw" }
 
 function Fail([string]$Msg) { Write-Host "[!] $Msg" -ForegroundColor Red; exit 1 }
 
@@ -36,36 +37,12 @@ Write-Host "  llama-modchip v3.3.0 Unified Windows Engine Build (Qwen4 + Qwen3.8
 Write-Host ("  Target : {0} | Backend: {1}" -f $Target, $(if ($Cuda) { "CUDA sm_$Arch + CPU (MSVC)" } else { "CPU Native SIMD (MinGW-w64)" })) -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
-$git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
-if (-not $git) { Fail "git.exe not in PATH." }
-if (-not (Test-Path $PatchFile)) { Fail "Patch missing: $PatchFile" }
+if (-not (Test-Path (Join-Path $LlamaDir "CMakeLists.txt"))) { Fail "llama.cpp source tree missing: $LlamaDir" }
 
 New-Item -ItemType Directory -Path $SrcRoot -Force | Out-Null
 
-if (-not (Test-Path (Join-Path $LlamaDir ".git"))) {
-    Write-Host "[*] Cloning llama.cpp ..." -ForegroundColor Cyan
-    & $git clone --depth 1 https://github.com/ggml-org/llama.cpp $LlamaDir
-    if ($LASTEXITCODE -ne 0) { Fail "git clone failed." }
-}
 Push-Location $LlamaDir
 try {
-    $head = (& $git rev-parse HEAD).Trim()
-    if ($head -ne $BaseCommit) {
-        Write-Host "[*] Fetching pinned commit $BaseCommit ..." -ForegroundColor Cyan
-        & $git fetch --depth 1 origin $BaseCommit
-        if ($LASTEXITCODE -ne 0) { Fail "git fetch of the pinned commit failed (network?)." }
-        & $git checkout -q FETCH_HEAD
-    }
-    Write-Host "[*] Resetting working tree ..." -ForegroundColor Cyan
-    & $git checkout -q -- .
-    foreach ($f in "ggml\src\vq3_codebook.h", "common\rc_predictor.h", "common\rc_stockfish.h", "common\rc_trie_v2.h", "common\rc_arbiter_l1.h", "common\rc_routecrack2.h", "src\llama-inkling2-fused.h", "tools\server\rc_harp_radix.h") {
-        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $LlamaDir $f)
-    }
-
-    Write-Host ("[*] Applying {0} ..." -f (Split-Path -Leaf $PatchFile)) -ForegroundColor Cyan
-    & $git apply $PatchFile
-    if ($LASTEXITCODE -ne 0) { Fail "Patch does not apply. Expected llama.cpp at $BaseCommit." }
-
     if ($Clean -and (Test-Path $BuildDir)) { Remove-Item $BuildDir -Recurse -Force }
 
     $jobs = [math]::Max(1, (Get-CimInstance Win32_Processor | Select-Object -First 1).NumberOfCores)
@@ -99,9 +76,9 @@ try {
         $cmd = @"
 call "$vcvars" >nul 2>&1
 set "PATH=$cudaRoot\bin;%PATH%"
-set "HF_UI_VERSION=b12981"
+set "HF_UI_VERSION=b$BuildNum"
 cd /d "$LlamaDir"
-cmake -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=12981 -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
+cmake -S "$LlamaDir" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=13013 -DLLAMA_BUILD_COMMIT=$($BaseCommit.Substring(0, 9)) -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
 if errorlevel 1 exit /b 1
 cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench llama-perplexity llama-quantize
 "@
@@ -144,9 +121,10 @@ cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench l
             $mingwIsaArgs = @("-DGGML_NATIVE=ON")
         }
         Write-Host "[*] Configuring ..." -ForegroundColor Cyan
-        & cmake -B $BuildDir -G Ninja `
+        & cmake -S $LlamaDir -B $BuildDir -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DLLAMA_BUILD_NUMBER=12981 `
+            -DLLAMA_BUILD_NUMBER=13013 `
+            -DLLAMA_BUILD_COMMIT=$($BaseCommit.Substring(0, 9)) `
             @mingwIsaArgs `
             -DGGML_OPENMP=OFF `
             -DLLAMA_CURL=OFF `

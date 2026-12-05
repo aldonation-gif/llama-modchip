@@ -29,7 +29,7 @@ Evaluated head-to-head on 16 Zen 5 cores (`0 GPU`, `T = 0`, `192` tok/wl, unprun
 
 ### B. Operator-by-Operator Single-Token Decode Evolution (`N=1`, `4,551` Graph Nodes)
 
-Measured via `LLAMA_PROFILE_OPS` inside `ggml_graph_compute_thread` ([`patches/llama-modchip-v3.3.patch`](../patches/llama-modchip-v3.3.patch)) on an **AMD Ryzen 9 9955HX (`16C/32T Zen 5`, `0 GPUs`)**:
+Measured via `LLAMA_PROFILE_OPS` inside `ggml_graph_compute_thread` ([`llama.cpp/`](../llama.cpp/)) on an **AMD Ryzen 9 9955HX (`16C/32T Zen 5`, `0 GPUs`)**:
 
 | Operator / Subsystem (`43` Layers) | Tensor Types | Calls / Tok | `v2.3.0` Initial (`169.3 ms`) | Pre-Micro-Opt (`121.9 ms`) | **`v3.1.1` Unpruned `Top-6` (`110.3 ms`)** | **`v3.1.1` `Top-4 L2` (`98.8 ms`)** | What Was Optimized |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -147,7 +147,7 @@ For historical comparison only, `v2.5.x` shipped earlier 3-shard checkpoints usi
 # Install & SHA-256 verify the recommended v3.3.0 100%-standard-ggml DeepSeek-V4-Flash MaxQ-v4 checkpoint (57.99 GiB):
 ./install.sh --preset dsv4-maxq --yes
 
-# Or build the unified llama-modchip v3.3.0 engine from source (llama.cpp 017c3a785 + patches/llama-modchip-v3.3.patch):
+# Or build the unified llama-modchip v3.3.0 engine from source (in-repo llama.cpp/ tree, llama.cpp b13013 + llama-modchip):
 BUILD_TESTS=1 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```
 

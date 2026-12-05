@@ -2,7 +2,7 @@
 # nemotron.sh — Nemotron 3.5 Lightning 30B-A3B with the llama.cpp web chat on Fedora.
 #
 # Target: GEEKOM A8, AMD Ryzen 7 8745HS (8 Zen 4 cores with AVX-512, Radeon 780M iGPU), 64 GB DDR5.
-# Builds llama.cpp @ 017c3a7 (b12981) + patches/llama-modchip-v3.3.patch (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
+# Builds the in-repo llama.cpp/ tree (llama.cpp b13013 @ 489b744 + llama-modchip v3.3.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
 # types 44/45) and runs NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0 (or MaxQ-16GB / VQ3-64) with SPEC=routecrack2.
 #
 # Usage:
@@ -29,10 +29,10 @@
 # Extra arguments after "run" go to llama-server unchanged.
 set -euo pipefail
 
-LLAMA_TAG="b12981"
-LLAMA_COMMIT="017c3a785bf2118947b3593f5f7696d4225f0306"
+LLAMA_TAG="b13013"
+LLAMA_COMMIT="489b7443e8611f256bef3bdd0d3344ec4510060d"
 SCRIPT_DIR_FEDORA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH_V33="${SCRIPT_DIR_FEDORA}/../patches/llama-modchip-v3.3.patch"
+LLAMA_SRC="$(cd "${SCRIPT_DIR_FEDORA}/.." && pwd)/llama.cpp"
 MODEL_REPO="ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
 MODEL_REV="8cd082170ed313484be1cf44f256a5caa2cfdad3"
 MODEL_FILE="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
@@ -89,41 +89,29 @@ install_packages() {
 }
 
 build_llama() {
-    if [[ ! -d "$LLAMA_DIR/.git" ]]; then
-        mkdir -p "$NEMOTRON_HOME"
-        # Shallow fetch of exact pinned commit 017c3a7 (build 12981).
-        git init "$LLAMA_DIR"
-        git -C "$LLAMA_DIR" remote add origin https://github.com/ggml-org/llama.cpp.git
-        git -C "$LLAMA_DIR" fetch --depth=1 origin "$LLAMA_COMMIT"
-        git -C "$LLAMA_DIR" -c advice.detachedHead=false checkout FETCH_HEAD
-    fi
-    local head
-    head=$(git -C "$LLAMA_DIR" rev-parse HEAD)
-    if [[ "$head" != "$LLAMA_COMMIT" ]]; then
-        die "$LLAMA_DIR is at $head, not $LLAMA_COMMIT ($LLAMA_TAG). Delete that folder and run setup again."
-    fi
-    if [[ -x "$BIN_DIR/llama-server" && -x "$BIN_DIR/llama-bench" ]]; then
+    [[ -f "$LLAMA_SRC/CMakeLists.txt" ]] || die "llama.cpp source tree missing at $LLAMA_SRC"
+    local stamp="$LLAMA_DIR/build/.modchip_source"
+    local want
+    want="$LLAMA_COMMIT $(git -C "$LLAMA_SRC" log -1 --format=%H -- . 2>/dev/null || echo unknown)"
+    if [[ -x "$BIN_DIR/llama-server" && -x "$BIN_DIR/llama-bench" && -f "$stamp" && "$(cat "$stamp")" == "$want" ]]; then
         log "llama.cpp $LLAMA_TAG is already built"
         return
     fi
-    if [[ -f "$PATCH_V33" ]]; then
-        if git -C "$LLAMA_DIR" apply --check "$PATCH_V33" 2>/dev/null; then
-            log "applying llama-modchip-v3.3.patch (Qwen4 + SealKV + RouteCrack 2.0 + Split-KV + HARP-Cache v2)"
-            git -C "$LLAMA_DIR" apply "$PATCH_V33"
-        fi
-    fi
+    mkdir -p "$LLAMA_DIR"
     # The build downloads the web UI for its build number from Hugging Face. Set the version explicitly,
-    # so that a clone without the full history also gets the web UI that belongs to this server.
+    # so that the in-repo tree (no llama.cpp git history) also gets the web UI that belongs to this server.
     export HF_UI_VERSION="$LLAMA_TAG"
-    log "building llama.cpp $LLAMA_TAG (CPU native + Vulkan). This takes approximately 5-15 minutes."
-    cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" -G Ninja \
+    log "building llama.cpp $LLAMA_TAG + llama-modchip (CPU native + Vulkan). This takes approximately 5-15 minutes."
+    cmake -S "$LLAMA_SRC" -B "$LLAMA_DIR/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DLLAMA_BUILD_NUMBER=12981 \
+        -DLLAMA_BUILD_NUMBER=13013 \
+        -DLLAMA_BUILD_COMMIT="${LLAMA_COMMIT:0:9}" \
         -DGGML_NATIVE=ON \
         -DGGML_VULKAN=ON \
         -DLLAMA_BUILD_TESTS=OFF \
         -DLLAMA_BUILD_EXAMPLES=OFF
     cmake --build "$LLAMA_DIR/build" --target llama-server llama-bench -j "${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
+    printf '%s\n' "$want" > "$stamp"
 }
 
 fetch_model_file() {

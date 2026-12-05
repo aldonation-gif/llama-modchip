@@ -1,21 +1,13 @@
 {
-  description = "patched llama.cpp MaxQ inference engine (Qwen4-35B-A3B, SealKV, RouteCrack 2.0, Quantized Split-KV, HARP-Cache v2)";
+  description = "llama.cpp MaxQ inference engine (Qwen4-35B-A3B, SealKV, RouteCrack 2.0, Quantized Split-KV, HARP-Cache v2)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
-    # Base engine, pinned to the exact commit asserted by LLAMA_COMMIT in
-    # scripts/build_zen5_llama.sh. patches/llama-modchip-v3.3.patch applies on top.
-    llama-cpp = {
-      url = "github:ggml-org/llama.cpp/017c3a785bf2118947b3593f5f7696d4225f0306";
-      flake = false;
-    };
   };
 
   outputs = {
     self,
     nixpkgs,
-    llama-cpp,
   }: let
     systems = ["x86_64-linux" "aarch64-linux"];
 
@@ -23,7 +15,7 @@
       nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
     # TODO:keep in sync with LLAMA_BUILD_NUM in scripts/build_zen5_llama.sh.
-    buildNumber = "12981";
+    buildNumber = "13013";
 
     bf16Variants = ["cooperlake" "zen4" "sapphirerapids"];
 
@@ -49,8 +41,8 @@
           pname = "llama-modchip" + lib.optionalString (!dispatch) "-${isa}";
           version = "3.3.0";
 
-          src = llama-cpp;
-          patches = [./patches/llama-modchip-v3.3.patch];
+          # in-repo llama.cpp source tree (llama.cpp b13013 + llama-modchip v3.3.0)
+          src = ./llama.cpp;
 
           nativeBuildInputs = [cmake pkg-config];
 

@@ -7,19 +7,17 @@
 ## Gate 0 — Release Manifest & Version Freeze
 1. Create a release branch `release/vX.Y.Z` from clean `main`.
 2. Update [`release_manifest.json`](../release_manifest.json) **FIRST**:
-   - `release_version`, `release_tag`, `patch_file`, `upstream_llama_cpp.{commit,build_number}`
+   - `release_version`, `release_tag`, `source_dir`, `upstream_llama_cpp.{commit,build_number}`
    - `abi_enums` matching `ggml/include/ggml.h` (`41 = Q1_0`, `42 = Q2_0`, `43 = F8_E4M3`, `44 = FRACTAL_64`, `45 = VQ3_64`)
    - `benchmarks` JSON paths and expected rounded display metrics
 3. Confirm every HuggingFace model preset in [`install.sh`](../install.sh) pins an immutable **40-character commit SHA** (`MODEL_REV="<40-hex>"`; floating `"main"` is forbidden).
 
 ---
 
-## Gate 1 — Unified Patch, ABI Enum & Header Sync
-1. Regenerate `patches/llama-modchip-vX.Y.patch` cleanly against upstream `ggml-org/llama.cpp @ <commit>` (verify `git apply --check` passes on a clean upstream checkout).
-2. Archive superseded patches under `patches/archive/` (never leave two top-level `llama-modchip-v*.patch` files ambiguous).
-3. Verify byte-for-byte identity between `speculative/cpp/{rc_arbiter_l1.h,rc_predictor.h,rc_routecrack2.h,rc_stockfish.h,rc_trie_v2.h}` and their corresponding `common/rc_*.h` copies inside `patches/llama-modchip-vX.Y.patch`.
-4. Verify [`scripts/gguf_tensor_type.py`](../scripts/gguf_tensor_type.py) `GGML_TYPES` matches `ggml/include/ggml.h` inside the patch for **every** enum ID (`0..45+`).
-5. Compute and record `sha256sum patches/llama-modchip-vX.Y.patch` in `release_manifest.json`, `README.md`, `RELEASE_NOTES.md`, and `./modchip` (`cmd_checksums`).
+## Gate 1 — In-Repo Engine Source, ABI Enum & Header Sync
+1. The engine source is the plain-file [`llama.cpp/`](../llama.cpp/) tree (upstream `ggml-org/llama.cpp @ <commit>` with llama-modchip merged in); no patch is applied at build time. Update it by merging the new upstream commit into the engine branch and replacing the tree (`git read-tree --prefix=llama.cpp/`), then record `upstream_llama_cpp.{commit,build_number}` in `release_manifest.json` and the build scripts.
+2. Verify byte-for-byte identity between `speculative/cpp/{rc_arbiter_l1.h,rc_predictor.h,rc_routecrack2.h,rc_stockfish.h,rc_trie_v2.h}` and their `llama.cpp/common/rc_*.h` copies.
+3. Verify [`scripts/gguf_tensor_type.py`](../scripts/gguf_tensor_type.py) `GGML_TYPES` matches `llama.cpp/ggml/include/ggml.h` for **every** enum ID (`0..45+`).
 
 ---
 

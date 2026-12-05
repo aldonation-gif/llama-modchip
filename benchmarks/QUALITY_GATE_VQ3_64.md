@@ -1,6 +1,6 @@
 # `llama-modchip v3.3.0` 3-Tier Quality, Signal Precision & `RouteCrack 2.0` Parity Gate
 
-- **Release:** `v3.3.0` (Zero-Collision `ggml` ABI `41..45` · Unified `patches/llama-modchip-v3.3.patch` on `llama.cpp @ 017c3a785` / `b12981`)
+- **Release:** `v3.3.0` (Zero-Collision `ggml` ABI `41..45` · Unified `llama.cpp/` tree on `llama.cpp @ 489b7443e` / `b13013`)
 - **Target Flagship Fleet:**
   - **64 GB & 32 GB Tiers — `Qwen3.8-Flash-Next`** (`176.5B` total / `5B` active, `48` blocks: `36` Gated DeltaNet + `12` GQA + `512` routed experts + `320M`-row PLE + `blk.48` NextN MTP)
   - **64 GB Tier (`284B`) — `DeepSeek-V4-Flash-0731-MaxQ-v4`** (`284.33B` total / `13.17B` active, `43` MLA + `256+1s` MoE layers, unpruned `Top-6`, 100% donor-free standard `ggml` tensor types; requires `llama-modchip v3.1.1+` loader for `ConeCollapse` `ffn_down_exps.bias`)

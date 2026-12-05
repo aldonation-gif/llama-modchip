@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# build_zen5_llama.sh — Build Unified llama-modchip v3.3.0 Engine (Qwen4-35B-A3B + Native CPU SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2)
-# Base commit : ggml-org/llama.cpp 017c3a785bf2118947b3593f5f7696d4225f0306
-# Patch       : patches/llama-modchip-v3.3.patch
+# build_zen5_llama.sh — Build the llama-modchip v3.3.0 engine from the in-repo llama.cpp/ source tree
+# Source tree : llama.cpp/ (ggml-org/llama.cpp b13013 @ 489b7443 + llama-modchip v3.3.0 + CPU decode/prefill optimizations)
 # Architectures: Qwen4-35B-A3B & Qwen3.8-Flash-Next (qwen4exp), DeepSeek-V4 (deepseek4), Nemotron-3.5 (nemotron_h_moe), Qwen3.5-MoE, Inkling-2-Mini (inkling2)
 # Speculative  : RouteCrack 2.0 (--spec-type routecrack2: MTP / RCPredictor + Two-Zone Suffix + Stockfish-PVS + L1 Micro-Arbiter)
 # Custom Types : GGML_TYPE_FRACTAL_64 = 44 (30 B/64, CPU + Metal GPU), GGML_TYPE_VQ3_64 = 45 (24 B/64, CPU)
 #                (Upstream GGML_TYPE_Q2_0 = 42 and GGML_TYPE_F8_E4M3 = 43 remain 100% untouched)
+# Usage        : build_zen5_llama.sh [OUT_DIR]   (binaries in OUT_DIR/build/bin, default OUT_DIR = workspace/llama.cpp)
 set -euo pipefail
 
-LLAMA_DIR="${1:-./llama.cpp}"
-BUILD_DIR="${BUILD_DIR:-${LLAMA_DIR}/build}"
-LLAMA_COMMIT="017c3a785bf2118947b3593f5f7696d4225f0306"
-LLAMA_BUILD_NUM="12981"
-export HF_UI_VERSION="${HF_UI_VERSION:-b${LLAMA_BUILD_NUM}}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PATCH_FILE="${REPO_ROOT}/patches/llama-modchip-v3.3.patch"
+LLAMA_SRC="${LLAMA_SRC:-${REPO_ROOT}/llama.cpp}"
+LLAMA_OUT="${1:-${REPO_ROOT}/workspace/llama.cpp}"
+BUILD_DIR="${BUILD_DIR:-${LLAMA_OUT}/build}"
+LLAMA_COMMIT="489b7443e8611f256bef3bdd0d3344ec4510060d"
+LLAMA_BUILD_NUM="13013"
+export HF_UI_VERSION="${HF_UI_VERSION:-b${LLAMA_BUILD_NUM}}"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
@@ -26,64 +26,11 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
     fi
 fi
 
-if [[ ! -f "$PATCH_FILE" ]]; then
-    echo "[!] ERROR: Unified patch missing at $PATCH_FILE" >&2
+if [[ ! -f "$LLAMA_SRC/CMakeLists.txt" ]]; then
+    echo "[!] ERROR: llama.cpp source tree missing at $LLAMA_SRC" >&2
     exit 1
 fi
-
-reset_tree() {
-    git -C "$LLAMA_DIR" checkout HEAD -- .
-    rm -f \
-        "$LLAMA_DIR/ggml/src/vq3_codebook.h" \
-        "$LLAMA_DIR/common/rc_predictor.h" \
-        "$LLAMA_DIR/common/rc_stockfish.h" \
-        "$LLAMA_DIR/common/rc_trie_v2.h" \
-        "$LLAMA_DIR/common/rc_arbiter_l1.h" \
-        "$LLAMA_DIR/common/rc_routecrack2.h" \
-        "$LLAMA_DIR/src/llama-inkling2-fused.h" \
-        "$LLAMA_DIR/src/llama-sealkv.h" \
-        "$LLAMA_DIR/tools/server/rc_harp_radix.h"
-    while read -r created_file; do
-        [[ -n "$created_file" ]] && rm -f "$LLAMA_DIR/$created_file"
-    done < <(git -C "$REPO_ROOT" apply --summary "$PATCH_FILE" 2>/dev/null | awk '/create mode/{print $4}')
-}
-
-if [[ ! -d "$LLAMA_DIR" ]]; then
-    echo "[*] Cloning llama.cpp into $LLAMA_DIR..."
-    git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
-    git -C "$LLAMA_DIR" checkout "$LLAMA_COMMIT"
-else
-    CUR_COMMIT="$(git -C "$LLAMA_DIR" rev-parse HEAD 2>/dev/null || true)"
-    if [[ "$CUR_COMMIT" != "$LLAMA_COMMIT" ]]; then
-        echo "[*] Existing $LLAMA_DIR is at ${CUR_COMMIT:-unknown}; checking out pinned commit $LLAMA_COMMIT..."
-        reset_tree || true
-        git -C "$LLAMA_DIR" fetch --depth=1 origin "$LLAMA_COMMIT"
-        git -C "$LLAMA_DIR" checkout "$LLAMA_COMMIT"
-    fi
-fi
-
-if [[ "${RESET_LLAMA_TREE:-0}" == "1" ]]; then
-    echo "[*] RESET_LLAMA_TREE=1: resetting $LLAMA_DIR working tree to clean $LLAMA_COMMIT..."
-    reset_tree
-fi
-
-echo "[*] Applying unified llama-modchip v3.3 patch ($(basename "$PATCH_FILE"))..."
-if git -C "$LLAMA_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
-    echo "[i] llama-modchip-v3.3.patch already applied cleanly in $LLAMA_DIR."
-elif git -C "$LLAMA_DIR" apply --check "$PATCH_FILE" 2>/dev/null; then
-    git -C "$LLAMA_DIR" apply "$PATCH_FILE"
-    echo "[+] llama-modchip-v3.3.patch applied cleanly."
-else
-    echo "[*] Resetting $LLAMA_DIR working tree to clean $LLAMA_COMMIT before applying llama-modchip-v3.3.patch..."
-    reset_tree
-    if git -C "$LLAMA_DIR" apply --check "$PATCH_FILE"; then
-        git -C "$LLAMA_DIR" apply "$PATCH_FILE"
-        echo "[+] llama-modchip-v3.3.patch applied cleanly."
-    else
-        echo "[!] ERROR: Failed to apply $PATCH_FILE onto $LLAMA_DIR (expected commit $LLAMA_COMMIT)." >&2
-        exit 1
-    fi
-fi
+echo "[*] Building from $LLAMA_SRC (llama.cpp b${LLAMA_BUILD_NUM} @ ${LLAMA_COMMIT:0:9} + llama-modchip v3.3.0) into $BUILD_DIR"
 
 SHARED_LIBS_DEFAULT="ON"
 if [[ "${PORTABLE_STATIC:-0}" == "1" ]]; then
@@ -216,9 +163,10 @@ if [[ "${BUILD_TESTS:-0}" == "1" ]]; then
 fi
 
 echo "[*] Configuring CMake build in ${BUILD_DIR}..."
-cmake -S "$LLAMA_DIR" -B "$BUILD_DIR" \
+cmake -S "$LLAMA_SRC" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_NUMBER="${LLAMA_BUILD_NUM}" \
+    -DLLAMA_BUILD_COMMIT="${LLAMA_COMMIT:0:9}" \
     "${CMAKE_ISA_ARGS[@]}"
 
 echo "[*] Building ${BUILD_TARGETS[*]} with ${NPROC} threads..."
