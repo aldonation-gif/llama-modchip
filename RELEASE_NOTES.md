@@ -18,6 +18,12 @@
    - **MTP / sampling / server:** draft head on a 98,304-token vocabulary (draft only, the verify uses the full head), deferred MTP catch-up, top-k straight from the logits, token probabilities without 248k serial `expf`, no sampler clone per verify, radix `ARGSORT`, `ROPE` cache over the rotated dims only, `SET_ROWS` split for few rows.
    - **Windows I/O:** asynchronous and mapped PLE gather with a persistent worker and next-ubatch prefetch.
 4. **Validation:** every bit-identical optimization gives the same output with its switch on and off (greedy text, top-5 logprobs with and without MTP, perplexity `3.9900` on 8 chunks of 512); `test-llama-archs` 162/162; graph-level differential tests of the new GDN and conv fusions (864 + 90 cases, 1/4/10 threads). Not bit-identical by design: the K-quant panels and the small-batch FlashAttention (perplexity `3.9900` vs `3.9526` for plain v3.3 on the same chunks). No AVX-512 instruction in the AVX2 builds (`0 %zmm`).
+5. **Measured** (Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`, `-t 10`, FA on, KV `q8_0`; persistent `llama-server`, 295-token prompt + 128 generated, builds interleaved; medians):
+
+   | Build | Decode, MTP `n_max 2` | Decode, no MTP | Prefill (server) | `pp512` | `tg64` |
+   |---|---|---|---|---|---|
+   | `llama-modchip v3.3.0` on `llama.cpp @ 4066b9d4`, without these optimizations | `7.71 t/s` | `6.97 t/s` | `20.2 t/s` | `23.1 t/s` | `7.10 t/s` |
+   | **This tree** | **`13.50 t/s`** (`+75%`) | **`9.11 t/s`** (`+31%`) | **`59.2 t/s`** (`x2.9`) | **`60.4 t/s`** (`x2.6`) | **`9.38 t/s`** |
 
 ---
 
