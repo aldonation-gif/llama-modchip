@@ -357,18 +357,21 @@ struct ConvParams {
     int64_t n_seqs;
     int     has_dynamic;
     float   inv_sqrt;
+    int     cur_taps; // taps read from the rows of cur, x holds the past columns and a tail (see conv_cur_taps_ok)
 };
 
-inline void * intern_conv_params(int64_t n_conv, int64_t n_seq_tokens, int64_t n_seqs, int has_dynamic, float inv_sqrt) {
+inline void * intern_conv_params(int64_t n_conv, int64_t n_seq_tokens, int64_t n_seqs, int has_dynamic, float inv_sqrt,
+                                 int cur_taps = 0) {
     static std::mutex mtx;
     static std::deque<ConvParams> slots;
-    const ConvParams cand{ n_conv, n_seq_tokens, n_seqs, has_dynamic, inv_sqrt };
+    const ConvParams cand{ n_conv, n_seq_tokens, n_seqs, has_dynamic, inv_sqrt, cur_taps };
     return intern_append_only(mtx, slots, cand, [](const ConvParams & a, const ConvParams & b) {
         return a.n_conv == b.n_conv &&
                a.n_seq_tokens == b.n_seq_tokens &&
                a.n_seqs == b.n_seqs &&
                a.has_dynamic == b.has_dynamic &&
-               a.inv_sqrt == b.inv_sqrt;
+               a.inv_sqrt == b.inv_sqrt &&
+               a.cur_taps == b.cur_taps;
     });
 }
 
@@ -942,14 +945,25 @@ MODCHIP_AVX2_INLINE float hmax256_ps(__m256 v) {
     return _mm_cvtss_f32(m);
 }
 
-MODCHIP_AVX2_INLINE __m256 fast_exp_ps_avx2(__m256 x) {
-    const __m256 m_nan        = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+// modchip: fast_tanh_ps_avx2 returns the series alone when all 8 lanes are below 0.125 (no NaN then), skipping the exp
+// and the division; the blend would pick the series in every lane, so the values do not change.
+// MODCHIP_INK2_TANH_SERIES=0 off; unset or 1: on for hosts without AVX-512; 2: everywhere.
+inline bool tanh_series_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_TANH_SERIES");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
+// modchip: exp for x <= 0 (the only use: fast_tanh_ps_avx2 and fast_sigmoid_ps_avx2, with -2|x| and -|x|). There the
+// clamp at 88, the overflow to inf and the NaN pass-through of the general version never change a lane the callers keep
+// (they put x back in the NaN lanes), so they are left out; checked bit for bit on all 2^32 inputs of both callers.
+MODCHIP_AVX2_INLINE __m256 fast_exp_nonpos_ps_avx2(__m256 x) {
     const __m256 lo           = _mm256_set1_ps(-87.0f);
-    const __m256 hi           = _mm256_set1_ps(88.0f);
-    const __m256 ovf          = _mm256_set1_ps(88.7228f);
     const __m256 mask_nonzero = _mm256_cmp_ps(x, lo, _CMP_GT_OQ);
-    const __m256 mask_inf     = _mm256_cmp_ps(x, ovf, _CMP_GT_OQ);
-    const __m256 xc           = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    const __m256 xc           = _mm256_max_ps(x, lo);
 
     const __m256 log2e  = _mm256_set1_ps(1.44269504088896341f);
     const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
@@ -969,9 +983,7 @@ MODCHIP_AVX2_INLINE __m256 fast_exp_ps_avx2(__m256 x) {
 
     const __m256i k = _mm256_cvtps_epi32(fx);
     const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23));
-    const __m256 prod  = _mm256_and_ps(_mm256_mul_ps(p, pow2k), mask_nonzero);
-    const __m256 res   = _mm256_blendv_ps(prod, _mm256_set1_ps(INFINITY), mask_inf);
-    return _mm256_blendv_ps(res, x, m_nan);
+    return _mm256_and_ps(_mm256_mul_ps(p, pow2k), mask_nonzero);
 }
 
 MODCHIP_AVX2_INLINE __m256 fast_tanh_ps_avx2(__m256 x) {
@@ -985,8 +997,11 @@ MODCHIP_AVX2_INLINE __m256 fast_tanh_ps_avx2(__m256 x) {
     __m256 ts = _mm256_fmadd_ps(x2, _mm256_set1_ps(-17.0f / 315.0f), _mm256_set1_ps(2.0f / 15.0f));
     ts = _mm256_fmadd_ps(x2, ts, _mm256_set1_ps(-1.0f / 3.0f));
     ts = _mm256_fmadd_ps(_mm256_mul_ps(x, x2), ts, x);
+    if (tanh_series_enabled() && _mm256_movemask_ps(m_small) == 0xFF) {
+        return ts;
+    }
 
-    const __m256 e   = fast_exp_ps_avx2(_mm256_mul_ps(_mm256_set1_ps(-2.0f), ax));
+    const __m256 e   = fast_exp_nonpos_ps_avx2(_mm256_mul_ps(_mm256_set1_ps(-2.0f), ax));
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 tb  = _mm256_or_ps(_mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e)), sign);
 
@@ -998,7 +1013,7 @@ MODCHIP_AVX2_INLINE __m256 fast_sigmoid_ps_avx2(__m256 x) {
     const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x80000000));
     const __m256 ax        = _mm256_andnot_ps(sign_mask, x);
     const __m256 m_neg     = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
-    const __m256 e         = fast_exp_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), ax));
+    const __m256 e         = fast_exp_nonpos_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), ax));
     const __m256 one       = _mm256_set1_ps(1.0f);
     const __m256 inv       = _mm256_div_ps(one, _mm256_add_ps(one, e));
     const __m256 res       = _mm256_blendv_ps(inv, _mm256_mul_ps(e, inv), m_neg);
@@ -1788,8 +1803,109 @@ MODCHIP_AVX2_FN inline void fused_convolve_avx2_rows(
     }
 }
 
+// modchip: 8 channels of the 4-tap conv: (cur + ((x0*w0 + x1*w1) + (x2*w2 + x3*w3))) * inv, each product rounded, the
+// order of the hadd path above
+MODCHIP_AVX2_INLINE __m256 conv4_taps8_avx2(__m256 x0, __m256 x1, __m256 x2, __m256 x3,
+                                            __m256 w0, __m256 w1, __m256 w2, __m256 w3, __m256 vc, __m256 vinv) {
+    __m256 p0 = _mm256_mul_ps(x0, w0);
+    __m256 p1 = _mm256_mul_ps(x1, w1);
+    __m256 p2 = _mm256_mul_ps(x2, w2);
+    __m256 p3 = _mm256_mul_ps(x3, w3);
+    __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3)); // no FMA contraction
+    return _mm256_mul_ps(_mm256_add_ps(vc, _mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3))), vinv);
+}
+
+// one token: tap k of channel c is xr[k][c], wt the taps transposed ([4][C]); DYN adds the tap d[3 - k] of the head
+// (hd channels) to w[k], as wd_rev above
+template <bool DYN>
+MODCHIP_AVX2_INLINE void conv4_cur_row_avx2(const float * const * xr, const float * wt, int64_t C, int64_t hd,
+                                            const float * dyn, const float * cr, float * y, __m256 vinv) {
+    for (int64_t c0 = 0; c0 < C; c0 += hd) {
+        __m256 d0 = _mm256_setzero_ps(), d1 = d0, d2 = d0, d3 = d0;
+        if (DYN) {
+            const float * dh = dyn + (c0 / hd) * 4;
+            d0 = _mm256_set1_ps(dh[3]);
+            d1 = _mm256_set1_ps(dh[2]);
+            d2 = _mm256_set1_ps(dh[1]);
+            d3 = _mm256_set1_ps(dh[0]);
+        }
+        for (int64_t c = c0; c < c0 + hd; c += 8) {
+            __m256 w0 = _mm256_loadu_ps(wt + c);
+            __m256 w1 = _mm256_loadu_ps(wt + C + c);
+            __m256 w2 = _mm256_loadu_ps(wt + 2*C + c);
+            __m256 w3 = _mm256_loadu_ps(wt + 3*C + c);
+            if (DYN) {
+                w0 = _mm256_add_ps(w0, d0);
+                w1 = _mm256_add_ps(w1, d1);
+                w2 = _mm256_add_ps(w2, d2);
+                w3 = _mm256_add_ps(w3, d3);
+            }
+            _mm256_storeu_ps(y + c, conv4_taps8_avx2(_mm256_loadu_ps(xr[0] + c), _mm256_loadu_ps(xr[1] + c),
+                                                     _mm256_loadu_ps(xr[2] + c), _mm256_loadu_ps(xr[3] + c),
+                                                     w0, w1, w2, w3, _mm256_loadu_ps(cr + c), vinv));
+        }
+    }
+}
+
+// modchip: the conv of tokens q0..q1 with the taps read from cur: token it of a sequence reads the rows it-3..it, or
+// for it < 3 the past columns of x (gathered into past, 3 rows of C). Same values as fused_convolve_avx2_rows.
+MODCHIP_AVX2_FN inline void fused_convolve_cur_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1, const ConvParams & p, const float * wt, float * past) {
+    const struct ggml_tensor * cur     = dst->src[0];
+    const struct ggml_tensor * x       = dst->src[1];
+    const struct ggml_tensor * dynamic = p.has_dynamic ? dst->src[3] : nullptr;
+    const int64_t C   = dst->ne[0];
+    const int64_t nst = p.n_seq_tokens;
+    const int64_t hd  = dynamic ? C / (dynamic->ne[0] / 4) : C;
+    const __m256 vinv = _mm256_set1_ps(p.inv_sqrt);
+    for (int64_t tok = q0; tok < q1; ++tok) {
+        const int64_t it = tok % nst;
+        const float * xr[4];
+        for (int k = 0; k < 4; ++k) {
+            if (it + k >= 3) {
+                xr[k] = (const float *) ((const char *) cur->data + (tok + k - 3)*cur->nb[1]);
+            } else {
+                const char * xs = (const char *) x->data + (tok / nst)*x->nb[2] + (it + k)*x->nb[0];
+                float * row = past + k*C;
+                for (int64_t c = 0; c < C; ++c) {
+                    row[c] = *(const float *) (xs + c*x->nb[1]);
+                }
+                xr[k] = row;
+            }
+        }
+        const float * cr = (const float *) ((const char *) cur->data + tok*cur->nb[1]);
+        float       * y  = (float *) ((char *) dst->data + tok*dst->nb[1]);
+        if (dynamic) {
+            conv4_cur_row_avx2<true>(xr, wt, C, hd, (const float *) ((const char *) dynamic->data + tok*dynamic->nb[1]),
+                                     cr, y, vinv);
+        } else {
+            conv4_cur_row_avx2<false>(xr, wt, C, C, nullptr, cr, y, vinv);
+        }
+    }
+}
+
 inline void fused_convolve_avx2(
         struct ggml_tensor * dst, int ith, int nth, const ConvParams & p) {
+    if (p.cur_taps) {
+        // per thread: the taps transposed [4][C], then 3 rows for the past taps
+        static thread_local std::vector<float> tl_buf;
+        const struct ggml_tensor * w = dst->src[2];
+        const int64_t C = dst->ne[0];
+        if (tl_buf.size() < (size_t) (7*C)) {
+            tl_buf.resize(7*C);
+        }
+        float * wt = tl_buf.data();
+        for (int64_t c = 0; c < C; ++c) {
+            const float * wc = (const float *) ((const char *) w->data + c*w->nb[1]);
+            for (int k = 0; k < 4; ++k) {
+                wt[k*C + c] = wc[k];
+            }
+        }
+        dyn_rows_run(dst, ith, nth, dst->ne[1], [&](int64_t q0, int64_t q1) {
+            fused_convolve_cur_avx2_rows(dst, q0, q1, p, wt, wt + 4*C);
+        });
+        return;
+    }
     dyn_rows_run(dst, ith, nth, dst->ne[1], [&](int64_t q0, int64_t q1) {
         fused_convolve_avx2_rows(dst, q0, q1, p);
     });
@@ -1799,11 +1915,12 @@ inline void fused_convolve_avx2(
 inline void fused_convolve_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     const ConvParams p = *static_cast<const ConvParams *>(userdata);
 #if MODCHIP_INK2_HAS_AVX2_TARGET
-    if (!has_avx512f() && has_avx2_fma()) {
+    if (p.cur_taps || (!has_avx512f() && has_avx2_fma())) {
         fused_convolve_avx2(dst, ith, nth, p);
         return;
     }
 #endif
+    GGML_ASSERT(!p.cur_taps);
     const struct ggml_tensor * cur     = dst->src[0];
     const struct ggml_tensor * x       = dst->src[1];
     const struct ggml_tensor * weight  = dst->src[2];
@@ -3132,15 +3249,29 @@ struct MoeTopkPackParams {
     int   norm_w;
     float norm_eps;
     float w_scale;
+    int   in_probs; // src[0] holds the probabilities (fused_moe_router_probs_f32_n1_op), not the logits
 };
 
-inline void * intern_moe_topk_pack_params(int k_used, int norm_w, float norm_eps, float w_scale) {
+inline void * intern_moe_topk_pack_params(int k_used, int norm_w, float norm_eps, float w_scale, int in_probs = 0) {
     static std::mutex mtx;
     static std::deque<MoeTopkPackParams> slots;
-    const MoeTopkPackParams cand{ k_used, norm_w, norm_eps, w_scale };
+    const MoeTopkPackParams cand{ k_used, norm_w, norm_eps, w_scale, in_probs };
     return intern_append_only(mtx, slots, cand, [](const MoeTopkPackParams & a, const MoeTopkPackParams & b) {
-        return a.k_used == b.k_used && a.norm_w == b.norm_w && a.norm_eps == b.norm_eps && a.w_scale == b.w_scale;
+        return a.k_used == b.k_used && a.norm_w == b.norm_w && a.norm_eps == b.norm_eps && a.w_scale == b.w_scale &&
+               a.in_probs == b.in_probs;
     });
+}
+
+// modchip: the decode router writes 1/(1 + exp(-logit)) for its rows, the expression of fused_moe_topk_pack_n1_op, so
+// the 128 expf calls run on every thread instead of the single thread of the top-k op. Same values.
+// MODCHIP_INK2_ROUTER_PROBS=0 off; unset or 1: on for hosts without AVX-512; 2: everywhere.
+inline bool router_probs_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_ROUTER_PROBS");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
 }
 
 // Op 1: Fused F32 Router GEMV [K -> M] for N=1
@@ -3183,6 +3314,19 @@ static inline void fused_moe_router_f32_n1_op(struct ggml_tensor * dst, int ith,
     }
 }
 
+// the router above, then the sigmoid of its rows as fused_moe_topk_pack_n1_op computes it (see router_probs_enabled)
+static inline void fused_moe_router_probs_f32_n1_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    fused_moe_router_f32_n1_op(dst, ith, nth, userdata);
+    const int64_t M  = dst->ne[0];
+    const int64_t dr = (M + nth - 1) / nth;
+    const int64_t r0 = dr * ith;
+    const int64_t r1 = std::min<int64_t>(M, r0 + dr);
+    float * out = (float *) dst->data;
+    for (int64_t r = r0; r < r1; ++r) {
+        out[r] = 1.0f / (1.0f + std::exp(-out[r]));
+    }
+}
+
 // Op 2: Sigmoid + optional bias + Top-K + Norm + Scale -> packed [2 * k_used] I32 (n_tasks = 1)
 static inline void fused_moe_topk_pack_n1_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     (void) nth;
@@ -3200,7 +3344,7 @@ static inline void fused_moe_topk_pack_n1_op(struct ggml_tensor * dst, int ith, 
     float probs[512];
     const int n_exp = (int) n_expert;
     for (int e = 0; e < n_exp; ++e) {
-        probs[e] = 1.0f / (1.0f + std::exp(-lg[e]));
+        probs[e] = p->in_probs ? lg[e] : 1.0f / (1.0f + std::exp(-lg[e]));
     }
 
     auto is_better = [](float a, float b) -> bool {
@@ -4107,6 +4251,60 @@ inline bool rel_bias_fusable(const struct ggml_tensor * w, const struct ggml_ten
         tensor_is_plain_cpu(w) && tensor_on_cpu(r) && tensor_on_cpu(sk);
 }
 
+// modchip: MODCHIP_INK2_BIAS_IN_FA=0 keeps the materialized table for FA; unset or 1: in prefill FA computes the rows it
+// reads from a lazy descriptor, on AVX2 hosts without AVX-512; 2: on every AVX2 host. The table of a 512-token ubatch is
+// ~50 MB per layer, written and read back from RAM; the rows have the same values (see mc_fa_bias_row in ops.cpp).
+// modchip: the prefill conv reads its taps from the rows of cur (fused_convolve_cur_avx2_rows), so x needs only the past
+// columns and the tail of the tokens the state store reads, not a transposed copy of the ubatch. Same values.
+// MODCHIP_INK2_CONV_TAPS=0 off; unset or 1: on for AVX2 hosts without AVX-512; 2: on for every AVX2 host.
+inline bool conv_cur_taps_enabled() {
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CONV_TAPS");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return has_avx2_fma() && (v == 2 || (v == 1 && !has_avx512f()));
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+// 4 taps, channels in blocks of 8, heads of the dynamic taps a multiple of 8 channels
+inline bool conv_cur_taps_ok(int64_t n_channels, int64_t n_conv, const struct ggml_tensor * dynamic) {
+    if (!conv_cur_taps_enabled() || n_conv != 4 || n_channels % 8 != 0) {
+        return false;
+    }
+    if (dynamic) {
+        const int64_t n_heads = dynamic->ne[0] / 4;
+        if (dynamic->ne[0] % 4 != 0 || n_heads <= 0 || n_channels % n_heads != 0 || (n_channels / n_heads) % 8 != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool bias_in_fa_enabled() {
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_BIAS_IN_FA");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+// marker and layout shared with ops.cpp (MC_FA_LAZY_BIAS_MAGIC): op_params[12] = magic, op_params[13] = K
+static constexpr int32_t REL_BIAS_LAZY_MAGIC = 0x4D435242;
+
+inline void rel_bias_set_lazy(struct ggml_tensor * bias, int64_t K) {
+    ((int32_t *) bias->op_params)[12] = REL_BIAS_LAZY_MAGIC;
+    ((int32_t *) bias->op_params)[13] = (int32_t) K;
+}
+
 static inline void fused_rel_bias_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     (void) userdata;
     const struct ggml_tensor * w  = dst->src[0];
@@ -4116,6 +4314,29 @@ static inline void fused_rel_bias_op(struct ggml_tensor * dst, int ith, int nth,
     const int64_t n_out  = dst->ne[0];
     const int64_t n_cols = r->ne[1] * r->ne[2];
     GGML_ASSERT(n_out == NB + 1 && dst->ne[1] == H && dst->ne[2] == r->ne[2]);
+    if (((const int32_t *) dst->op_params)[12] == REL_BIAS_LAZY_MAGIC) {
+        // lazy descriptor: w in blocks of 8 bins [NB/8][K][8], the K inputs of every column, the sink of every column
+        GGML_ASSERT(NB % 8 == 0 && NB*K + n_cols*(K + 1) <= ggml_nelements(dst));
+        float * wt = (float *) dst->data;
+        float * rd = wt + NB*K;
+        float * sd = rd + n_cols*K;
+        const int64_t nbk = NB / 8;
+        const int64_t dq  = (nbk + nth - 1) / nth;
+        for (int64_t q = dq * ith; q < std::min<int64_t>(nbk, dq * (ith + 1)); ++q) {
+            for (int64_t k = 0; k < K; ++k) {
+                for (int j = 0; j < 8; ++j) {
+                    wt[(q*K + k)*8 + j] = ((const float *) w->data)[(q*8 + j)*K + k];
+                }
+            }
+        }
+        const int64_t dc = (n_cols + nth - 1) / nth;
+        for (int64_t c = dc * ith; c < std::min<int64_t>(n_cols, dc * (ith + 1)); ++c) {
+            const int64_t h = c % H, t = c / H;
+            std::memcpy(rd + c*K, (const char *) r->data + h*r->nb[1] + t*r->nb[2], K * sizeof(float));
+            sd[c] = ((const float *) sk->data)[c];
+        }
+        return;
+    }
     // many columns (prefill): split them; few (decode): split the bins in blocks of 8, so each thread transposes less
     int64_t b0 = 0, b1 = n_out, c0 = 0, c1 = n_cols;
     if (n_cols >= 8 * (int64_t) nth) {

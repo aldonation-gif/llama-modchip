@@ -296,8 +296,22 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
-    x = ggml_concat(ctx0, past, x, 0);
+    // modchip: when the fused op reads the taps from cur (see conv_cur_taps_ok), x keeps only the past columns and the
+    // last tokens the state store reads (n_rs_seq + n_conv - 1 of them), not a transposed copy of the whole ubatch;
+    // below 16 tokens per sequence the copy is cheaper than the per-thread setup
+    const int64_t n_tail = std::min<int64_t>(n_seq_tokens, (int64_t) cparams.n_rs_seq + n_conv - 1);
+    const bool cur_taps = n_seq_tokens >= 16 && n_tail < n_seq_tokens && layer_on_cpu && modchip_ink2::fusion_enabled(3) &&
+        modchip_ink2::tensor_on_cpu(cur) && modchip_ink2::tensor_on_cpu(weight) &&
+        modchip_ink2::tensor_on_cpu(dynamic) && modchip_ink2::tensor_on_cpu(state) &&
+        modchip_ink2::tensor_on_cpu(history) && cur->type == GGML_TYPE_F32 && history->type == GGML_TYPE_F32 &&
+        weight->type == GGML_TYPE_F32 && (!dynamic || dynamic->type == GGML_TYPE_F32) &&
+        modchip_ink2::conv_cur_taps_ok(n_channels, n_conv, dynamic);
+
+    ggml_tensor * x = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
+    if (cur_taps) {
+        x = ggml_view_3d(ctx0, x, n_channels, n_tail, n_seqs, x->nb[1], x->nb[2], (n_seq_tokens - n_tail)*x->nb[1]);
+    }
+    x = ggml_concat(ctx0, past, ggml_transpose(ctx0, x), 0);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
@@ -323,8 +337,9 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
                 args, n_args,
                 modchip_ink2::fused_convolve_op,
                 n_tasks,
-                modchip_ink2::intern_conv_params(n_conv, n_seq_tokens, n_seqs, dynamic ? 1 : 0, inv_sqrt));
+                modchip_ink2::intern_conv_params(n_conv, n_seq_tokens, n_seqs, dynamic ? 1 : 0, inv_sqrt, cur_taps ? 1 : 0));
     }
+    GGML_ASSERT(!cur_taps);
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
@@ -670,6 +685,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * rb_args[3] = { layer.attn_rel_bias, Rcur, sinks };
             bias = ggml_custom_4d(ctx0, GGML_TYPE_F32, layer.attn_rel_bias->ne[1] + 1, n_head, n_tokens, 1,
                     rb_args, 3, modchip_ink2::fused_rel_bias_op, GGML_N_TASKS_MAX, nullptr);
+            // prefill: FA computes the rows it reads (only FA reads the bias when flash_attn is on)
+            if (n_tokens >= 64 && cparams.flash_attn && modchip_ink2::bias_in_fa_enabled() &&
+                layer.attn_rel_bias->ne[1] % 8 == 0) {
+                modchip_ink2::rel_bias_set_lazy(bias, layer.attn_rel_bias->ne[0]);
+            }
         } else {
             bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
             bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -759,17 +779,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     if (can_fuse_moe_n1) {
         const int64_t d_ff = layer.ffn_gate_up_exps->ne[1] / 2;
+        // modchip: with router_probs_enabled the router writes the probabilities, the top-k op only selects
+        const bool r_probs = modchip_ink2::router_probs_enabled();
         ggml_tensor * r_args[2] = { cur, layer.ffn_gate_inp };
         ggml_tensor * r_logits = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, hparams.n_expert, 1, 1, 1,
-                r_args, 2, modchip_ink2::fused_moe_router_f32_n1_op, GGML_N_TASKS_MAX, nullptr);
+                r_args, 2, r_probs ? modchip_ink2::fused_moe_router_probs_f32_n1_op : modchip_ink2::fused_moe_router_f32_n1_op,
+                GGML_N_TASKS_MAX, nullptr);
 
         ggml_tensor * pk_args[2] = { r_logits, layer.ffn_exp_probs_b };
         ggml_tensor * route_pack = ggml_custom_4d(
                 ctx0, GGML_TYPE_I32, 2 * n_exp_used_il, 1, 1, 1,
                 pk_args, layer.ffn_exp_probs_b ? 2 : 1,
                 modchip_ink2::fused_moe_topk_pack_n1_op, 1,
-                modchip_ink2::intern_moe_topk_pack_params((int) n_exp_used_il, 1, hparams.expert_weights_norm_eps, hparams.expert_weights_scale));
+                modchip_ink2::intern_moe_topk_pack_params((int) n_exp_used_il, 1, hparams.expert_weights_norm_eps, hparams.expert_weights_scale,
+                                                          r_probs ? 1 : 0));
 
         ggml_tensor * gu_args[3] = { cur, route_pack, layer.ffn_gate_up_exps };
         ggml_tensor * act = ggml_custom_4d(

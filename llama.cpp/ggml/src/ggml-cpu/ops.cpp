@@ -28,6 +28,120 @@ static inline void fa_prefetch_t0(const void * p) {
 }
 #endif
 
+// modchip: inkling2 can give FA the relative bias as a lazy descriptor instead of the table (MODCHIP_INK2_BIAS_IN_FA):
+// a GGML_OP_CUSTOM node of the table shape [NB + 1, H, T] with MC_FA_LAZY_BIAS_MAGIC in op_params[12] and K in
+// op_params[13], whose data starts with the weights in blocks of 8 bins ([NB/8][K][8]), then the K inputs of every
+// column c = query*H + head, then the sink logit of every column. FA computes a row where it reads it, with the
+// arithmetic of the table (see fused_rel_bias_op in llama-inkling2-fused.h), so the values are the same.
+#define MC_FA_LAZY_BIAS_MAGIC 0x4D435242
+
+static bool mc_fa_bias_lazy(const ggml_tensor * bias) {
+    return bias && bias->op == GGML_OP_CUSTOM && ggml_get_op_params_i32(bias, 12) == MC_FA_LAZY_BIAS_MAGIC;
+}
+
+// out[b] = dot(w[:, b], rc) - sc for the blocks of 8 bins [q0, q1) and the zero pad bin NB: products rounded, added in
+// order from +0
+static void mc_fa_rel_bias_row_ref(const float * wt, int64_t K, int64_t NB, const float * rc, float sc, float * out,
+                                   int64_t q0, int64_t q1) {
+    auto bin = [&](int64_t b) {
+        float acc = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            volatile float pr = (b < NB ? wt[((b/8)*K + k)*8 + b%8] : 0.0f) * rc[k]; // no FMA contraction
+            acc = acc + pr;
+        }
+        out[b] = acc - sc;
+    };
+    for (int64_t b = q0*8; b < q1*8; ++b) {
+        bin(b);
+    }
+    bin(NB);
+}
+
+#if defined(__AVX2__) && defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
+// same values 8 bins at a time, 4 blocks interleaved; the empty asm keeps every product rounded
+static void mc_fa_rel_bias_row_avx2(const float * wt, int64_t K, int64_t NB, const float * rc, float sc, float * out,
+                                    int64_t q0, int64_t q1) {
+    const __m256  vs  = _mm256_set1_ps(sc);
+    const int64_t nbk = q1;
+    int64_t q = q0;
+    for (; q + 4 <= nbk; q += 4) {
+        const float * w0 = wt + q*K*8;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        for (int64_t k = 0; k < K; ++k) {
+            const __m256 vr = _mm256_broadcast_ss(rc + k);
+            __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(w0 + (0*K + k)*8), vr);
+            __m256 p1 = _mm256_mul_ps(_mm256_loadu_ps(w0 + (1*K + k)*8), vr);
+            __m256 p2 = _mm256_mul_ps(_mm256_loadu_ps(w0 + (2*K + k)*8), vr);
+            __m256 p3 = _mm256_mul_ps(_mm256_loadu_ps(w0 + (3*K + k)*8), vr);
+            __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3));
+            a0 = _mm256_add_ps(a0, p0);
+            a1 = _mm256_add_ps(a1, p1);
+            a2 = _mm256_add_ps(a2, p2);
+            a3 = _mm256_add_ps(a3, p3);
+        }
+        _mm256_storeu_ps(out + q*8,      _mm256_sub_ps(a0, vs));
+        _mm256_storeu_ps(out + q*8 +  8, _mm256_sub_ps(a1, vs));
+        _mm256_storeu_ps(out + q*8 + 16, _mm256_sub_ps(a2, vs));
+        _mm256_storeu_ps(out + q*8 + 24, _mm256_sub_ps(a3, vs));
+    }
+    for (; q < nbk; ++q) {
+        const float * w0 = wt + q*K*8;
+        __m256 a0 = _mm256_setzero_ps();
+        for (int64_t k = 0; k < K; ++k) {
+            __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(w0 + k*8), _mm256_broadcast_ss(rc + k));
+            __asm__("" : "+x"(p0));
+            a0 = _mm256_add_ps(a0, p0);
+        }
+        _mm256_storeu_ps(out + q*8, _mm256_sub_ps(a0, vs));
+    }
+    float acc = 0.0f;
+    for (int64_t k = 0; k < K; ++k) {
+        float pr = 0.0f * rc[k];
+        __asm__("" : "+x"(pr));
+        acc = acc + pr;
+    }
+    out[NB] = acc - sc;
+}
+#endif
+
+// [lo, hi) of the distance bins (below the pad bin NB) in a row of n bins indices; lo == hi when every bin is NB
+static void mc_fa_bins_range(const int32_t * bins, int64_t n, int32_t NB, int64_t * lo, int64_t * hi) {
+    int32_t mn = NB, mx = -1;
+    for (int64_t j = 0; j < n; ++j) {
+        const int32_t b = bins[j];
+        if (b < NB) {
+            mn = b < mn ? b : mn;
+            mx = b > mx ? b : mx;
+        }
+    }
+    *lo = mx < 0 ? 0 : mn;
+    *hi = mx < 0 ? 0 : mx + 1;
+}
+
+// bias row of the flattened query qi and head h: a pointer into the table, or the row computed into out (n_bins floats);
+// a lazy row holds the bins [lo, hi) rounded out to blocks of 8, and the pad bin
+static const float * mc_fa_bias_row(const ggml_tensor * bias, int64_t qi, int64_t h, float * out,
+                                     int64_t lo = 0, int64_t hi = INT64_MAX) {
+    if (!mc_fa_bias_lazy(bias)) {
+        return (const float *) ((const char *) bias->data + qi*bias->nb[2] + h*bias->nb[1]);
+    }
+    const int64_t K  = ggml_get_op_params_i32(bias, 13);
+    const int64_t NB = bias->ne[0] - 1;
+    const int64_t H  = bias->ne[1];
+    const int64_t nc = H * bias->ne[2];
+    const float * wt = (const float *) bias->data;
+    const int64_t c  = qi*H + h;
+    GGML_ASSERT(K > 0 && NB % 8 == 0 && c < nc);
+    const int64_t q0 = std::min<int64_t>(lo, NB) / 8;
+    const int64_t q1 = hi > lo ? (std::min<int64_t>(hi, NB) + 7) / 8 : q0;
+#if defined(__AVX2__) && defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
+    mc_fa_rel_bias_row_avx2(wt, K, NB, wt + NB*K + c*K, wt[NB*K + nc*K + c], out, q0, q1);
+#else
+    mc_fa_rel_bias_row_ref(wt, K, NB, wt + NB*K + c*K, wt[NB*K + nc*K + c], out, q0, q1);
+#endif
+    return out;
+}
+
 // ggml_compute_forward_dup
 
 static void ggml_compute_forward_dup_same_cont(
@@ -10052,7 +10166,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
-        const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+        static thread_local std::vector<float> tl_bias_row;
+        if (mc_fa_bias_lazy(bias) && tl_bias_row.size() < (size_t) bias->ne[0]) {
+            tl_bias_row.resize(bias->ne[0]);
+        }
+        const float   * bias_row = bias      ? mc_fa_bias_row(bias, iq3*neq1 + iq1, iq2, tl_bias_row.data()) : nullptr;
         const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
         // online softmax / attention
@@ -10342,10 +10460,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
     const int32_t * bins   = nullptr;
     const int64_t   n_bins = bias ? bias->ne[0] : 0;
     const float *   brow[GGML_FA_GQA_MAX] = {};
+    static thread_local std::vector<float> tl_bias_rows;
     if (bias) {
         bins = (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]);
+        if (mc_fa_bias_lazy(bias) && tl_bias_rows.size() < (size_t) (GGML_FA_GQA_MAX * n_bins)) {
+            tl_bias_rows.resize(GGML_FA_GQA_MAX * n_bins);
+        }
         for (int g = 0; g < g_cnt; ++g) {
-            brow[g] = (const float *) ((const char *) bias->data + (iq3*neq1 + iq1)*bias->nb[2] + (h0 + g)*bias->nb[1]);
+            brow[g] = mc_fa_bias_row(bias, iq3*neq1 + iq1, h0 + g, tl_bias_rows.data() + (size_t) g * n_bins);
         }
     }
 
@@ -10753,6 +10875,25 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * bias_idxs = dst->src[7];
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
+    // modchip: lazy bias rows of the tile, [g][tq][n_bins] (see mc_fa_bias_row)
+    static thread_local std::vector<float> tl_tile_bias;
+    const bool bias_lazy = mc_fa_bias_lazy(bias);
+    if (bias_lazy) {
+        if (tl_tile_bias.size() < (size_t) (g_cnt * Q_TILE_SZ * n_bins)) {
+            tl_tile_bias.resize(g_cnt * Q_TILE_SZ * n_bins);
+        }
+        // only the bins the row reads: its distance bins and the pad bin
+        for (int tq = 0; tq < tile_rows; ++tq) {
+            int64_t lo, hi;
+            mc_fa_bins_range((const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]),
+                             bias_idxs->ne[0], (int32_t) (n_bins - 1), &lo, &hi);
+            for (int g = 0; g < g_cnt; ++g) {
+                mc_fa_bias_row(bias, iq3*neq1 + iq1 + tq, h0 + g, tl_tile_bias.data() + ((size_t) g*Q_TILE_SZ + tq)*n_bins,
+                               lo, hi);
+            }
+        }
+    }
+
     // padding rows are masked, read row 0 for them
     const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
     auto kv_row = [rows](int64_t i) -> int64_t { return rows ? std::max<int32_t>(rows[i], 0) : i; };
@@ -10812,6 +10953,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const char * v_head_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
 
     auto pack_mask_tile = [&](int iq2, float head_slope, int64_t ic, int kv_tile) -> bool {
+        const float * lazy_rows = bias_lazy ? tl_tile_bias.data() + (size_t) (iq2 - h0)*Q_TILE_SZ*n_bins : nullptr;
 #if GGML_FA_USE_AVX2
         if (head_slope > 0.0f && !bias) {
             fa_avx2_pack_mask_f16(mask, (int) iq1, iq2, (int) iq3, tile_rows, ic, kv_tile, KV_TILE_SZ, head_slope, mask32);
@@ -10819,13 +10961,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         }
         if (bias && bias_idxs && mc_fa_bias_pack_enabled()) {
             return fa_avx2_pack_mask_f16_bias(mask, bias, bias_idxs, neq1, (int) iq1, iq2, (int) iq3, tile_rows, ic, kv_tile,
-                                              KV_TILE_SZ, head_slope, mask32);
+                                              KV_TILE_SZ, head_slope, mask32, lazy_rows);
         }
 #endif
         bool can_skip = true;
         for (int tq = 0; tq < tile_rows; ++tq) {
             const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-            const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+            const float   * bias_row = !bias     ? nullptr : lazy_rows ? lazy_rows + (size_t) tq*n_bins :
+                                       (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]);
             const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
             for (int tk = 0; tk < kv_tile; ++tk) {
                 float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
