@@ -63,6 +63,10 @@ else
         CPU_FLAGS="$(grep -m1 -E '^flags' /proc/cpuinfo || true)"
     fi
     OPENMP_OPT="${GGML_OPENMP:-ON}"
+    case "$OS_NAME" in
+        # MinGW libgomp barriers block in the kernel (~40 us per graph node vs ~1 us): decode 3x slower
+        MINGW*|MSYS*|CYGWIN*) OPENMP_OPT="${GGML_OPENMP:-OFF}" ;;
+    esac
     CMAKE_ISA_ARGS+=(-DGGML_OPENMP="${OPENMP_OPT}")
 
     PORTABLE_LINK_ARGS=()

@@ -3237,6 +3237,25 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il,
                            bool   store = true);
 
+        // modchip: rs_replay conv window as concat(transpose(window), transpose(x), 0) for the CPU CONCAT + SSM_CONV +
+        // SILU fusion; the history is stored by build_conv_state_replay_store after the conv
+        ggml_tensor * build_conv_state_replay_x(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                    ggml_tensor * x,
+                        int64_t   n_conv,
+                        int64_t   channels,
+                            int   il,
+                    ggml_tensor ** win_out);
+
+        void build_conv_state_replay_store(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                    ggml_tensor * win,
+                    ggml_tensor * x,
+                        int64_t   n_conv,
+                        int64_t   channels);
+
         // modchip: the conv state store of build_conv_state_at, from the last columns of x when they cover it
         void build_conv_state_store_from_x(
              llm_graph_input_rs * inp,

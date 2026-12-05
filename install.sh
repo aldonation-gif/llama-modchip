@@ -4,7 +4,8 @@
 # ==============================================================================
 # Usage:
 #   One-liner (from scratch):
-#     curl -sL https://raw.githubusercontent.com/synchopate/llama-modchip/main/install.sh | bash
+#     curl -sL https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/install.sh | bash
+#   (MODCHIP_REPO=<owner>/<repo> picks the GitHub repository to bootstrap; it must contain the llama.cpp/ tree)
 #
 #   From cloned repo:
 #     ./install.sh [options]
@@ -19,8 +20,9 @@
 #                            Vision-SVG: unlimited-svg | unlimited-svg-4bit | unlimited-svg-q8 (baidu/Unlimited-SVG · 2.99 GiB incl. mmproj · MIT)
 #   --model <path>         Use an existing local GGUF file instead of downloading
 #   --skip-model           Install engine & scripts without downloading GGUF weights
-#   --prebuilt             Download CPU-matched Linux x86_64 v3.3.0 binary (-avx512 / -avx2)
-#   --source               Compile unified v3.3.0 engine locally from source (cmake/g++)
+#   --prebuilt             Download the CPU-matched Linux x86_64 v3.3.0 release binary (-avx512 / -avx2; built from
+#                          the upstream v3.3.0 patch, without the in-repo llama.cpp/ tree and its CPU optimizations)
+#   --source               Compile the in-repo llama.cpp/ engine locally (cmake/g++; default)
 #   --yes, -y              Non-interactive mode: accept hardware-matched aligned defaults
 #   --accept-abliterated   Confirm opt-in consent when selecting an abliterated preset in --yes mode
 #   --with-mmproj          Also download & pass mmproj-Qwen3.8-Flash-Next-BF16.gguf (0.85 GiB vision projector)
@@ -30,6 +32,7 @@
 set -euo pipefail
 
 # If piped via `curl ... | bash`, bootstrap the repository first and re-exec
+MODCHIP_REPO="${MODCHIP_REPO:-aldonation-gif/llama-modchip}"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 if [[ -z "$SCRIPT_SOURCE" ]] || [[ ! -f "$(dirname "$SCRIPT_SOURCE")/llama.cpp/CMakeLists.txt" ]]; then
     echo "=============================================================================="
@@ -37,10 +40,10 @@ if [[ -z "$SCRIPT_SOURCE" ]] || [[ ! -f "$(dirname "$SCRIPT_SOURCE")/llama.cpp/C
     echo "=============================================================================="
     if [[ ! -d "./llama-modchip" ]]; then
         if command -v git >/dev/null 2>&1; then
-            git clone https://github.com/synchopate/llama-modchip.git ./llama-modchip
+            git clone "https://github.com/${MODCHIP_REPO}.git" ./llama-modchip
         else
             mkdir -p ./llama-modchip
-            curl -fsSL https://github.com/synchopate/llama-modchip/archive/refs/heads/main.tar.gz \
+            curl -fsSL "https://github.com/${MODCHIP_REPO}/archive/refs/heads/main.tar.gz" \
                 | tar -xz --strip-components=1 -C ./llama-modchip
         fi
     fi
@@ -693,25 +696,25 @@ if [[ "$ENGINE_MODE_EXPLICIT" == "0" ]]; then
             echo "------------------------------------------------------------------------------"
             echo " ENGINE INSTALLATION MODE (Linux x86_64 — CPUID matched: ${X86_PREBUILT_ASSET})"
             echo "------------------------------------------------------------------------------"
-            echo "  1) Download precompiled v3.3.0 binary (${X86_PREBUILT_ASSET}) [Recommended, ~5s]"
-            echo "     Unified Qwen4 + SealKV + RouteCrack 2.0 binary serving Qwen4, Qwen3.8, DeepSeek-V4 284B, Nemotron-30B & Inkling-2-Mini"
+            echo "  1) Compile the engine from the in-repo llama.cpp/ tree [Recommended, ~5-15 min]"
+            echo "     llama.cpp b13013 + llama-modchip v3.3.0 + the CPU decode/prefill optimizations (needs cmake + g++)."
+            echo "  2) Download the precompiled v3.3.0 release binary (${X86_PREBUILT_ASSET}, ~5s)"
+            echo "     Upstream release built from the v3.3.0 patch: without the in-repo tree and its optimizations"
             echo "     (static libgomp/libstdc++, GLIBC <= 2.30; zero C++ compiler required)."
-            echo "  2) Compile unified v3.3.0 engine from source"
-            echo "     Builds the in-repo llama.cpp/ source tree (llama.cpp b13013 + llama-modchip v3.3.0)."
             echo "------------------------------------------------------------------------------"
             printf " Select engine mode [1-2, Enter=1]: "
             read -r USER_ENGINE_CHOICE < /dev/tty || USER_ENGINE_CHOICE=""
             USER_ENGINE_CHOICE="${USER_ENGINE_CHOICE:-1}"
             case "$USER_ENGINE_CHOICE" in
-                1) USE_PREBUILT=1 ;;
-                2) USE_PREBUILT=0 ;;
+                1) USE_PREBUILT=0 ;;
+                2) USE_PREBUILT=1 ;;
                 *)
-                    echo "[!] Unrecognized choice '${USER_ENGINE_CHOICE}'; using precompiled binary."
-                    USE_PREBUILT=1
+                    echo "[!] Unrecognized choice '${USER_ENGINE_CHOICE}'; compiling from source."
+                    USE_PREBUILT=0
                     ;;
             esac
         else
-            USE_PREBUILT=1
+            USE_PREBUILT=0
         fi
     else
         USE_PREBUILT=0
@@ -719,7 +722,7 @@ if [[ "$ENGINE_MODE_EXPLICIT" == "0" ]]; then
 fi
 
 if [[ "$USE_PREBUILT" == "0" ]]; then
-    check_required_commands git cmake g++
+    check_required_commands cmake g++
 fi
 
 if [[ -f /sys/kernel/mm/transparent_hugepage/enabled ]]; then
@@ -753,11 +756,11 @@ if [[ "$USE_PREBUILT" == "1" && -n "$X86_PREBUILT_ASSET" ]]; then
         if [[ "$ACTUAL_BIN_SHA256" != "$EXPECTED_BIN_SHA256" ]]; then
             rm -f "${WORKSPACE_DIR}/bin/llama-server-nemotron.part"
             echo "[!] SHA-256 mismatch on prebuilt binary (expected ${EXPECTED_BIN_SHA256}, got ${ACTUAL_BIN_SHA256}); falling back to local source build..."
-            check_required_commands git cmake g++
+            check_required_commands cmake g++
         elif ! "${WORKSPACE_DIR}/bin/llama-server-nemotron.part" --version >/dev/null 2>&1; then
             rm -f "${WORKSPACE_DIR}/bin/llama-server-nemotron.part"
             echo "[!] Prebuilt binary failed '--version' host compatibility smoke-test; falling back to local source build..."
-            check_required_commands git cmake g++
+            check_required_commands cmake g++
         else
             mv -f "${WORKSPACE_DIR}/bin/llama-server-nemotron.part" "${WORKSPACE_DIR}/bin/llama-server-nemotron"
             ln -sf "llama-server-nemotron" "${WORKSPACE_DIR}/bin/${X86_PREBUILT_ASSET}"
@@ -771,11 +774,11 @@ if [[ "$USE_PREBUILT" == "1" && -n "$X86_PREBUILT_ASSET" ]]; then
     else
         rm -f "${WORKSPACE_DIR}/bin/llama-server-nemotron.part"
         echo "[!] Prebuilt download failed; checking build toolchain for local source fallback..."
-        check_required_commands git cmake g++
+        check_required_commands cmake g++
     fi
 elif [[ "$USE_PREBUILT" == "1" ]]; then
     echo "[i] No precompiled Linux x86_64 AVX2/AVX-512 binary matches $(uname -s)/$(uname -m); compiling natively from source..."
-    check_required_commands git cmake g++
+    check_required_commands cmake g++
 fi
 
 if [[ "$PREBUILT_OK" == "0" ]]; then

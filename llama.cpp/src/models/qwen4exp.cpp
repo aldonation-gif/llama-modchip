@@ -1262,8 +1262,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // modchip: CONCAT, SSM_CONV and SILU next to each other and the conv state stored from qkv_mixed, so the CPU
     // backend can compute the conv from the token-major qkv_mixed (MODCHIP_CONV_CONCAT_FUSE, bit-identical)
     const bool conv_concat_fuse = llama_qwen4exp_conv_concat_fuse() && !cparams.rs_replay;
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, !conv_concat_fuse);
+    // modchip: with rs_replay the same fusion, from the window and qkv_mixed (build_conv_state_replay_x)
+    const bool conv_replay_x = llama_qwen4exp_conv_concat_fuse() && cparams.rs_replay && conv_kernel_size == 4 &&
+            conv_states_all->ne[0] == conv_channels*(conv_kernel_size - 1 + cparams.n_rs_seq + 1);
+    ggml_tensor * conv_win = nullptr;
+    ggml_tensor * conv_input = conv_replay_x
+            ? build_conv_state_replay_x(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il, &conv_win)
+            : build_conv_state_at(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il, !conv_concat_fuse);
 
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
@@ -1278,6 +1283,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     if (conv_concat_fuse) {
         ggml_build_forward_expand(gf, conv_output_silu);
         build_conv_state_store_from_x(inp, conv_states_all, conv_input, qkv_mixed, conv_kernel_size - 1);
+    } else if (conv_replay_x) {
+        // the store after the conv: window and qkv_mixed stay alive through it, so the conv output is never put on them
+        ggml_build_forward_expand(gf, conv_output_silu);
+        build_conv_state_replay_store(inp, conv_states_all, conv_win, qkv_mixed, conv_kernel_size - 1, conv_channels);
     }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
@@ -1707,6 +1716,73 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     }
 
     return conv_input;
+}
+
+// modchip: the rs_replay conv window of build_conv_state_replay ([window | new tokens], window = the history columns
+// after the kept pending tokens) built as concat(transpose(window), transpose(x), 0) instead of a channels-first concat
+// and a transposed copy: CONCAT, SSM_CONV and SILU then sit next to each other and the CPU backend computes the conv
+// from the token-major x and window (MODCHIP_CONV_CONCAT_FUSE). Same values; the history store comes after the conv.
+ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_replay_x(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        x,
+        int64_t              n_conv,
+        int64_t              channels,
+        int                  il,
+        ggml_tensor **       win_out) {
+    const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+
+    GGML_ASSERT(conv_states_all->ne[0] == channels*n_hist);
+    GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+    GGML_ASSERT(n_conv <= inp->n_conv);
+
+    ggml_tensor * hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+    ggml_tensor * hist = ggml_reshape_3d(ctx0, hist_rows, channels, n_hist, n_seqs);
+    cb(hist, "conv_hist", il);
+
+    ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
+    GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
+
+    ggml_tensor * win = ggml_get_rows(ctx0, hist, win_cols); // [channels, n_conv, n_seqs]
+    *win_out = win;
+
+    ggml_tensor * conv_input = ggml_concat(ctx0, ggml_transpose(ctx0, win), ggml_transpose(ctx0, x), 0);
+    cb(conv_input, "conv_input", il);
+    return conv_input;
+}
+
+// modchip: the history store of build_conv_state_replay from the window and x ([window | x] has the same columns as
+// its cols): keep leaves the new tokens pending behind the window, else the last n_conv columns are committed
+void llama_model_qwen4exp::graph::build_conv_state_replay_store(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        win,
+        ggml_tensor *        x,
+        int64_t              n_conv,
+        int64_t              channels) {
+    const int64_t n_hist       = n_conv + cparams.n_rs_seq + 1;
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const auto    kv_head      = inp->mctx->get_head();
+
+    // same rule as rs_replay_keep in delta-net-base.cpp
+    const bool    keep  = n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+    const int64_t n_dst = keep ? n_conv + n_seq_tokens : n_conv;
+    const int64_t s0    = n_conv + n_seq_tokens - n_dst; // first column of [window | x] to store
+    const int64_t n_w   = std::max<int64_t>(0, n_conv - s0); // columns from the window
+
+    ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_hist, conv_states_all->ne[1]);
+    const size_t  base     = kv_head*hist_all->nb[2];
+
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+            ggml_view_3d(ctx0, win, channels, n_w, n_seqs, win->nb[1], win->nb[2], (n_conv - n_w)*win->nb[1]),
+            ggml_view_3d(ctx0, hist_all, channels, n_w, n_seqs, hist_all->nb[1], hist_all->nb[2], base)));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+            ggml_view_3d(ctx0, x, channels, n_dst - n_w, n_seqs, x->nb[1], x->nb[2], (s0 + n_w - n_conv)*x->nb[1]),
+            ggml_view_3d(ctx0, hist_all, channels, n_dst - n_w, n_seqs, hist_all->nb[1], hist_all->nb[2],
+                base + n_w*hist_all->nb[1])));
 }
 
 // modchip: the store reads the last columns of conv_input = concat(state, transpose(x)): with no rollback slots

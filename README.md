@@ -67,7 +67,7 @@ cd llama-modchip
 Or bootstrap directly on a clean Linux host without cloning manually:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/synchopate/llama-modchip/main/install.sh | bash
+curl -sL https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/install.sh | bash
 ```
 
 ### Direct Portable Binary Run (`GLIBC_2.30` Linux `x86_64` `-avx512` / `-avx2`)

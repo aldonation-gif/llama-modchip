@@ -4914,6 +4914,19 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// modchip: MODCHIP_SKIP_EMPTY=0 keeps the barrier after nodes with no elements. ggml_compute_forward does nothing for
+// them (the zero-row gathers/moves/fills of the recurrent states), so all threads skip the node and its barrier.
+static int mc_skip_empty_state = -1;
+static inline bool mc_skip_empty_node(const struct ggml_tensor * node) {
+    int v = mc_skip_empty_state;
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_SKIP_EMPTY");
+        v = (e && e[0] != '\0' && atoi(e) == 0) ? 0 : 1;
+        mc_skip_empty_state = v;
+    }
+    return v != 0 && ggml_is_empty(node);
+}
+
 static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state * state, int node_start, int node_end) {
     struct ggml_threadpool    * tp    = state->threadpool;
 
@@ -4943,7 +4956,7 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state * 
             continue;
         }
 
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || mc_skip_empty_node(node)) {
             continue;
         }
 
@@ -5144,7 +5157,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || mc_skip_empty_node(node)) {
             continue;
         }
 

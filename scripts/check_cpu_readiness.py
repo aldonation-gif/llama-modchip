@@ -1285,7 +1285,7 @@ def main():
 
     if cpu.get("os") == "Darwin" and cpu.get("arch") == "arm64":
         print(f"\n [4] RECOMMENDED LAUNCH COMMANDS FOR APPLE SILICON (Metal + NEON SDOT)")
-        print(f"  git clone https://github.com/synchopate/llama-modchip.git && cd llama-modchip")
+        print(f"  git clone https://github.com/aldonation-gif/llama-modchip.git && cd llama-modchip")
         print(f"  ./modchip setup     # builds native arm64 + Metal (standard ggml & Fractal-64 type 44 shaders)")
         print(f"  ./modchip start && ./modchip bench")
     elif cpu.get("os") == "Windows":

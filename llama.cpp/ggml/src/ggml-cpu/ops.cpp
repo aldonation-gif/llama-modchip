@@ -12327,7 +12327,8 @@ bool ggml_concat_ssm_conv_silu_fusable(const ggml_tensor * concat, const ggml_te
             w->ne[1] != C || a->ne[3] != 1 || b->ne[3] != 1) {
         return false;
     }
-    if (a->nb[0] != sizeof(float) || b->nb[1] != sizeof(float) || w->nb[0] != sizeof(float) || w->nb[1] != 4*sizeof(float) ||
+    // a: the conv state [3, C, S] or, with rs_replay, transpose(window) (any strides)
+    if (b->nb[1] != sizeof(float) || w->nb[0] != sizeof(float) || w->nb[1] != 4*sizeof(float) ||
             !ggml_is_contiguous(silu) || !ggml_are_same_shape(conv, silu)) {
         return false;
     }
@@ -12389,9 +12390,19 @@ void ggml_compute_forward_concat_ssm_conv_silu_fused(
             wT[0][j] = wr[0]; wT[1][j] = wr[1]; wT[2][j] = wr[2]; wT[3][j] = wr[3];
         }
         for (int i3 = 0; i3 < n_s; ++i3) {
-            for (int j = 0; j < cb; ++j) {
-                const float * sr = (const float *) ((const char *) a->data + (int64_t) (c0 + j)*a->nb[1] + (int64_t) i3*a->nb[2]);
-                sT[0][j] = sr[0]; sT[1][j] = sr[1]; sT[2][j] = sr[2];
+            if (a->nb[1] == sizeof(float)) {
+                // transpose(window): channels contiguous
+                for (int k = 0; k < 3; ++k) {
+                    memcpy(sT[k], (const char *) a->data + (int64_t) k*a->nb[0] + (int64_t) c0*sizeof(float) + (int64_t) i3*a->nb[2],
+                           cb*sizeof(float));
+                }
+            } else {
+                for (int j = 0; j < cb; ++j) {
+                    const char * sr = (const char *) a->data + (int64_t) (c0 + j)*a->nb[1] + (int64_t) i3*a->nb[2];
+                    sT[0][j] = *(const float *) sr;
+                    sT[1][j] = *(const float *) (sr + a->nb[0]);
+                    sT[2][j] = *(const float *) (sr + 2*a->nb[0]);
+                }
             }
             const char * xb = (const char *) b->data + (int64_t) c0*sizeof(float) + (int64_t) i3*b->nb[2];
             for (int t = 0; t < n_t; ++t) {
