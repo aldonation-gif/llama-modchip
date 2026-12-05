@@ -663,10 +663,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
-
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        ggml_tensor * bias = nullptr;
+        if (layer_on_cpu && modchip_ink2::rel_bias_fusable(layer.attn_rel_bias, Rcur, sinks)) {
+            // modchip: one op for the table and the sink, bit-identical (see rel_bias_table_avx2)
+            ggml_tensor * rb_args[3] = { layer.attn_rel_bias, Rcur, sinks };
+            bias = ggml_custom_4d(ctx0, GGML_TYPE_F32, layer.attn_rel_bias->ne[1] + 1, n_head, n_tokens, 1,
+                    rb_args, 3, modchip_ink2::fused_rel_bias_op, GGML_N_TASKS_MAX, nullptr);
+        } else {
+            bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];

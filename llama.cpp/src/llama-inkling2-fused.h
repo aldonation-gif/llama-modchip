@@ -237,6 +237,55 @@ inline int choose_n_tasks(int64_t total_elems, int64_t parallel_units) {
     return (parallel_units < 16) ? (int) parallel_units : GGML_N_TASKS_MAX;
 }
 
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+// modchip: dynamic row chunks for custom ops on hybrid hosts, where a static split waits for the slowest (E) core.
+// MODCHIP_INK2_DYN=0 keeps the static split; unset or 1: on for hosts without AVX-512, 2: everywhere. The chunk counter
+// lives in op_params[14..15] of the node, unused by custom ops; the last thread to finish resets it before the barrier
+// after the node. Every row is computed the same way in any chunk, so the results do not change.
+static_assert(GGML_MAX_OP_PARAMS >= 16 * sizeof(int32_t) && GGML_INTERNAL_OP_PARAMS <= 14,
+              "op_params too small for the chunk counter");
+inline bool dyn_chunks_enabled(int nth) {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_DYN");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en && nth > 1;
+}
+inline int32_t * dyn_counter(struct ggml_tensor * dst) {
+    return (int32_t *) dst->op_params + 14;
+}
+// first row of the next chunk
+inline int64_t dyn_next(int32_t * ctr, int64_t chunk) {
+    return (int64_t) __atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) * chunk;
+}
+inline void dyn_done(int32_t * ctr, int nth) {
+    if (__atomic_add_fetch(&ctr[1], 1, __ATOMIC_ACQ_REL) == nth) {
+        __atomic_store_n(&ctr[0], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctr[1], 0, __ATOMIC_RELEASE);
+    }
+}
+// fn(q0, q1) over the n rows of dst: chunks of up to 16 rows from the counter, or the static split by thread
+template <typename F>
+inline void dyn_rows_run(struct ggml_tensor * dst, int ith, int nth, int64_t n, F && fn) {
+    if (dyn_chunks_enabled(nth) && n >= 4 * (int64_t) nth) {
+        int32_t * ctr = dyn_counter(dst);
+        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(16, n / (8 * (int64_t) nth)));
+        for (int64_t q0; (q0 = dyn_next(ctr, chunk)) < n; ) {
+            fn(q0, std::min<int64_t>(n, q0 + chunk));
+        }
+        dyn_done(ctr, nth);
+        return;
+    }
+    const int64_t d  = (n + nth - 1) / nth;
+    const int64_t q0 = d * ith;
+    const int64_t q1 = std::min<int64_t>(n, q0 + d);
+    if (q0 < q1) {
+        fn(q0, q1);
+    }
+}
+#endif
+
 // =============================================================================
 // Parameter Interning (mutex-guarded append-only std::deque, pointer-stable)
 // =============================================================================
@@ -964,16 +1013,12 @@ MODCHIP_AVX2_INLINE float fast_sigmoid_scalar_avx2(float x) {
     return _mm256_cvtss_f32(fast_sigmoid_ps_avx2(_mm256_set1_ps(x)));
 }
 
-MODCHIP_AVX2_FN inline void fused_situ_avx2(
+MODCHIP_AVX2_FN inline void fused_situ_avx2_rows(
         struct ggml_tensor * dst,
         const struct ggml_tensor * a,
         const struct ggml_tensor * b,
-        int ith, int nth, const SituParams p) {
-    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
-    const int64_t nrows = ne1 * ne2 * ne3;
-    const int64_t dr = (nrows + nth - 1) / nth;
-    const int64_t r0 = dr * ith;
-    const int64_t r1 = (r0 + dr < nrows) ? (r0 + dr) : nrows;
+        int64_t r0, int64_t r1, const SituParams p) {
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2];
     const bool has_lb = (p.lb > 0.0f);
 
     const __m256 vbeta    = _mm256_set1_ps(p.beta);
@@ -1019,17 +1064,24 @@ MODCHIP_AVX2_FN inline void fused_situ_avx2(
     }
 }
 
-MODCHIP_AVX2_FN inline void fused_clip_avx2(
-        struct ggml_tensor * dst, int ith, int nth, const ClipParams p) {
+inline void fused_situ_avx2(
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * a,
+        const struct ggml_tensor * b,
+        int ith, int nth, const SituParams p) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1] * dst->ne[2] * dst->ne[3], [&](int64_t q0, int64_t q1) {
+        fused_situ_avx2_rows(dst, a, b, q0, q1, p);
+    });
+}
+
+MODCHIP_AVX2_FN inline void fused_clip_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1, const ClipParams p) {
     const struct ggml_tensor * a     = dst->src[0];
     const struct ggml_tensor * scale = (p.scale_idx >= 0) ? dst->src[p.scale_idx] : nullptr;
     const struct ggml_tensor * tau   = (p.tau_idx   >= 0) ? dst->src[p.tau_idx]   : nullptr;
 
-    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
-    const int64_t nrows = ne1 * ne2 * ne3;
-    const int64_t dr = (nrows + nth - 1) / nth;
-    const int64_t r0 = dr * ith;
-    const int64_t r1 = (r0 + dr < nrows) ? (r0 + dr) : nrows;
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2];
+    const int64_t r0 = q0, r1 = q1;
 
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t i1  = r % ne1;
@@ -1113,16 +1165,21 @@ MODCHIP_AVX2_FN inline void fused_clip_avx2(
     }
 }
 
-MODCHIP_AVX2_FN inline void fused_mix_avx2(
-        struct ggml_tensor * dst, int ith, int nth, const MixParams p) {
+inline void fused_clip_avx2(
+        struct ggml_tensor * dst, int ith, int nth, const ClipParams p) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1] * dst->ne[2] * dst->ne[3], [&](int64_t q0, int64_t q1) {
+        fused_clip_avx2_rows(dst, q0, q1, p);
+    });
+}
+
+MODCHIP_AVX2_FN inline void fused_mix_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1, const MixParams p) {
     const struct ggml_tensor * query = dst->src[0];
     const int M = p.n_states;
-    const int64_t n_embd = dst->ne[0], n_q = dst->ne[1], n_tokens = dst->ne[2];
+    const int64_t n_embd = dst->ne[0], n_q = dst->ne[1];
     const float inv_n_embd = 1.0f / (float) n_embd;
 
-    const int64_t dt = (n_tokens + nth - 1) / nth;
-    const int64_t t0 = dt * ith;
-    const int64_t t1 = (t0 + dt < n_tokens) ? (t0 + dt) : n_tokens;
+    const int64_t t0 = q0, t1 = q1;
 
     const float * q_ptrs[8];
     for (int64_t q = 0; q < n_q; ++q) {
@@ -1249,15 +1306,20 @@ MODCHIP_AVX2_FN inline void fused_mix_avx2(
     }
 }
 
-MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2(
-        struct ggml_tensor * dst, int ith, int nth) {
+inline void fused_mix_avx2(
+        struct ggml_tensor * dst, int ith, int nth, const MixParams p) {
+    dyn_rows_run(dst, ith, nth, dst->ne[2], [&](int64_t q0, int64_t q1) {
+        fused_mix_avx2_rows(dst, q0, q1, p);
+    });
+}
+
+MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1) {
     const struct ggml_tensor * a = dst->src[0];
     const struct ggml_tensor * b = dst->src[1];
-    const int64_t n_embd = a->ne[0], n_tokens = dst->ne[1];
+    const int64_t n_embd = a->ne[0];
     const float inv_n = 1.0f / (float) n_embd;
-    const int64_t dt = (n_tokens + nth - 1) / nth;
-    const int64_t t0 = dt * ith;
-    const int64_t t1 = (t0 + dt < n_tokens) ? (t0 + dt) : n_tokens;
+    const int64_t t0 = q0, t1 = q1;
 
     for (int64_t t = t0; t < t1; ++t) {
         const float * xa = (const float *) ((const char *) a->data + t * a->nb[1]);
@@ -1289,16 +1351,21 @@ MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2(
     }
 }
 
-MODCHIP_AVX2_FN inline void fused_control_mix_avx2(
+inline void fused_dual_rms_concat_avx2(
         struct ggml_tensor * dst, int ith, int nth) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1], [&](int64_t q0, int64_t q1) {
+        fused_dual_rms_concat_avx2_rows(dst, q0, q1);
+    });
+}
+
+MODCHIP_AVX2_FN inline void fused_control_mix_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1) {
     const struct ggml_tensor * a_cur = dst->src[0];
     const struct ggml_tensor * a_msg = dst->src[1];
     const struct ggml_tensor * a_fgt = dst->src[2];
     const struct ggml_tensor * a_gn  = dst->src[3];
-    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1];
-    const int64_t dt = (ne1 + nth - 1) / nth;
-    const int64_t t0 = dt * ith;
-    const int64_t t1 = (t0 + dt < ne1) ? (t0 + dt) : ne1;
+    const int64_t ne0 = dst->ne[0];
+    const int64_t t0 = q0, t1 = q1;
 
     for (int64_t t = t0; t < t1; ++t) {
         const float * xc = (const float *) ((const char *) a_cur->data + t * a_cur->nb[1]);
@@ -1322,16 +1389,20 @@ MODCHIP_AVX2_FN inline void fused_control_mix_avx2(
     }
 }
 
-MODCHIP_AVX2_FN inline void fused_mul_sigmoid_avx2(
+inline void fused_control_mix_avx2(
+        struct ggml_tensor * dst, int ith, int nth) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1], [&](int64_t q0, int64_t q1) {
+        fused_control_mix_avx2_rows(dst, q0, q1);
+    });
+}
+
+MODCHIP_AVX2_FN inline void fused_mul_sigmoid_avx2_rows(
         struct ggml_tensor * dst,
         const struct ggml_tensor * a,
         const struct ggml_tensor * b,
-        int ith, int nth) {
-    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
-    const int64_t nrows = ne1 * ne2 * ne3;
-    const int64_t dr = (nrows + nth - 1) / nth;
-    const int64_t r0 = dr * ith;
-    const int64_t r1 = (r0 + dr < nrows) ? (r0 + dr) : nrows;
+        int64_t q0, int64_t q1) {
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2];
+    const int64_t r0 = q0, r1 = q1;
 
     for (int64_t r = r0; r < r1; ++r) {
         const int64_t i1 = r % ne1, rem = r / ne1, i2 = rem % ne2, i3 = rem / ne2;
@@ -1345,6 +1416,16 @@ MODCHIP_AVX2_FN inline void fused_mul_sigmoid_avx2(
         }
         for (; i0 < ne0; ++i0) y[i0] = xa[i0] / (1.0f + std::exp(-xb[i0]));
     }
+}
+
+inline void fused_mul_sigmoid_avx2(
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * a,
+        const struct ggml_tensor * b,
+        int ith, int nth) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1] * dst->ne[2] * dst->ne[3], [&](int64_t q0, int64_t q1) {
+        fused_mul_sigmoid_avx2_rows(dst, a, b, q0, q1);
+    });
 }
 
 MODCHIP_AVX2_FN inline void fused_rel_bias_gather_avx2(
@@ -1586,15 +1667,14 @@ inline void fused_mix_op(struct ggml_tensor * dst, int ith, int nth, void * user
 }
 
 #if MODCHIP_INK2_HAS_AVX2_TARGET
-MODCHIP_AVX2_FN inline void fused_convolve_avx2(
-        struct ggml_tensor * dst, int ith, int nth, const ConvParams & p) {
+MODCHIP_AVX2_FN inline void fused_convolve_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1, const ConvParams & p) {
     const struct ggml_tensor * cur     = dst->src[0];
     const struct ggml_tensor * x       = dst->src[1];
     const struct ggml_tensor * weight  = dst->src[2];
     const struct ggml_tensor * dynamic = p.has_dynamic ? dst->src[3] : nullptr;
 
     const int64_t n_channels   = dst->ne[0];
-    const int64_t n_tokens     = dst->ne[1];
     const int64_t n_conv       = p.n_conv;
     const int64_t n_seq_tokens = p.n_seq_tokens;
     const float   inv_sqrt     = p.inv_sqrt;
@@ -1602,9 +1682,7 @@ MODCHIP_AVX2_FN inline void fused_convolve_avx2(
     const int64_t n_heads  = dynamic ? (dynamic->ne[0] / n_conv) : 0;
     const int64_t head_dim = dynamic ? (n_channels / n_heads) : 1;
 
-    const int64_t dt = (n_tokens + nth - 1) / nth;
-    const int64_t t0 = dt * ith;
-    const int64_t t1 = (t0 + dt < n_tokens) ? (t0 + dt) : n_tokens;
+    const int64_t t0 = q0, t1 = q1;
 
     const size_t x_nb1 = x->nb[1];
     const size_t w_nb1 = weight->nb[1];
@@ -1708,6 +1786,13 @@ MODCHIP_AVX2_FN inline void fused_convolve_avx2(
             }
         }
     }
+}
+
+inline void fused_convolve_avx2(
+        struct ggml_tensor * dst, int ith, int nth, const ConvParams & p) {
+    dyn_rows_run(dst, ith, nth, dst->ne[1], [&](int64_t q0, int64_t q1) {
+        fused_convolve_avx2_rows(dst, q0, q1, p);
+    });
 }
 #endif
 
@@ -3567,7 +3652,7 @@ static inline void fused_moe_gate_up_situ_n1_avxvnni(
         const int32_t * route_pack, int64_t n_expert,
         const char * w_base, size_t w_nb1, size_t w_nb2, enum ggml_type w_type,
         float * out, int64_t d_ff, int64_t w0, int64_t w1,
-        const SituParams & sp, bool nt_pf) {
+        const SituParams & sp, bool nt_pf, int32_t * dyn_ctr = nullptr, int64_t dyn_chunk = 0) {
     const int nb     = (int) (K / 32);
     const bool is_iq4 = (w_type == GGML_TYPE_IQ4_NL);
 
@@ -3598,63 +3683,78 @@ static inline void fused_moe_gate_up_situ_n1_avxvnni(
     alignas(32) float g_buf[256];
     alignas(32) float u_buf[256];
 
-    for (int64_t idx = w0; idx < w1; ) {
-        const int64_t e  = idx / d_ff;
-        const int64_t j0 = idx % d_ff;
-        const int64_t j1 = std::min<int64_t>(d_ff, std::min<int64_t>(j0 + (w1 - idx), j0 + 256));
-        const int64_t cnt = j1 - j0;
+    // modchip: with dyn_ctr the threads take chunks of dyn_chunk outputs from a shared counter, so the P-cores
+    // take more of them; every output is computed the same way in any chunk
+    int64_t r_w0 = w0, r_w1 = w1;
+    for (;;) {
+        if (dyn_ctr) {
+            r_w0 = dyn_next(dyn_ctr, dyn_chunk);
+            if (r_w0 >= w1) {
+                break;
+            }
+            r_w1 = std::min<int64_t>(w1, r_w0 + dyn_chunk);
+        }
+        for (int64_t idx = r_w0; idx < r_w1; ) {
+            const int64_t e  = idx / d_ff;
+            const int64_t j0 = idx % d_ff;
+            const int64_t j1 = std::min<int64_t>(d_ff, std::min<int64_t>(j0 + (r_w1 - idx), j0 + 256));
+            const int64_t cnt = j1 - j0;
 
-        const int32_t eid = route_pack[e];
-        if (eid < 0 || (int64_t) eid >= n_expert) {
+            const int32_t eid = route_pack[e];
+            if (eid < 0 || (int64_t) eid >= n_expert) {
+                float * dst_row = out + e * d_ff + j0;
+                for (int64_t j = 0; j < cnt; ++j) dst_row[j] = 0.0f;
+                idx += cnt;
+                continue;
+            }
+            const char * exp_base = w_base + (int64_t) eid * w_nb2;
+
+            if (is_iq4) {
+                for (int64_t j = 0; j < cnt; ++j) {
+                    g_buf[j] = dot_iq4_nl_precomp_avxvnni(
+                        (const Iq4NlBlkRaw *) (exp_base + (j0 + j) * w_nb1),
+                        nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
+                }
+                for (int64_t j = 0; j < cnt; ++j) {
+                    u_buf[j] = dot_iq4_nl_precomp_avxvnni(
+                        (const Iq4NlBlkRaw *) (exp_base + (d_ff + j0 + j) * w_nb1),
+                        nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
+                }
+            } else {
+                for (int64_t j = 0; j < cnt; ++j) {
+                    g_buf[j] = dot_mxfp4_precomp_avxvnni(
+                        (const MxFp4BlkRaw *) (exp_base + (j0 + j) * w_nb1),
+                        nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
+                }
+                for (int64_t j = 0; j < cnt; ++j) {
+                    u_buf[j] = dot_mxfp4_precomp_avxvnni(
+                        (const MxFp4BlkRaw *) (exp_base + (d_ff + j0 + j) * w_nb1),
+                        nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
+                }
+            }
+
             float * dst_row = out + e * d_ff + j0;
-            for (int64_t j = 0; j < cnt; ++j) dst_row[j] = 0.0f;
+            int64_t j = 0;
+            for (; j + 7 < cnt; j += 8) {
+                const __m256 vg = _mm256_loadu_ps(g_buf + j);
+                __m256 vu       = _mm256_loadu_ps(u_buf + j);
+                __m256 act      = _mm256_mul_ps(_mm256_mul_ps(vbeta, fast_tanh_ps_avx2(_mm256_mul_ps(vg, vinv_beta))), fast_sigmoid_ps_avx2(vg));
+                if (has_lb) {
+                    vu = _mm256_mul_ps(vlb, fast_tanh_ps_avx2(_mm256_mul_ps(vu, vinv_lb)));
+                }
+                _mm256_storeu_ps(dst_row + j, _mm256_mul_ps(act, vu));
+            }
+            for (; j < cnt; ++j) {
+                const float g = g_buf[j];
+                const float u = u_buf[j];
+                const float act = (sp.beta * fast_tanh_scalar_avx2(g * sp.inv_beta)) * fast_sigmoid_scalar_avx2(g);
+                dst_row[j] = has_lb ? (act * (sp.lb * fast_tanh_scalar_avx2(u * sp.inv_lb))) : (act * u);
+            }
             idx += cnt;
-            continue;
         }
-        const char * exp_base = w_base + (int64_t) eid * w_nb2;
-
-        if (is_iq4) {
-            for (int64_t j = 0; j < cnt; ++j) {
-                g_buf[j] = dot_iq4_nl_precomp_avxvnni(
-                    (const Iq4NlBlkRaw *) (exp_base + (j0 + j) * w_nb1),
-                    nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
-            }
-            for (int64_t j = 0; j < cnt; ++j) {
-                u_buf[j] = dot_iq4_nl_precomp_avxvnni(
-                    (const Iq4NlBlkRaw *) (exp_base + (d_ff + j0 + j) * w_nb1),
-                    nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
-            }
-        } else {
-            for (int64_t j = 0; j < cnt; ++j) {
-                g_buf[j] = dot_mxfp4_precomp_avxvnni(
-                    (const MxFp4BlkRaw *) (exp_base + (j0 + j) * w_nb1),
-                    nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
-            }
-            for (int64_t j = 0; j < cnt; ++j) {
-                u_buf[j] = dot_mxfp4_precomp_avxvnni(
-                    (const MxFp4BlkRaw *) (exp_base + (d_ff + j0 + j) * w_nb1),
-                    nb, y_vec, y_bias, y_d, lut256, m4b128, nt_pf);
-            }
+        if (!dyn_ctr) {
+            break;
         }
-
-        float * dst_row = out + e * d_ff + j0;
-        int64_t j = 0;
-        for (; j + 7 < cnt; j += 8) {
-            const __m256 vg = _mm256_load_ps(g_buf + j);
-            __m256 vu       = _mm256_load_ps(u_buf + j);
-            __m256 act      = _mm256_mul_ps(_mm256_mul_ps(vbeta, fast_tanh_ps_avx2(_mm256_mul_ps(vg, vinv_beta))), fast_sigmoid_ps_avx2(vg));
-            if (has_lb) {
-                vu = _mm256_mul_ps(vlb, fast_tanh_ps_avx2(_mm256_mul_ps(vu, vinv_lb)));
-            }
-            _mm256_storeu_ps(dst_row + j, _mm256_mul_ps(act, vu));
-        }
-        for (; j < cnt; ++j) {
-            const float g = g_buf[j];
-            const float u = u_buf[j];
-            const float act = (sp.beta * fast_tanh_scalar_avx2(g * sp.inv_beta)) * fast_sigmoid_scalar_avx2(g);
-            dst_row[j] = has_lb ? (act * (sp.lb * fast_tanh_scalar_avx2(u * sp.inv_lb))) : (act * u);
-        }
-        idx += cnt;
     }
 }
 
@@ -3712,12 +3812,83 @@ static inline void fused_moe_down_sum_n1_avxvnni(
     }
     for (int64_t i = 0; i < cnt; ++i) out[r0 + i] = acc_out[i];
 }
+
+#endif
+
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+// modchip: relative attention bias table minus the sink logit, out[b, c] = dot(w[:, b], r[:, c]) - s[c] for the bins
+// [b0, b1) and the columns [c0, c1); bin NB is the zero row that ggml_pad adds. Every dot rounds the K (8, 16 or 24)
+// products and adds them in order from +0, as the vectorized tail of ggml_vec_dot_f32 does for K < GGML_F32_STEP, so
+// the table is bit-identical to ggml_sub(ggml_mul_mat(ggml_pad(w, 0, 1), r), s). The empty asm keeps each product
+// rounded (no FMA contraction). w is transposed per call into blocks of 8 bins.
+MODCHIP_AVX2_FN
+static void rel_bias_table_avx2(
+        const float * w, int64_t K, int64_t NB,
+        const float * r, size_t r_nb1, size_t r_nb2, int64_t H,
+        const float * sk, float * out, size_t o_nb1, size_t o_nb2,
+        int64_t b0, int64_t b1, int64_t c0, int64_t c1) {
+    const int64_t bv1 = std::min<int64_t>(b1, NB) & ~(int64_t) 7;   // end of the full blocks of real bins
+    const int64_t nbk = bv1 > b0 ? (bv1 - b0) / 8 : 0;
+    static thread_local std::vector<float> tl_wt;
+    if ((int64_t) tl_wt.size() < nbk * K * 8) {
+        tl_wt.resize(nbk * K * 8);
+    }
+    float * wt = tl_wt.data();
+    for (int64_t q = 0; q < nbk; ++q) {
+        for (int64_t k = 0; k < K; ++k) {
+            for (int j = 0; j < 8; ++j) {
+                wt[(q*K + k)*8 + j] = w[(b0 + q*8 + j)*K + k];
+            }
+        }
+    }
+    const float zero_row[32] = {};
+    for (int64_t c = c0; c < c1; ++c) {
+        const int64_t h = c % H, t = c / H;
+        const float * rc = (const float *) ((const char *) r + h*r_nb1 + t*r_nb2);
+        float * oc = (float *) ((char *) out + h*o_nb1 + t*o_nb2);
+        const float sc = sk[c];
+        const __m256 vs = _mm256_set1_ps(sc);
+        for (int64_t q = 0; q < nbk; ++q) {
+            const float * wq = wt + q*K*8;
+            __m256 acc = _mm256_setzero_ps();
+            for (int64_t k = 0; k < K; ++k) {
+                __m256 pr = _mm256_mul_ps(_mm256_loadu_ps(wq + k*8), _mm256_broadcast_ss(rc + k));
+                __asm__("" : "+x"(pr));
+                acc = _mm256_add_ps(acc, pr);
+            }
+            _mm256_storeu_ps(oc + b0 + q*8, _mm256_sub_ps(acc, vs));
+        }
+        for (int64_t b = b0 + nbk*8; b < b1; ++b) {
+            const float * wb = b < NB ? w + b*K : zero_row;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                float pr = wb[k] * rc[k];
+                __asm__("" : "+x"(pr));
+                acc = acc + pr;
+            }
+            oc[b] = acc - sc;
+        }
+    }
+}
 #endif
 
 #undef MODCHIP_AVX2_FN
 #undef MODCHIP_AVX2_INLINE
 #undef MODCHIP_AVXVNNI_FN
 #undef MODCHIP_AVXVNNI_INLINE
+
+#if MODCHIP_INK2_HAS_AVXVNNI_TARGET
+// modchip: the n=1 MoE gate_up AVX-VNNI kernel takes dynamic chunks (see dyn_chunks_enabled); the AVX-512 hosts keep
+// their own kernel
+static inline bool moe_dyn_active(int nth) {
+#if MODCHIP_INK2_HAS_AVX512_TARGET
+    if (has_avx512_vnni()) {
+        return false;
+    }
+#endif
+    return dyn_chunks_enabled(nth) && has_avx_vnni();
+}
+#endif
 
 static inline void fused_moe_gate_up_situ_n1_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     const SituParams sp = *static_cast<const SituParams *>(userdata);
@@ -3730,6 +3901,18 @@ static inline void fused_moe_gate_up_situ_n1_op(struct ggml_tensor * dst, int it
     const int64_t dw     = (total + nth - 1) / nth;
     const int64_t w0     = dw * ith;
     const int64_t w1     = std::min<int64_t>(total, w0 + dw);
+#if MODCHIP_INK2_HAS_AVXVNNI_TARGET
+    if (x_t->ne[0] <= 8192 && moe_dyn_active(nth)) {
+        int32_t * ctr = dyn_counter(dst);
+        fused_moe_gate_up_situ_n1_avxvnni(
+            (const float *) x_t->data, x_t->ne[0],
+            (const int32_t *) rp_t->data, w_t->ne[2],
+            (const char *) w_t->data, w_t->nb[1], w_t->nb[2], w_t->type,
+            (float *) dst->data, d_ff, 0, total, sp, nt_stream_enabled(), ctr, 64);
+        dyn_done(ctr, nth);
+        return;
+    }
+#endif
     if (w0 >= w1) return;
 
 #if MODCHIP_INK2_HAS_AVX512_TARGET
@@ -3897,6 +4080,64 @@ static inline void fused_moe_down_sum_n1_op(struct ggml_tensor * dst, int ith, i
             out[r] += we * sum;
         }
     }
+}
+
+// modchip: MODCHIP_INK2_REL_BIAS=0 keeps ggml_sub(ggml_mul_mat(ggml_pad(...))) for the relative attention bias; unset or
+// 1: fused table on AVX2 hosts without AVX-512, 2: on every AVX2 host.
+inline bool rel_bias_fuse_enabled() {
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_REL_BIAS");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en && has_avx2_fma();
+#else
+    return false;
+#endif
+}
+
+// w [K, NB] (relative bias weights), r [K, H, T], s with H*T values; the result is [NB + 1, H, T]
+inline bool rel_bias_fusable(const struct ggml_tensor * w, const struct ggml_tensor * r, const struct ggml_tensor * sk) {
+    return rel_bias_fuse_enabled() &&
+        w && r && sk && w->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && sk->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(sk) && r->nb[0] == sizeof(float) && r->ne[3] == 1 &&
+        w->ne[0] == r->ne[0] && (w->ne[0] % 8) == 0 && w->ne[0] < 32 && ggml_n_dims(w) <= 2 &&
+        ggml_nelements(sk) == r->ne[1] * r->ne[2] &&
+        tensor_is_plain_cpu(w) && tensor_on_cpu(r) && tensor_on_cpu(sk);
+}
+
+static inline void fused_rel_bias_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const struct ggml_tensor * w  = dst->src[0];
+    const struct ggml_tensor * r  = dst->src[1];
+    const struct ggml_tensor * sk = dst->src[2];
+    const int64_t K = w->ne[0], NB = w->ne[1], H = r->ne[1];
+    const int64_t n_out  = dst->ne[0];
+    const int64_t n_cols = r->ne[1] * r->ne[2];
+    GGML_ASSERT(n_out == NB + 1 && dst->ne[1] == H && dst->ne[2] == r->ne[2]);
+    // many columns (prefill): split them; few (decode): split the bins in blocks of 8, so each thread transposes less
+    int64_t b0 = 0, b1 = n_out, c0 = 0, c1 = n_cols;
+    if (n_cols >= 8 * (int64_t) nth) {
+        const int64_t dc = (n_cols + nth - 1) / nth;
+        c0 = std::min<int64_t>(n_cols, dc * ith);
+        c1 = std::min<int64_t>(n_cols, c0 + dc);
+    } else {
+        const int64_t db = ((n_out + nth - 1) / nth + 7) & ~(int64_t) 7;
+        b0 = std::min<int64_t>(n_out, db * ith);
+        b1 = std::min<int64_t>(n_out, b0 + db);
+    }
+    if (b0 >= b1 || c0 >= c1) {
+        return;
+    }
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    rel_bias_table_avx2((const float *) w->data, K, NB,
+                        (const float *) r->data, r->nb[1], r->nb[2], H,
+                        (const float *) sk->data, (float *) dst->data, dst->nb[1], dst->nb[2],
+                        b0, b1, c0, c1);
+#else
+    GGML_ABORT("fused_rel_bias_op needs AVX2");
+#endif
 }
 
 } // namespace modchip_ink2

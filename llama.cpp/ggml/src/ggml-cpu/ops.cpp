@@ -10257,6 +10257,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * bias      = dst->src[6];
+    const ggml_tensor * bias_idxs = dst->src[7];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -10335,6 +10337,17 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
     (void) all_slopes_pos;
 
     const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+
+    // indexed bias, as in the one-chunk path: the mask value becomes (mask + bias[bins[ic]]) * slope
+    const int32_t * bins   = nullptr;
+    const int64_t   n_bins = bias ? bias->ne[0] : 0;
+    const float *   brow[GGML_FA_GQA_MAX] = {};
+    if (bias) {
+        bins = (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]);
+        for (int g = 0; g < g_cnt; ++g) {
+            brow[g] = (const float *) ((const char *) bias->data + (iq3*neq1 + iq1)*bias->nb[2] + (h0 + g)*bias->nb[1]);
+        }
+    }
 
     const bool mask_shared   = (!mask || mask->ne[2] == 1);
     const ggml_fp16_t * mp0  = mp[0];
@@ -10480,7 +10493,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
         }
 
         bool any_active = false;
-        if (mask_shared) {
+        if (bins) {
+            const int32_t bin = bins[ic];
+            GGML_ASSERT(bin >= 0 && bin < n_bins);
+            const float m_base = mask_shared && mp0 ? GGML_CPU_FP16_TO_FP32(mp0[ic]) : 0.0f;
+            for (int g = 0; g < g_cnt; ++g) {
+                float mg = mask_shared ? m_base : (mp[g] ? GGML_CPU_FP16_TO_FP32(mp[g][ic]) : 0.0f);
+                mg += brow[g][bin];
+                const float m = mg * slope[g];
+                mv_buf[blk_cnt][g]  = m;
+                act_buf[blk_cnt][g] = (m != -INFINITY);
+                any_active |= act_buf[blk_cnt][g];
+            }
+        } else if (mask_shared) {
             const float m_base = mp0 ? GGML_CPU_FP16_TO_FP32(mp0[ic]) : 0.0f;
             for (int g = 0; g < g_cnt; ++g) {
                 const float m = m_base * slope[g];
@@ -10613,6 +10638,19 @@ static inline uint64_t mc_fa_visible_cols(const float * mask32, int rows, int kv
         vis |= (uint64_t) (unsigned) _mm256_movemask_ps(acc) << g8;
     }
     return kv_tile >= 64 ? vis : vis & ((1ull << kv_tile) - 1);
+}
+#endif
+
+#if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_BIAS_PACK=0 keeps the scalar pack of mask + indexed bias in the tiled FA; unset or 1: the AVX2 pack
+// on hosts without AVX-512, 2: everywhere. Same values (see fa_avx2_pack_mask_f16_bias).
+static bool mc_fa_bias_pack_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_BIAS_PACK");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
 }
 #endif
 
@@ -10778,6 +10816,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         if (head_slope > 0.0f && !bias) {
             fa_avx2_pack_mask_f16(mask, (int) iq1, iq2, (int) iq3, tile_rows, ic, kv_tile, KV_TILE_SZ, head_slope, mask32);
             return false;
+        }
+        if (bias && bias_idxs && mc_fa_bias_pack_enabled()) {
+            return fa_avx2_pack_mask_f16_bias(mask, bias, bias_idxs, neq1, (int) iq1, iq2, (int) iq3, tile_rows, ic, kv_tile,
+                                              KV_TILE_SZ, head_slope, mask32);
         }
 #endif
         bool can_skip = true;
@@ -11321,6 +11363,16 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+// modchip: MODCHIP_FA_GQA_BIAS=0 sends FA with an indexed bias (inkling2 relative bias) to the one-chunk path
+// instead of the GQA decode chunk
+static bool mc_fa_gqa_bias_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_GQA_BIAS");
+        return !(e && e[0] != '\0' && atoi(e) == 0);
+    }();
+    return en;
+}
+
 // modchip: MODCHIP_FA_TAIL_SPLIT=0 keeps whole head groups for every tiled prefill task
 static bool mc_fa_tail_split_enabled(void) {
     static const bool en = [] {
@@ -11421,7 +11473,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                (neq1 == 1 || (neq1 <= gqa_rows_max && neq3 == 1)) && (q->type == GGML_TYPE_F32) &&
                                kv_is_quant_ok && (DK <= 512 && DV <= 512) &&
                                (rk2 == rv2 && rk3 == rv3) &&
-                               dst->src[6] == nullptr; // the GQA chunk does not add the attention bias
+                               (dst->src[6] == nullptr || mc_fa_gqa_bias_enabled());
 
     if (gqa_decode_ok) {
         const int64_t g_blk  = std::min<int64_t>(GGML_FA_GQA_MAX, rk2);

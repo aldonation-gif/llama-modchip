@@ -224,6 +224,52 @@ static inline void fa_avx2_pack_mask_f16(
     }
 }
 
+// modchip: mask plus the indexed relative bias of one head (FA src[6]/src[7]), times the slope, as the scalar loop of
+// the tiled FA computes it (one rounding for the add, one for the product); 8 columns per step with a gather of the bias
+// bins. The bins are range checked as there. Returns true when every packed value of the tile is -inf.
+static inline bool fa_avx2_pack_mask_f16_bias(
+        const ggml_tensor * mask, const ggml_tensor * bias, const ggml_tensor * bias_idxs,
+        int64_t neq1, int iq1, int iq2, int iq3, int tile_rows,
+        int64_t ic, int kv_tile, int kv_tile_sz, float slope,
+        float * GGML_RESTRICT mask32) {
+    const int64_t n_bins = bias->ne[0];
+    const __m256  v_slope = _mm256_set1_ps(slope);
+    const __m256  v_ninf  = _mm256_set1_ps(-INFINITY);
+    const __m256i v_zero  = _mm256_setzero_si256();
+    const __m256i v_bmax  = _mm256_set1_epi32((int32_t) (n_bins - 1));
+    __m256 v_vis = _mm256_setzero_ps();
+    bool vis = false;
+    for (int tq = 0; tq < tile_rows; ++tq) {
+        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data + (iq1 + tq)*mask->nb[1] +
+            (iq2 % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]) + ic;
+        const float   * brow = (const float *)   ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]);
+        const int32_t * bins = (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) + ic;
+        float * dst_row = mask32 + tq * kv_tile_sz;
+        int tk = 0;
+        for (; tk + 8 <= kv_tile; tk += 8) {
+            const __m256i idx = _mm256_loadu_si256((const __m256i *) (bins + tk));
+            const __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi32(v_zero, idx), _mm256_cmpgt_epi32(idx, v_bmax));
+            GGML_ASSERT(_mm256_testz_si256(bad, bad));
+            const __m256 b = _mm256_i32gather_ps(brow, idx, 4);
+            const __m256 m = _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (mp + tk))), b);
+            const __m256 r = _mm256_mul_ps(v_slope, m);
+            _mm256_storeu_ps(dst_row + tk, r);
+            v_vis = _mm256_or_ps(v_vis, _mm256_cmp_ps(r, v_ninf, _CMP_NEQ_UQ));
+        }
+        for (; tk < kv_tile; ++tk) {
+            GGML_ASSERT(bins[tk] >= 0 && bins[tk] < n_bins);
+            float m = fa_fp16_to_fp32(mp[tk]);
+            m += brow[bins[tk]];
+            dst_row[tk] = slope * m;
+            vis |= dst_row[tk] != -INFINITY;
+        }
+        for (; tk < kv_tile_sz; ++tk) {
+            dst_row[tk] = -INFINITY;
+        }
+    }
+    return !vis && _mm256_movemask_ps(v_vis) == 0;
+}
+
 static inline __m128i fa_iq4nl_lut128() {
     return _mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
 }

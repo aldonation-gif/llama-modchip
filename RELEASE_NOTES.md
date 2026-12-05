@@ -18,13 +18,20 @@
    - **Attention / indexer:** GQA FlashAttention for 2–8 token batches, dead KV columns skipped in the tiled FA, one-head tail tasks, blocked `LIGHTNING_INDEXER`.
    - **MTP / sampling / server:** draft head on a 98,304-token vocabulary (draft only, the verify uses the full head), deferred MTP catch-up, top-k straight from the logits, token probabilities without 248k serial `expf`, no sampler clone per verify, radix `ARGSORT`, `ROPE` cache over the rotated dims only, `SET_ROWS` split for few rows.
    - **Windows I/O:** asynchronous and mapped PLE gather with a persistent worker and next-ubatch prefetch.
-4. **Validation:** every bit-identical optimization gives the same output with its switch on and off (greedy text, top-5 logprobs with and without MTP, perplexity `3.9900` on 8 chunks of 512); `test-llama-archs` 162/162; graph-level differential tests of the new GDN and conv fusions with the graph allocator (864 + 90 + 108 cases, 1/4/10 threads), also on an OpenMP build. Not bit-identical by design: the K-quant panels and the small-batch FlashAttention (perplexity `3.9900` vs `3.9526` for plain v3.3 on the same chunks). No AVX-512 instruction in the AVX2 builds (`0 %zmm`).
+   - **`Inkling-2-Mini` (`inkling2_loop`):** the GQA FlashAttention decode kernel takes the indexed relative bias (`src[6]`/`src[7]`; before, decode with the bias fell back to the scalar `one_chunk` path, ~12% of the decode graph; `MODCHIP_FA_GQA_BIAS=0` keeps the old path), the relative bias table `ggml_sub(ggml_mul_mat(ggml_pad(attn_rel_bias), Rcur), sinks)` as one AVX2 op that adds the rounded products in order as `ggml_vec_dot_f32` does for `K < 32` (`MODCHIP_INK2_REL_BIAS`), dynamic row chunks from a counter in `op_params` for the `n=1` MoE gate_up AVX-VNNI kernel and the AVX2 SITU / clip / mix / dual RMS concat / control mix / mul sigmoid / convolve ops (`MODCHIP_INK2_DYN`), and an AVX2 pack of mask + indexed bias with a gather in the tiled FA (`MODCHIP_FA_BIAS_PACK`).
+4. **Validation:** every bit-identical optimization gives the same output with its switch on and off (greedy text, top-5 logprobs with and without MTP, perplexity `3.9900` on 8 chunks of 512); `test-llama-archs` 162/162; graph-level differential tests of the new GDN and conv fusions with the graph allocator (864 + 90 + 108 cases, 1/4/10 threads), also on an OpenMP build. Not bit-identical by design: the K-quant panels and the small-batch FlashAttention (perplexity `3.9900` vs `3.9526` for plain v3.3 on the same chunks). `Inkling-2-Mini`: the bias table, dynamic chunks and bias pack give the same greedy text and top-5 probabilities on and off (pthread and OpenMP builds, short and ~490-token prompts); the GQA decode FA with the bias is not bit-identical (block online softmax): decode KLD `0.0047` vs the scalar path, same top-1 `97.3%` (the existing split-KV FA path gives `0.0029` / `97.5%` on the same test); `test-backend-ops -o FLASH_ATTN_EXT` 6054/6054. No AVX-512 instruction in the AVX2 builds (`0 %zmm`).
 5. **Measured** (Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`, `-t 10`, FA on, KV `q8_0`; persistent `llama-server`, 295-token prompt + 128 generated, builds interleaved; medians):
 
    | Build | Decode, MTP `n_max 2` | Decode, no MTP | Prefill (server) | `pp512` | `tg64` |
    |---|---|---|---|---|---|
    | `llama-modchip v3.3.0` on `llama.cpp @ 4066b9d4`, without these optimizations | `7.71 t/s` | `6.97 t/s` | `20.2 t/s` | `23.1 t/s` | `7.10 t/s` |
    | **This tree** | **`13.50 t/s`** (`+75%`) | **`9.11 t/s`** (`+31%`) | **`59.2 t/s`** (`x2.9`) | **`60.4 t/s`** (`x2.6`) | **`9.38 t/s`** |
+6. **Measured on `Inkling-2-Mini`** (`Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf`, same host and settings, same binary with the four `Inkling` switches off and on, interleaved A B B A; medians):
+
+   | Build | Prefill (server, ~330-token prompt) | Decode (128 tokens) | Prefill, 2590-token prompt | Decode after 2.6K tokens of context |
+   |---|---|---|---|---|
+   | Previous tree (switches off) | `33.9 t/s` | `5.96 t/s` | `34.0 t/s` | `4.86 t/s` |
+   | **This tree** | **`38.4 t/s`** (`+13%`) | **`6.83 t/s`** (`+15%`) | **`38.2 t/s`** (`+12%`) | **`6.49 t/s`** (`+34%`) |
 
 ---
 
