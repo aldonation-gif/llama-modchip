@@ -416,16 +416,32 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
                     n_tasks_apply,
                     nullptr);
         }
-        const int n_tasks_cat = modchip_ink2::choose_n_tasks(2 * n_embd * n_tokens, n_tokens);
-        ggml_tensor * cat_args[2] = { cur, message };
-        ggml_tensor * gate = ggml_custom_4d(
-                ctx0, GGML_TYPE_F32,
-                2 * n_embd, n_tokens, 1, 1,
-                cat_args, 2,
-                modchip_ink2::fused_dual_rms_concat_op,
-                n_tasks_cat,
-                nullptr);
-        gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+        ggml_tensor * gate = nullptr;
+        if ((!loras || loras->empty()) && modchip_ink2::ctrl_down_rms_fusable(loop.ctrl_down[ctrl], cur, message)) {
+            // modchip: dual rms norm + ctrl_down in one op, same values (see ctrl_down_rms_avx2_tokens)
+            ggml_tensor * dr_args[3] = { cur, message, loop.ctrl_down[ctrl] };
+            gate = ggml_custom_4d(ctx0, GGML_TYPE_F32, loop.ctrl_down[ctrl]->ne[1], n_tokens, 1, 1, dr_args, 3,
+                    modchip_ink2::fused_ctrl_down_rms_op, GGML_N_TASKS_MAX, nullptr);
+        } else {
+            const int n_tasks_cat = modchip_ink2::choose_n_tasks(2 * n_embd * n_tokens, n_tokens);
+            ggml_tensor * cat_args[2] = { cur, message };
+            gate = ggml_custom_4d(
+                    ctx0, GGML_TYPE_F32,
+                    2 * n_embd, n_tokens, 1, 1,
+                    cat_args, 2,
+                    modchip_ink2::fused_dual_rms_concat_op,
+                    n_tasks_cat,
+                    nullptr);
+            gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+        }
+
+        // modchip: prefill gain, forget and mix in one op, same values (see ctrl_gfmix_avx2_rows)
+        if ((!loras || loras->empty()) &&
+            modchip_ink2::ctrl_fusable(loop.ctrl_gain[ctrl], loop.ctrl_forget[ctrl], gate, cur, message)) {
+            ggml_tensor * gf_args[5] = { cur, message, gate, loop.ctrl_gain[ctrl], loop.ctrl_forget[ctrl] };
+            return ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, gf_args, 5,
+                    modchip_ink2::fused_ctrl_gfmix_op, GGML_N_TASKS_MAX, nullptr);
+        }
 
         ggml_tensor * gain_raw   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
         ggml_tensor * forget_raw = build_lora_mm(loop.ctrl_forget[ctrl], gate);

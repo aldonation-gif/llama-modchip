@@ -58,12 +58,46 @@ static void mc_fa_rel_bias_row_ref(const float * wt, int64_t K, int64_t NB, cons
 }
 
 #if defined(__AVX2__) && defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
-// same values 8 bins at a time, 4 blocks interleaved; the empty asm keeps every product rounded
+// modchip: MODCHIP_INK2_BIAS_ROWS8=0 interleaves 4 blocks of 8 bins in the bias rows; unset or 1: 8 blocks (faster on
+// both core types) on hosts without AVX-512, 2: everywhere. Every block keeps its own chain: same values.
+static bool mc_fa_bias_rows8_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_INK2_BIAS_ROWS8");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
+// same values 8 bins at a time, 8 (or 4) blocks interleaved; the empty asm keeps every product rounded
 static void mc_fa_rel_bias_row_avx2(const float * wt, int64_t K, int64_t NB, const float * rc, float sc, float * out,
                                     int64_t q0, int64_t q1) {
     const __m256  vs  = _mm256_set1_ps(sc);
     const int64_t nbk = q1;
     int64_t q = q0;
+    if (mc_fa_bias_rows8_enabled()) {
+        for (; q + 8 <= nbk; q += 8) {
+            const float * w0 = wt + q*K*8;
+            __m256 a[8];
+            for (int b = 0; b < 8; ++b) {
+                a[b] = _mm256_setzero_ps();
+            }
+            for (int64_t k = 0; k < K; ++k) {
+                const __m256 vr = _mm256_broadcast_ss(rc + k);
+                __m256 p[8];
+                for (int b = 0; b < 8; ++b) {
+                    p[b] = _mm256_mul_ps(_mm256_loadu_ps(w0 + (b*K + k)*8), vr);
+                    __asm__("" : "+x"(p[b]));
+                }
+                for (int b = 0; b < 8; ++b) {
+                    a[b] = _mm256_add_ps(a[b], p[b]);
+                }
+            }
+            for (int b = 0; b < 8; ++b) {
+                _mm256_storeu_ps(out + (q + b)*8, _mm256_sub_ps(a[b], vs));
+            }
+        }
+    }
     for (; q + 4 <= nbk; q += 4) {
         const float * w0 = wt + q*K*8;
         __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
@@ -104,10 +138,47 @@ static void mc_fa_rel_bias_row_avx2(const float * wt, int64_t K, int64_t NB, con
 }
 #endif
 
+#if defined(__AVX2__)
+// modchip: MODCHIP_INK2_BINS_RANGE=0 scans the bins indices of a lazy bias row one at a time; unset or 1: 8 at a time
+// (AVX2 integer min/max) on hosts without AVX-512, 2: everywhere. Same range.
+static bool mc_fa_bins_range_avx2_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_INK2_BINS_RANGE");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+#endif
+
 // [lo, hi) of the distance bins (below the pad bin NB) in a row of n bins indices; lo == hi when every bin is NB
 static void mc_fa_bins_range(const int32_t * bins, int64_t n, int32_t NB, int64_t * lo, int64_t * hi) {
     int32_t mn = NB, mx = -1;
-    for (int64_t j = 0; j < n; ++j) {
+    int64_t j = 0;
+#if defined(__AVX2__)
+    if (n >= 8 && mc_fa_bins_range_avx2_enabled()) {
+        // a bin >= NB gives NB to the min and -1 to the max: skipped, as below
+        const __m256i vnb = _mm256_set1_epi32(NB);
+        const __m256i vm1 = _mm256_set1_epi32(-1);
+        __m256i vmn = vnb;
+        __m256i vmx = vm1;
+        for (; j + 8 <= n; j += 8) {
+            const __m256i b  = _mm256_loadu_si256((const __m256i *) (bins + j));
+            const __m256i ok = _mm256_cmpgt_epi32(vnb, b);
+            vmn = _mm256_min_epi32(vmn, _mm256_blendv_epi8(vnb, b, ok));
+            vmx = _mm256_max_epi32(vmx, _mm256_blendv_epi8(vm1, b, ok));
+        }
+        __m128i m = _mm_min_epi32(_mm256_castsi256_si128(vmn), _mm256_extracti128_si256(vmn, 1));
+        __m128i x = _mm_max_epi32(_mm256_castsi256_si128(vmx), _mm256_extracti128_si256(vmx, 1));
+        m = _mm_min_epi32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(1, 0, 3, 2)));
+        x = _mm_max_epi32(x, _mm_shuffle_epi32(x, _MM_SHUFFLE(1, 0, 3, 2)));
+        m = _mm_min_epi32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(2, 3, 0, 1)));
+        x = _mm_max_epi32(x, _mm_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1)));
+        mn = _mm_cvtsi128_si32(m);
+        mx = _mm_cvtsi128_si32(x);
+    }
+#endif
+    for (; j < n; ++j) {
         const int32_t b = bins[j];
         if (b < NB) {
             mn = b < mn ? b : mn;

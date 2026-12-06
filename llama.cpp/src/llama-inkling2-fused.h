@@ -1328,20 +1328,10 @@ inline void fused_mix_avx2(
     });
 }
 
-MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2_rows(
-        struct ggml_tensor * dst, int64_t q0, int64_t q1) {
-    const struct ggml_tensor * a = dst->src[0];
-    const struct ggml_tensor * b = dst->src[1];
-    const int64_t n_embd = a->ne[0];
-    const float inv_n = 1.0f / (float) n_embd;
-    const int64_t t0 = q0, t1 = q1;
-
-    for (int64_t t = t0; t < t1; ++t) {
-        const float * xa = (const float *) ((const char *) a->data + t * a->nb[1]);
-        const float * xb = (const float *) ((const char *) b->data + t * b->nb[1]);
-        float       * y0 = (float *)       ((char *) dst->data     + t * dst->nb[1]);
-        float       * y1 = y0 + n_embd;
-
+// [rms_norm(xa); rms_norm(xb)] of one token into y0, y1 (n_embd floats each)
+MODCHIP_AVX2_INLINE void dual_rms_row_avx2(const float * xa, const float * xb, float * y0, float * y1, int64_t n_embd,
+                                           float inv_n) {
+    {
         __m256 va = _mm256_setzero_ps(), vb = _mm256_setzero_ps();
         int64_t i = 0;
         for (; i + 7 < n_embd; i += 8) {
@@ -1363,6 +1353,20 @@ MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2_rows(
             _mm256_storeu_ps(y1 + i, _mm256_mul_ps(_mm256_loadu_ps(xb + i), vrb));
         }
         for (; i < n_embd; ++i) { y0[i] = xa[i] * ra; y1[i] = xb[i] * rb; }
+    }
+}
+
+MODCHIP_AVX2_FN inline void fused_dual_rms_concat_avx2_rows(
+        struct ggml_tensor * dst, int64_t q0, int64_t q1) {
+    const struct ggml_tensor * a = dst->src[0];
+    const struct ggml_tensor * b = dst->src[1];
+    const int64_t n_embd = a->ne[0];
+    const float inv_n = 1.0f / (float) n_embd;
+    for (int64_t t = q0; t < q1; ++t) {
+        const float * xa = (const float *) ((const char *) a->data + t * a->nb[1]);
+        const float * xb = (const float *) ((const char *) b->data + t * b->nb[1]);
+        float       * y0 = (float *)       ((char *) dst->data     + t * dst->nb[1]);
+        dual_rms_row_avx2(xa, xb, y0, y0 + n_embd, n_embd, inv_n);
     }
 }
 
@@ -3972,6 +3976,17 @@ static inline void fused_moe_down_sum_n1_avxvnni(
 #endif
 
 #if MODCHIP_INK2_HAS_AVX2_TARGET
+// modchip: MODCHIP_INK2_BIAS_ROWS8=0 computes the bias table one block of 8 bins at a time; unset or 1: 8 blocks
+// interleaved on hosts without AVX-512, 2: everywhere. Every block keeps its own chain: same values.
+inline bool bias_rows8_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_BIAS_ROWS8");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
 // modchip: relative attention bias table minus the sink logit, out[b, c] = dot(w[:, b], r[:, c]) - s[c] for the bins
 // [b0, b1) and the columns [c0, c1); bin NB is the zero row that ggml_pad adds. Every dot rounds the K (8, 16 or 24)
 // products and adds them in order from +0, as the vectorized tail of ggml_vec_dot_f32 does for K < GGML_F32_STEP, so
@@ -4004,7 +4019,32 @@ static void rel_bias_table_avx2(
         float * oc = (float *) ((char *) out + h*o_nb1 + t*o_nb2);
         const float sc = sk[c];
         const __m256 vs = _mm256_set1_ps(sc);
-        for (int64_t q = 0; q < nbk; ++q) {
+        int64_t q = 0;
+        if (bias_rows8_enabled()) {
+            // 8 blocks interleaved, each with its own chain (same values)
+            for (; q + 8 <= nbk; q += 8) {
+                const float * wq = wt + q*K*8;
+                __m256 a[8];
+                for (int bb = 0; bb < 8; ++bb) {
+                    a[bb] = _mm256_setzero_ps();
+                }
+                for (int64_t k = 0; k < K; ++k) {
+                    const __m256 vr = _mm256_broadcast_ss(rc + k);
+                    __m256 pr[8];
+                    for (int bb = 0; bb < 8; ++bb) {
+                        pr[bb] = _mm256_mul_ps(_mm256_loadu_ps(wq + (bb*K + k)*8), vr);
+                        __asm__("" : "+x"(pr[bb]));
+                    }
+                    for (int bb = 0; bb < 8; ++bb) {
+                        a[bb] = _mm256_add_ps(a[bb], pr[bb]);
+                    }
+                }
+                for (int bb = 0; bb < 8; ++bb) {
+                    _mm256_storeu_ps(oc + b0 + (q + bb)*8, _mm256_sub_ps(a[bb], vs));
+                }
+            }
+        }
+        for (; q < nbk; ++q) {
             const float * wq = wt + q*K*8;
             __m256 acc = _mm256_setzero_ps();
             for (int64_t k = 0; k < K; ++k) {
@@ -4023,6 +4063,158 @@ static void rel_bias_table_avx2(
                 acc = acc + pr;
             }
             oc[b] = acc - sc;
+        }
+    }
+}
+#endif
+
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+// modchip: hsum(__m256) of llamafile's tinyBLAS: (hi + lo), then lanes (0 + 2), (1 + 3), then their sum
+MODCHIP_AVX2_INLINE float hsum_tinyblas_avx2(__m256 x) {
+    __m128 v = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    v = _mm_add_ss(v, _mm_movehdup_ps(v));
+    return _mm_cvtss_f32(v);
+}
+
+// 2 gain rows and 2 forget rows (R floats each, R % 8 == 0) dot RN gate columns, as the AVX2 tinyBLAS f32 computes each
+// output: lane l sums the k = l, l + 8, ... products with FMA from +0, then the hsum above. g[j][0..1], f[j][0..1].
+template <int RN>
+MODCHIP_AVX2_INLINE void ctrl_gf_tile_avx2(const float * wg0, const float * wg1, const float * wf0, const float * wf1,
+                                          const float * const * b, int64_t R, float (*g)[16], float (*f)[16], int r) {
+    __m256 c[RN][4];
+    for (int j = 0; j < RN; ++j) {
+        c[j][0] = c[j][1] = c[j][2] = c[j][3] = _mm256_setzero_ps();
+    }
+    for (int64_t l = 0; l < R; l += 8) {
+        __m256 vb[RN];
+        for (int j = 0; j < RN; ++j) {
+            vb[j] = _mm256_loadu_ps(b[j] + l);
+        }
+        const __m256 a0 = _mm256_loadu_ps(wg0 + l);
+        for (int j = 0; j < RN; ++j) c[j][0] = _mm256_fmadd_ps(a0, vb[j], c[j][0]);
+        const __m256 a1 = _mm256_loadu_ps(wg1 + l);
+        for (int j = 0; j < RN; ++j) c[j][1] = _mm256_fmadd_ps(a1, vb[j], c[j][1]);
+        const __m256 a2 = _mm256_loadu_ps(wf0 + l);
+        for (int j = 0; j < RN; ++j) c[j][2] = _mm256_fmadd_ps(a2, vb[j], c[j][2]);
+        const __m256 a3 = _mm256_loadu_ps(wf1 + l);
+        for (int j = 0; j < RN; ++j) c[j][3] = _mm256_fmadd_ps(a3, vb[j], c[j][3]);
+    }
+    for (int j = 0; j < RN; ++j) {
+        g[j][r]     = hsum_tinyblas_avx2(c[j][0]);
+        g[j][r + 1] = hsum_tinyblas_avx2(c[j][1]);
+        f[j][r]     = hsum_tinyblas_avx2(c[j][2]);
+        f[j][r + 1] = hsum_tinyblas_avx2(c[j][3]);
+    }
+}
+
+// modchip: loop controller of a prefill ubatch, rows [16*q0, 16*q1) of every token: g = gain @ gate and f = forget @ gate
+// as the f32 MUL_MAT computes them with tinyBLAS, then (c - tanh(f)*c) + tanh(g)*m as fused_control_mix_avx2_rows
+template <int RN>
+MODCHIP_AVX2_INLINE void ctrl_gfmix_cols_avx2(struct ggml_tensor * dst, int64_t e0, int64_t t0) {
+    const struct ggml_tensor * cur  = dst->src[0];
+    const struct ggml_tensor * msg  = dst->src[1];
+    const struct ggml_tensor * gate = dst->src[2];
+    const struct ggml_tensor * wg   = dst->src[3];
+    const struct ggml_tensor * wf   = dst->src[4];
+    const int64_t R = gate->ne[0];
+    const float * b[RN];
+    for (int j = 0; j < RN; ++j) {
+        b[j] = (const float *) ((const char *) gate->data + (t0 + j)*gate->nb[1]);
+    }
+    float g[RN][16], f[RN][16];
+    for (int r = 0; r < 16; r += 2) {
+        const float * wg0 = (const float *) ((const char *) wg->data + (e0 + r)*wg->nb[1]);
+        const float * wf0 = (const float *) ((const char *) wf->data + (e0 + r)*wf->nb[1]);
+        ctrl_gf_tile_avx2<RN>(wg0, (const float *) ((const char *) wg0 + wg->nb[1]),
+                              wf0, (const float *) ((const char *) wf0 + wf->nb[1]), b, R, g, f, r);
+    }
+    for (int j = 0; j < RN; ++j) {
+        const float * xc = (const float *) ((const char *) cur->data + (t0 + j)*cur->nb[1]) + e0;
+        const float * xm = (const float *) ((const char *) msg->data + (t0 + j)*msg->nb[1]) + e0;
+        float       * y  = (float *)       ((char *) dst->data       + (t0 + j)*dst->nb[1]) + e0;
+        for (int h = 0; h < 16; h += 8) {
+            const __m256 vc = _mm256_loadu_ps(xc + h);
+            const __m256 vm = _mm256_loadu_ps(xm + h);
+            const __m256 vf = fast_tanh_ps_avx2(_mm256_loadu_ps(f[j] + h));
+            const __m256 vg = fast_tanh_ps_avx2(_mm256_loadu_ps(g[j] + h));
+            _mm256_storeu_ps(y + h, _mm256_fmadd_ps(vg, vm, _mm256_fnmadd_ps(vf, vc, vc)));
+        }
+    }
+}
+
+// 4 rows of w (lda floats apart) dot RN columns of b (ldb floats apart) over K (K % 8 == 0), tinyBLAS f32 arithmetic;
+// c[ldc*j + i] = output (row i, column j)
+template <int RN>
+MODCHIP_AVX2_INLINE void ctrl_tile4_avx2(const float * w, int64_t lda, const float * b, int64_t ldb, int64_t K,
+                                        float * c, int64_t ldc) {
+    __m256 acc[RN][4];
+    for (int j = 0; j < RN; ++j) {
+        acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = _mm256_setzero_ps();
+    }
+    for (int64_t l = 0; l < K; l += 8) {
+        __m256 vb[RN];
+        for (int j = 0; j < RN; ++j) {
+            vb[j] = _mm256_loadu_ps(b + j*ldb + l);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const __m256 a = _mm256_loadu_ps(w + i*lda + l);
+            for (int j = 0; j < RN; ++j) {
+                acc[j][i] = _mm256_fmadd_ps(a, vb[j], acc[j][i]);
+            }
+        }
+    }
+    for (int j = 0; j < RN; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            c[ldc*j + i] = hsum_tinyblas_avx2(acc[j][i]);
+        }
+    }
+}
+
+// modchip: tokens [t0, t1) of the controller down projection: the dual rms norm of each token into nb (2*n_embd floats
+// per token), then gate = w_down @ nb for those tokens
+MODCHIP_AVX2_FN static void ctrl_down_rms_avx2_tokens(struct ggml_tensor * dst, int64_t t0, int64_t t1, float * nb) {
+    const struct ggml_tensor * cur = dst->src[0];
+    const struct ggml_tensor * msg = dst->src[1];
+    const struct ggml_tensor * wd  = dst->src[2];
+    const int64_t n_embd = cur->ne[0];
+    const int64_t K      = 2 * n_embd;
+    const int64_t M      = wd->ne[1];
+    const float   inv_n  = 1.0f / (float) n_embd;
+    const int64_t lda    = wd->nb[1] / sizeof(float);
+    const int64_t ldc    = dst->nb[1] / sizeof(float);
+    const int64_t nt     = t1 - t0;
+    for (int64_t t = 0; t < nt; ++t) {
+        const float * xa = (const float *) ((const char *) cur->data + (t0 + t)*cur->nb[1]);
+        const float * xb = (const float *) ((const char *) msg->data + (t0 + t)*msg->nb[1]);
+        dual_rms_row_avx2(xa, xb, nb + t*K, nb + t*K + n_embd, n_embd, inv_n);
+    }
+    float * c0 = (float *) ((char *) dst->data + t0*dst->nb[1]);
+    for (int64_t ii = 0; ii < M; ii += 4) {
+        const float * w = (const float *) ((const char *) wd->data + ii*wd->nb[1]);
+        int64_t jj = 0;
+        for (; jj + 3 <= nt; jj += 3) {
+            ctrl_tile4_avx2<3>(w, lda, nb + jj*K, K, K, c0 + jj*ldc + ii, ldc);
+        }
+        if (nt - jj == 2) {
+            ctrl_tile4_avx2<2>(w, lda, nb + jj*K, K, K, c0 + jj*ldc + ii, ldc);
+        } else if (nt - jj == 1) {
+            ctrl_tile4_avx2<1>(w, lda, nb + jj*K, K, K, c0 + jj*ldc + ii, ldc);
+        }
+    }
+}
+
+MODCHIP_AVX2_FN static void ctrl_gfmix_avx2_rows(struct ggml_tensor * dst, int64_t q0, int64_t q1) {
+    const int64_t T = dst->ne[1];
+    for (int64_t q = q0; q < q1; ++q) {
+        int64_t t = 0;
+        for (; t + 3 <= T; t += 3) {
+            ctrl_gfmix_cols_avx2<3>(dst, q*16, t);
+        }
+        if (T - t == 2) {
+            ctrl_gfmix_cols_avx2<2>(dst, q*16, t);
+        } else if (T - t == 1) {
+            ctrl_gfmix_cols_avx2<1>(dst, q*16, t);
         }
     }
 }
@@ -4370,6 +4562,116 @@ static inline void fused_rel_bias_op(struct ggml_tensor * dst, int ith, int nth,
                         b0, b1, c0, c1);
 #else
     GGML_ABORT("fused_rel_bias_op needs AVX2");
+#endif
+}
+
+// modchip: a feature of the CPU backend build, as ggml_backend_get_features reports it (e.g. "AVX2", "LLAMAFILE")
+inline bool cpu_backend_has(const char * name) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+    auto get = reg ? (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features") : nullptr;
+    if (!get) {
+        return false;
+    }
+    for (const ggml_backend_feature * f = get(reg); f && f->name; ++f) {
+        if (std::strcmp(f->name, name) == 0) {
+            return std::strcmp(f->value, "0") != 0;
+        }
+    }
+    return false;
+}
+
+// modchip: MODCHIP_INK2_CTRL_FUSE=0 keeps the loop controller of a prefill ubatch as the gain and forget f32 MUL_MAT plus
+// the mix op; unset, 1 or 2: one op (ctrl_gfmix_avx2_rows), which does not write the two projections. Its projections
+// replicate the AVX2 tinyBLAS f32 (llamafile sgemm), so it runs only when the CPU backend is built with AVX2, FMA and
+// llamafile and without AVX-512 (an AVX-512 build sums 16 lanes); then the values are the same.
+inline bool ctrl_fuse_enabled() {
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CTRL_FUSE");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v >= 1 && has_avx2_fma() && !has_avx512f() && cpu_backend_has("AVX2") && cpu_backend_has("FMA") &&
+               cpu_backend_has("LLAMAFILE") && !cpu_backend_has("AVX512");
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+// the unfused graph: ggml_mul_mat(wg, gate) and ggml_mul_mat(wf, gate) (tinyBLAS: n_tokens >= 2, contiguous f32), then
+// fused_control_mix_op on [n_embd, n_tokens] rows
+inline bool ctrl_fusable(const struct ggml_tensor * wg, const struct ggml_tensor * wf, const struct ggml_tensor * gate,
+                         const struct ggml_tensor * cur, const struct ggml_tensor * msg) {
+    return ctrl_fuse_enabled() && gate->ne[1] >= 2 &&
+        wg->type == GGML_TYPE_F32 && wf->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+        cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(wg) && ggml_is_contiguous(wf) && ggml_is_contiguous(gate) &&
+        tensor_is_plain_cpu(wg) && tensor_is_plain_cpu(wf) && tensor_on_cpu(gate) && tensor_on_cpu(cur) && tensor_on_cpu(msg) &&
+        ggml_n_dims(wg) == 2 && ggml_are_same_shape(wg, wf) && wg->ne[0] == gate->ne[0] && (gate->ne[0] % 8) == 0 &&
+        wg->ne[1] == cur->ne[0] && (cur->ne[0] % 16) == 0 && ggml_n_dims(gate) == 2 &&
+        cur->ne[1] == gate->ne[1] && msg->ne[0] == cur->ne[0] && msg->ne[1] == cur->ne[1] &&
+        cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && cur->ne[2] == 1 && msg->ne[2] == 1;
+}
+
+// modchip: MODCHIP_INK2_CTRL_DOWN_RMS=0 keeps the dual rms op and the ctrl_down f32 MUL_MAT of a prefill controller; unset,
+// 1 or 2: one op (ctrl_down_rms_avx2_tokens), under the conditions of ctrl_fuse_enabled (the projection replicates the
+// AVX2 tinyBLAS f32). Same values.
+inline bool ctrl_down_rms_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CTRL_DOWN_RMS");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v >= 1 && ctrl_fuse_enabled();
+    }();
+    return en;
+}
+
+inline bool ctrl_down_rms_fusable(const struct ggml_tensor * wd, const struct ggml_tensor * cur, const struct ggml_tensor * msg) {
+    return ctrl_down_rms_enabled() && cur->ne[1] >= 2 &&
+        wd->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(wd) && tensor_is_plain_cpu(wd) && tensor_on_cpu(cur) && tensor_on_cpu(msg) &&
+        ggml_n_dims(wd) == 2 && wd->ne[0] == 2 * cur->ne[0] && (cur->ne[0] % 8) == 0 && (wd->ne[1] % 4) == 0 &&
+        msg->ne[0] == cur->ne[0] && msg->ne[1] == cur->ne[1] &&
+        cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && cur->ne[2] == 1 && msg->ne[2] == 1;
+}
+
+// a job is a block of 12 tokens, taken from the node's chunk counter (see dyn_rows_run) on hybrid hosts
+static inline void fused_ctrl_down_rms_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) userdata;
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    constexpr int64_t TB = 12;
+    const int64_t T  = dst->ne[1];
+    const int64_t K  = 2 * dst->src[0]->ne[0];
+    const int64_t nj = (T + TB - 1) / TB;
+    static thread_local std::vector<float> nbuf;
+    if (nbuf.size() < (size_t) (TB * K)) {
+        nbuf.resize(TB * K);
+    }
+    if (dyn_chunks_enabled(nth)) {
+        int32_t * ctr = dyn_counter(dst);
+        for (int64_t j; (j = dyn_next(ctr, 1)) < nj; ) {
+            ctrl_down_rms_avx2_tokens(dst, j*TB, std::min<int64_t>(T, (j + 1)*TB), nbuf.data());
+        }
+        dyn_done(ctr, nth);
+    } else {
+        for (int64_t j = ith; j < nj; j += nth) {
+            ctrl_down_rms_avx2_tokens(dst, j*TB, std::min<int64_t>(T, (j + 1)*TB), nbuf.data());
+        }
+    }
+#else
+    (void) dst; (void) ith; (void) nth;
+    GGML_ABORT("fused_ctrl_down_rms_op needs AVX2");
+#endif
+}
+
+static inline void fused_ctrl_gfmix_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) userdata;
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    dyn_rows_run(dst, ith, nth, dst->ne[0] / 16, [&](int64_t q0, int64_t q1) {
+        ctrl_gfmix_avx2_rows(dst, q0, q1);
+    });
+#else
+    (void) dst; (void) ith; (void) nth;
+    GGML_ABORT("fused_ctrl_gfmix_op needs AVX2");
 #endif
 }
 
