@@ -4682,7 +4682,8 @@ void ggml_compute_forward_moe_weighted_sum(
         const ggml_compute_params * params,
         const ggml_tensor * experts,
         const ggml_tensor * weights,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        float * scratch) {
     const int64_t ne0      = experts->ne[0];
     const int     n_used   = (int) experts->ne[1];
     const int64_t n_tokens = experts->ne[2];
@@ -4705,7 +4706,7 @@ void ggml_compute_forward_moe_weighted_sum(
 
         const char * e_t = (const char *) experts->data + t*experts->nb[2];
         const char * w_t = (const char *) weights->data + t*weights->nb[2];
-        float * y = (float *) ((char *) dst->data + t*dst->nb[1]);
+        float * y = scratch ? scratch + t*ne0 : (float *) ((char *) dst->data + t*dst->nb[1]);
 
         const float * e[16];
         float w[16];
@@ -4734,6 +4735,17 @@ void ggml_compute_forward_moe_weighted_sum(
                 acc = acc + p;
             }
             y[i] = acc;
+        }
+    }
+
+    if (scratch) {
+        // every thread has read its inputs: dst, on the same memory, can be written now
+        ggml_barrier(params->threadpool);
+        for (int64_t it = i0; it < i1; ++it) {
+            const int64_t t  = it / n_ch;
+            const int64_t c0 = (it % n_ch)*CH;
+            const int64_t c1 = MIN(ne0, c0 + CH);
+            memcpy((char *) dst->data + t*dst->nb[1] + c0*sizeof(float), scratch + t*ne0 + c0, (c1 - c0)*sizeof(float));
         }
     }
 }
@@ -10451,6 +10463,12 @@ static bool mc_fa_dec_vblock_enabled(void) {
 }
 #endif
 
+#if GGML_FA_USE_AVX2
+static bool mc_fa_exp_ninf_enabled(void);
+static bool mc_fa_exact_exp_enabled(void);
+static void mc_fa_expf_exact(const float * x, float * y, int n);
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -10575,6 +10593,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
 #if GGML_FA_USE_AVX2
     const bool k_q8_fast = (k->type == GGML_TYPE_Q8_0 && k_vec_dot_type == GGML_TYPE_Q8_0 && (DK % QK8_0) == 0);
     const bool v_q8_rows = (v->type == GGML_TYPE_Q8_0 && (DV % QK8_0) == 0 && mc_fa_dec_vblock_enabled());
+    const bool exp_nodn  = mc_fa_exp_ninf_enabled();
+    const bool mc_fa_dec_exact = mc_fa_exact_exp_enabled();
 #endif
 
     auto flush_block = [&](const int64_t * ik1_buf, const float (*mv_buf)[GGML_FA_GQA_MAX], const bool (*act_buf)[GGML_FA_GQA_MAX], int cnt) {
@@ -10599,6 +10619,72 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
         }
 
         float vs_buf[GGML_FA_GQA_MAX][8];
+#if GGML_FA_USE_AVX2
+        // modchip: see mc_fa_exact_exp_enabled; the scores and maxima of all heads first, the rescale factors in one
+        // call, then the steps below for each head (every head has its own M, S and VKQ: same values)
+        if (mc_fa_dec_exact) {
+            float blk_scores[GGML_FA_GQA_MAX][8];
+            float M_new[GGML_FA_GQA_MAX];
+            bool  live[GGML_FA_GQA_MAX];
+            float rs_arg[GGML_FA_GQA_MAX];
+            float rs_ms[GGML_FA_GQA_MAX];
+            int   rs_g[GGML_FA_GQA_MAX];
+            int   n_rs = 0;
+            for (int g = 0; g < g_cnt; ++g) {
+                M_new[g] = M[g];
+                bool any_g = false;
+                for (int m = 0; m < cnt; ++m) {
+                    if (!act_buf[m][g]) {
+                        blk_scores[g][m] = -INFINITY;
+                        continue;
+                    }
+                    any_g = true;
+                    float sg = s_buf[m][g] * scale;
+                    if (logit_softcap != 0.0f) {
+                        sg = logit_softcap * tanhf(sg);
+                    }
+                    sg += mv_buf[m][g];
+                    blk_scores[g][m] = sg;
+                    if (sg > M_new[g]) {
+                        M_new[g] = sg;
+                    }
+                }
+                for (int m = cnt; m < 8; ++m) {
+                    blk_scores[g][m] = -INFINITY;
+                }
+                live[g] = any_g && M_new[g] != -INFINITY;
+                if (live[g] && M_new[g] > M[g] && S[g] > 0.0f) {
+                    rs_arg[n_rs] = M[g] - M_new[g];
+                    rs_g[n_rs++] = g;
+                }
+            }
+            if (n_rs > 0) {
+                mc_fa_expf_exact(rs_arg, rs_ms, n_rs);
+            }
+            int i_rs = 0;
+            for (int g = 0; g < g_cnt; ++g) {
+                if (!live[g]) {
+                    for (int m = 0; m < cnt; ++m) {
+                        vs_buf[g][m] = 0.0f;
+                    }
+                    continue;
+                }
+                if (M_new[g] > M[g]) {
+                    if (S[g] > 0.0f) {
+                        GGML_ASSERT(i_rs < n_rs && rs_g[i_rs] == g);
+                        const float ms = rs_ms[i_rs++];
+                        fa_avx2_scale_f32(DV, VKQ_ptrs[g], ms);
+                        S[g] *= ms;
+                    }
+                    M[g] = M_new[g];
+                }
+                const __m256 vdiff = _mm256_sub_ps(_mm256_loadu_ps(blk_scores[g]), _mm256_set1_ps(M[g]));
+                const __m256 vexp  = exp_nodn ? fa_avx2_exp_ps_nodn(vdiff) : fa_avx2_exp_ps(vdiff);
+                _mm256_storeu_ps(vs_buf[g], vexp);
+                S[g] += fa_avx2_hsum_ps(vexp);
+            }
+        } else
+#endif
         for (int g = 0; g < g_cnt; ++g) {
             float blk_scores[8];
             float M_new = M[g];
@@ -10642,7 +10728,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
             }
 #if GGML_FA_USE_AVX2
             const __m256 vdiff = _mm256_sub_ps(_mm256_loadu_ps(blk_scores), _mm256_set1_ps(M[g]));
-            const __m256 vexp  = fa_avx2_exp_ps(vdiff);
+            const __m256 vexp  = exp_nodn ? fa_avx2_exp_ps_nodn(vdiff) : fa_avx2_exp_ps(vdiff);
             _mm256_storeu_ps(vs_buf[g], vexp);
             S[g] += fa_avx2_hsum_ps(vexp);
 #else
@@ -10941,18 +11027,77 @@ static void mc_fa_scale_mask_max(float * KQ, const float * mask32, int rows, int
     }
 }
 
+// modchip: MODCHIP_FA_EXP_NINF=0 keeps ggml_v_expf and one horizontal sum per row in mc_fa_soft_max_rows; unset or 1:
+// mc_fa_v_expf_ninf and the sums of 4 rows together on hosts without AVX-512; 2: everywhere. Same values.
+static bool mc_fa_exp_ninf_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_EXP_NINF");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
+// ggml_v_expf with the -inf lanes (masked columns) as +0 without the slow path. ggml_v_expf takes the slow path for a
+// vector with any |n| > 126 lane. There a -inf lane gives s1*s1 = 2^-250, rounded to +0: an underflow, which costs a
+// microcode assist on the E-cores. A lane with |n| <= 126 gives fma(k, j, k), the fast path value (finite j and k). A
+// vector with a NaN lane or a finite lane with |n| > 126 still goes to ggml_v_expf.
+inline static __m256 mc_fa_v_expf_ninf(__m256 x) {
+    const __m256 r = _mm256_set1_ps(0x1.8p23f);
+    const __m256 z = _mm256_fmadd_ps(x, _mm256_set1_ps(0x1.715476p+0f), r);
+    const __m256 n = _mm256_sub_ps(z, r);
+    const __m256 b = _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.7f7d1cp-20f),
+                                      _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.62e4p-1f), x));
+    const __m256i e = _mm256_slli_epi32(_mm256_castps_si256(z), 23);
+    const __m256 k = _mm256_castsi256_ps(_mm256_add_epi32(e, _mm256_castps_si256(_mm256_set1_ps(1))));
+    const __m256 ninf = _mm256_cmp_ps(x, _mm256_set1_ps(-INFINITY), _CMP_EQ_OQ);
+    const __m256 big  = _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.f), n), _mm256_set1_ps(126), _CMP_NLE_UQ);
+    if (_mm256_movemask_ps(_mm256_andnot_ps(ninf, big))) {
+        return ggml_v_expf(x);
+    }
+    const __m256 u = _mm256_mul_ps(b, b);
+    const __m256 j = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_set1_ps(0x1.0e4020p-7f), b,
+                                                                     _mm256_set1_ps(0x1.573e2ep-5f)), u,
+                                                     _mm256_fmadd_ps(_mm256_set1_ps(0x1.555e66p-3f), b,
+                                                                     _mm256_set1_ps(0x1.fffdb6p-2f))),
+                                     u, _mm256_mul_ps(_mm256_set1_ps(0x1.ffffecp-1f), b));
+    return _mm256_andnot_ps(ninf, _mm256_fmadd_ps(j, k, k));
+}
+
 // x[r][i] = exp(x[r][i] - mx[r]) and sum[r] of them, R rows at a time, with the operations and order of
-// ggml_vec_soft_max_f32 (n a multiple of 8)
-template <int R>
+// ggml_vec_soft_max_f32 (n a multiple of 8). NINF: mc_fa_v_expf_ninf, and with R = 4 the last two steps of the 4
+// horizontal sums together: the same adds with the same operand order ((p0 + p2) + (p1 + p3) of p = hi + lo)
+template <int R, bool NINF>
 static inline void mc_fa_soft_max_rows(float * const * x, const float * mx, ggml_float * sum, int n) {
     __m256 vm[R];
     for (int r = 0; r < R; ++r) {
         vm[r]  = _mm256_set1_ps(mx[r]);
         sum[r] = 0;
     }
+    if constexpr (NINF && R == 4) {
+        __m256d s4 = _mm256_setzero_pd();
+        for (int i = 0; i < n; i += 8) {
+            __m128 p[4];
+            for (int r = 0; r < 4; ++r) {
+                const __m256 val = mc_fa_v_expf_ninf(_mm256_sub_ps(_mm256_loadu_ps(x[r] + i), vm[r]));
+                _mm256_storeu_ps(x[r] + i, val);
+                p[r] = _mm_add_ps(_mm256_extractf128_ps(val, 1), _mm256_castps256_ps128(val));
+            }
+            const __m128 t = _mm_add_ps(_mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(p[0]), _mm_castps_pd(p[1]))),
+                                        _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(p[0]), _mm_castps_pd(p[1]))));
+            const __m128 u = _mm_add_ps(_mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(p[2]), _mm_castps_pd(p[3]))),
+                                        _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(p[2]), _mm_castps_pd(p[3]))));
+            const __m128 w = _mm_add_ps(_mm_shuffle_ps(t, u, _MM_SHUFFLE(2, 0, 2, 0)),
+                                        _mm_shuffle_ps(t, u, _MM_SHUFFLE(3, 1, 3, 1)));
+            s4 = _mm256_add_pd(s4, _mm256_cvtps_pd(w));
+        }
+        _mm256_storeu_pd(sum, s4);
+        return;
+    }
     for (int i = 0; i < n; i += 8) {
         for (int r = 0; r < R; ++r) {
-            const __m256 val = ggml_v_expf(_mm256_sub_ps(_mm256_loadu_ps(x[r] + i), vm[r]));
+            const __m256 a   = _mm256_sub_ps(_mm256_loadu_ps(x[r] + i), vm[r]);
+            const __m256 val = NINF ? mc_fa_v_expf_ninf(a) : ggml_v_expf(a);
             _mm256_storeu_ps(x[r] + i, val);
             __m128 val2 = _mm_add_ps(_mm256_extractf128_ps(val, 1), _mm256_castps256_ps128(val));
             val2 = _mm_add_ps(val2, _mm_movehl_ps(val2, val2));
@@ -10963,14 +11108,15 @@ static inline void mc_fa_soft_max_rows(float * const * x, const float * mx, ggml
 }
 
 // the rows act[0..n_act) of KQ: exp against M and S += the sum, as S[tq] += ggml_vec_soft_max_f32(...)
-static void mc_fa_soft_max_tile(float * KQ, int kv_tile_sz, const int * act, int n_act, const float * M, float * S) {
+template <bool NINF>
+static void mc_fa_soft_max_tile_t(float * KQ, int kv_tile_sz, const int * act, int n_act, const float * M, float * S) {
     int i = 0;
     for (; i + 4 <= n_act; i += 4) {
         float * x[4]  = { KQ + (size_t) act[i]*kv_tile_sz, KQ + (size_t) act[i + 1]*kv_tile_sz,
                           KQ + (size_t) act[i + 2]*kv_tile_sz, KQ + (size_t) act[i + 3]*kv_tile_sz };
         const float mx[4] = { M[act[i]], M[act[i + 1]], M[act[i + 2]], M[act[i + 3]] };
         ggml_float sum[4];
-        mc_fa_soft_max_rows<4>(x, mx, sum, kv_tile_sz);
+        mc_fa_soft_max_rows<4, NINF>(x, mx, sum, kv_tile_sz);
         for (int r = 0; r < 4; ++r) {
             S[act[i + r]] += sum[r];
         }
@@ -10979,8 +11125,90 @@ static void mc_fa_soft_max_tile(float * KQ, int kv_tile_sz, const int * act, int
         float * x[1] = { KQ + (size_t) act[i]*kv_tile_sz };
         const float mx[1] = { M[act[i]] };
         ggml_float sum[1];
-        mc_fa_soft_max_rows<1>(x, mx, sum, kv_tile_sz);
+        mc_fa_soft_max_rows<1, NINF>(x, mx, sum, kv_tile_sz);
         S[act[i]] += sum[0];
+    }
+}
+
+static void mc_fa_soft_max_tile(float * KQ, int kv_tile_sz, const int * act, int n_act, const float * M, float * S) {
+    if (mc_fa_exp_ninf_enabled()) {
+        mc_fa_soft_max_tile_t<true>(KQ, kv_tile_sz, act, n_act, M, S);
+    } else {
+        mc_fa_soft_max_tile_t<false>(KQ, kv_tile_sz, act, n_act, M, S);
+    }
+}
+
+// modchip: MODCHIP_FA_EXACT_EXP=0 calls the library expf for the rescale and sink factors of the tiled FA, one row at a
+// time; unset or 1: mc_fa_expf_exact over the rows of a tile, on hosts without AVX-512 and only with the C runtime it
+// was checked against (mingw-w64 on msvcrt); 2: everywhere.
+static bool mc_fa_exact_exp_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_EXACT_EXP");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__MINGW32__) && !defined(_UCRT)
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+#else
+        return v == 2;
+#endif
+    }();
+    return en;
+}
+
+// expf over an array, the same float as the library expf for every input (as mc_expf_exact_avx2 in
+// tools/server/server-common.cpp). That expf (mingw-w64 on msvcrt) is correctly rounded: here exp is computed in double
+// (2^k times a degree-13 polynomial on |r| <= ln2/2) and rounded once to float. A lane whose double result lies within
+// 2^-46 (relative) of a float rounding midpoint, or whose input is outside [-104, 0], takes the library expf. Compared
+// with expf on every float in [-104, 0] when built with the flags of this file: no difference.
+static void mc_fa_expf_exact(const float * x, float * y, int n) {
+    const __m256d log2e = _mm256_set1_pd(1.4426950408889634);
+    const __m256d ln2hi = _mm256_set1_pd(6.93147180369123816490e-01);
+    const __m256d ln2lo = _mm256_set1_pd(1.90821492927058770002e-10);
+    const double  c[14] = { 1.0, 1.0, 1.0/2, 1.0/6, 1.0/24, 1.0/120, 1.0/720, 1.0/5040, 1.0/40320, 1.0/362880,
+                            1.0/3628800, 1.0/39916800, 1.0/479001600, 1.0/6227020800.0 };
+    const __m128  lo    = _mm_set1_ps(-104.0f);
+    const __m128  hi    = _mm_set1_ps(0.0f);
+    const __m256d tol   = _mm256_set1_pd(0x1p-46);
+    const __m256d sign  = _mm256_set1_pd(-0.0);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128  xf = _mm_loadu_ps(x + i);
+        const int     ok = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(xf, lo), _mm_cmple_ps(xf, hi)));
+        const __m256d xd = _mm256_cvtps_pd(xf);
+        const __m256d k  = _mm256_round_pd(_mm256_mul_pd(xd, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256d r = _mm256_fnmadd_pd(k, ln2hi, xd);
+        r = _mm256_fnmadd_pd(k, ln2lo, r);
+        __m256d p = _mm256_set1_pd(c[13]);
+        for (int j = 12; j >= 0; --j) {
+            p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(c[j]));
+        }
+        // 2^k with k in [-151, 0]: a normal double
+        const __m256i ki = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k));
+        const __m256d sc = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_add_epi64(ki, _mm256_set1_epi64x(1023)), 52));
+        const __m256d d  = _mm256_mul_pd(p, sc);
+        const __m128  f  = _mm256_cvtpd_ps(d);
+        // the float midpoints next to f: (f + next)/2 and (f + prev)/2 are exact in double
+        const __m128i fb = _mm_castps_si128(f);
+        const __m256d fd = _mm256_cvtps_pd(f);
+        const __m256d up = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_add_epi32(fb, _mm_set1_epi32(1))));
+        const __m256d dn = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_sub_epi32(fb, _mm_set1_epi32(1))));
+        const __m256d mu = _mm256_mul_pd(_mm256_add_pd(fd, up), _mm256_set1_pd(0.5));
+        const __m256d md = _mm256_mul_pd(_mm256_add_pd(fd, dn), _mm256_set1_pd(0.5));
+        const __m256d lim = _mm256_mul_pd(tol, _mm256_andnot_pd(sign, d));
+        const __m256d nu = _mm256_cmp_pd(_mm256_andnot_pd(sign, _mm256_sub_pd(d, mu)), lim, _CMP_LE_OQ);
+        const __m256d nd = _mm256_cmp_pd(_mm256_andnot_pd(sign, _mm256_sub_pd(d, md)), lim, _CMP_LE_OQ);
+        const int mid_hit = _mm256_movemask_pd(_mm256_or_pd(nu, nd));
+        // f == 0 (dn would wrap to -0 - 1 ulp): leave it to expf as well
+        const int zero = _mm_movemask_ps(_mm_cmpeq_ps(f, _mm_setzero_ps()));
+        _mm_storeu_ps(y + i, f);
+        int slow = (~ok | mid_hit | zero) & 0xF;
+        while (slow) {
+            const int j = __builtin_ctz((unsigned) slow);
+            slow &= slow - 1;
+            y[i + j] = expf(x[i + j]);
+        }
+    }
+    for (; i < n; ++i) {
+        y[i] = expf(x[i]);
     }
 }
 #endif
@@ -11231,6 +11459,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 #if GGML_FA_USE_AVX2
     static_assert(KV_TILE_SZ % 8 == 0, "mc_fa_scale_mask_max needs whole vectors");
     const bool fused_softmax    = mask && logit_softcap == 0.0f && mc_fa_fused_softmax_enabled();
+    const bool exact_exp        = mc_fa_exact_exp_enabled();
 #endif
     const char * k_head_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
     const char * v_head_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
@@ -11581,6 +11810,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 int   n_act = 0;
                 mc_fa_scale_mask_max(KQ, mask32, tile_rows, kv_tile, KV_TILE_SZ, scale, row_max);
                 float * VKQ32 = VKQ_all + (size_t) g * Q_TILE_SZ * DV;
+                // modchip: see mc_fa_exact_exp_enabled; the factors of the rows whose max grows, then the same scaling
+                float rs_arg[Q_TILE_SZ];
+                int   rs_row[Q_TILE_SZ];
+                int   n_rs = 0;
                 for (int tq = 0; tq < tile_rows; ++tq) {
                     const float tile_max = row_max[tq];
                     if (tile_max == -INFINITY) {
@@ -11592,12 +11825,25 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     const float Mold = M[g][tq];
                     const float Mnew = fmaxf(Mold, tile_max);
                     if (Mnew > Mold) {
-                        const float ms = expf(Mold - Mnew);
-                        ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
-                        S[g][tq] *= ms;
+                        if (exact_exp) {
+                            rs_arg[n_rs]   = Mold - Mnew;
+                            rs_row[n_rs++] = tq;
+                        } else {
+                            const float ms = expf(Mold - Mnew);
+                            ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
+                            S[g][tq] *= ms;
+                        }
                     }
                     M[g][tq] = Mnew;
                     act[n_act++] = tq;
+                }
+                if (n_rs > 0) {
+                    float rs_ms[Q_TILE_SZ];
+                    mc_fa_expf_exact(rs_arg, rs_ms, n_rs);
+                    for (int i = 0; i < n_rs; ++i) {
+                        ggml_vec_scale_f32(DV, VKQ32 + rs_row[i] * DV, rs_ms[i]);
+                        S[g][rs_row[i]] *= rs_ms[i];
+                    }
                 }
                 mc_fa_soft_max_tile(KQ, KV_TILE_SZ, act, n_act, M[g], S[g]);
                 for (int tq = tile_rows; tq < Q_TILE_SZ; ++tq) {
@@ -11706,6 +11952,29 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     for (int g = 0; g < g_cnt; ++g) {
         const int64_t iq2 = h0 + g;
         float * VKQ32 = VKQ_all + (size_t) g * Q_TILE_SZ * DV;
+#if GGML_FA_USE_AVX2
+        // modchip: see mc_fa_exact_exp_enabled; the factors of all rows first, then the same steps per row
+        if (sinks && exact_exp) {
+            const float s = ((float *)((char *) sinks->data))[iq2];
+            float sk_arg[Q_TILE_SZ];
+            float sk_exp[Q_TILE_SZ];
+            for (int tq = 0; tq < tile_rows; ++tq) {
+                sk_arg[tq] = s > M[g][tq] ? M[g][tq] - s : s - M[g][tq];
+            }
+            mc_fa_expf_exact(sk_arg, sk_exp, tile_rows);
+            for (int tq = 0; tq < tile_rows; ++tq) {
+                float ms = 1.0f;
+                float vs = 1.0f;
+                if (s > M[g][tq]) {
+                    ms = sk_exp[tq];
+                    ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
+                } else {
+                    vs = sk_exp[tq];
+                }
+                S[g][tq] = S[g][tq] * ms + vs;
+            }
+        } else
+#endif
         if (sinks) {
             const float s = ((float *)((char *) sinks->data))[iq2];
             for (int tq = 0; tq < tile_rows; ++tq) {

@@ -4198,6 +4198,24 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 #endif
 }
 
+#if defined(GGML_CPU_MOE_SUM_FUSION)
+// modchip: MODCHIP_MOE_SUM_SCRATCH=0 leaves a MoE weighted sum unfused when the allocator put its output on the
+// memory of the expert outputs or the router weights (the fused kernel would overwrite inputs that other threads still
+// read); unset or 1: fused with the sums in the work buffer and a barrier before the copy into the output, on hosts
+// without AVX-512; 2: everywhere.
+static int mc_moe_sum_scratch_state = -1;
+static inline bool mc_moe_sum_scratch_enabled(void) {
+    int v = mc_moe_sum_scratch_state;
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_MOE_SUM_SCRATCH");
+        const int ev = (e && e[0] != '\0') ? atoi(e) : 1;
+        v = (ev == 2 || (ev == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+        mc_moe_sum_scratch_state = v;
+    }
+    return v != 0;
+}
+#endif
+
 struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
@@ -4259,6 +4277,16 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                         }
                     } break;
+#if defined(GGML_CPU_MOE_SUM_FUSION)
+                case GGML_OP_MUL:
+                    {
+                        // modchip: the scratch of a fused MoE weighted sum whose output overlaps its inputs
+                        if (mc_moe_sum_scratch_enabled() && node->type == GGML_TYPE_F32 && node->src[1] &&
+                            node->src[1]->ne[0] == 1 && node->ne[1] >= 2 && node->ne[3] == 1) {
+                            cur = ggml_type_size(GGML_TYPE_F32) * node->ne[0] * node->ne[2];
+                        }
+                    } break;
+#endif
                 case GGML_OP_ACC:
                     {
                         if (ggml_is_quantized(node->src[0]->type)) {
@@ -4510,7 +4538,7 @@ static inline bool mc_tensors_overlap(const struct ggml_tensor * a, const struct
 
 static int ggml_cpu_match_moe_weighted_sum(
         const struct ggml_cgraph * cgraph, int node_n, int node_end,
-        const struct ggml_tensor ** experts_out, const struct ggml_tensor ** weights_out) {
+        const struct ggml_tensor ** experts_out, const struct ggml_tensor ** weights_out, bool * overlap_out) {
     const struct ggml_tensor * mul = cgraph->nodes[node_n];
     const struct ggml_tensor * experts = mul->src[0];
     const struct ggml_tensor * weights = mul->src[1];
@@ -4563,7 +4591,8 @@ static int ggml_cpu_match_moe_weighted_sum(
     if (!ggml_is_contiguous(prev) || prev->ne[0] != mul->ne[0] || prev->ne[1] != n_tokens || prev->ne[2] != 1 || prev->ne[3] != 1) {
         return 0;
     }
-    if (mc_tensors_overlap(prev, experts) || mc_tensors_overlap(prev, weights)) {
+    *overlap_out = mc_tensors_overlap(prev, experts) || mc_tensors_overlap(prev, weights);
+    if (*overlap_out && !mc_moe_sum_scratch_enabled()) {
         return 0;
     }
 
@@ -4832,9 +4861,13 @@ static int ggml_cpu_try_fuse_ops(
         mc_moe_sum_fuse_enabled()) {
         const struct ggml_tensor * experts = NULL;
         const struct ggml_tensor * weights = NULL;
-        const int n_fused = ggml_cpu_match_moe_weighted_sum(cgraph, node_n, node_end, &experts, &weights);
-        if (n_fused > 0) {
-            ggml_compute_forward_moe_weighted_sum(params, experts, weights, cgraph->nodes[node_n + n_fused]);
+        bool overlap = false;
+        const int n_fused = ggml_cpu_match_moe_weighted_sum(cgraph, node_n, node_end, &experts, &weights, &overlap);
+        // with the output on an input, the sums go to the work buffer (sized by ggml_graph_plan) first
+        const size_t scratch_size = sizeof(float) * (size_t) (experts ? experts->ne[0] * experts->ne[2] : 0);
+        if (n_fused > 0 && (!overlap || params->wsize >= scratch_size)) {
+            ggml_compute_forward_moe_weighted_sum(params, experts, weights, cgraph->nodes[node_n + n_fused],
+                                                  overlap ? (float *) params->wdata : NULL);
             return n_fused;
         }
     }

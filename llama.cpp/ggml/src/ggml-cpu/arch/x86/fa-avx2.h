@@ -128,6 +128,42 @@ static inline __m256 fa_avx2_exp_ps(__m256 x) {
     return _mm256_blendv_ps(_mm256_andnot_ps(underflow, res), x, m_nan);
 }
 
+// fa_avx2_exp_ps with the lanes below v_min computed on 0 instead of v_min. Their result is masked to 0 either way,
+// and for x = -inf the clamped lane gives 2^-126 * p with p just below 1: a denormal, whose multiply costs a microcode
+// assist on the E-cores. Same values.
+static inline __m256 fa_avx2_exp_ps_nodn(__m256 x) {
+    const __m256 v_min   = _mm256_set1_ps(-87.33654475f);
+    const __m256 v_max   = _mm256_set1_ps(88.37626266f);
+    const __m256 v_log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2hi = _mm256_set1_ps(-0.693145751953125f);
+    const __m256 v_ln2lo = _mm256_set1_ps(-1.42860682030941723212e-6f);
+    const __m256 v_one   = _mm256_set1_ps(1.0f);
+    const __m256 v_c2    = _mm256_set1_ps(0.5f);
+    const __m256 v_c3    = _mm256_set1_ps(0.16666666666666666f);
+    const __m256 v_c4    = _mm256_set1_ps(0.041666666666666664f);
+    const __m256 v_c5    = _mm256_set1_ps(0.008333333333333333f);
+    const __m256 v_c6    = _mm256_set1_ps(0.001388888888888889f);
+
+    const __m256 m_nan     = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+    const __m256 underflow = _mm256_cmp_ps(x, v_min, _CMP_LT_OQ);
+    const __m256 xc = _mm256_blendv_ps(_mm256_min_ps(_mm256_max_ps(x, v_min), v_max), _mm256_setzero_ps(), underflow);
+    const __m256 n  = _mm256_round_ps(_mm256_mul_ps(xc, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 f = _mm256_fmadd_ps(n, v_ln2hi, xc);
+    f = _mm256_fmadd_ps(n, v_ln2lo, f);
+
+    __m256 p = _mm256_fmadd_ps(v_c6, f, v_c5);
+    p = _mm256_fmadd_ps(p, f, v_c4);
+    p = _mm256_fmadd_ps(p, f, v_c3);
+    p = _mm256_fmadd_ps(p, f, v_c2);
+    p = _mm256_fmadd_ps(p, f, v_one);
+    p = _mm256_fmadd_ps(p, f, v_one);
+
+    const __m256i ni    = _mm256_cvtps_epi32(n);
+    const __m256i pow2i = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+    const __m256  res   = _mm256_mul_ps(p, _mm256_castsi256_ps(pow2i));
+    return _mm256_blendv_ps(_mm256_andnot_ps(underflow, res), x, m_nan);
+}
+
 static inline void fa_avx2_scale_f32(int64_t n, float * GGML_RESTRICT y, float s) {
     const __m256 vs = _mm256_set1_ps(s);
     int64_t i = 0;

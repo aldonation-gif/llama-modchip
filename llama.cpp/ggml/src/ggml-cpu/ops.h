@@ -48,7 +48,9 @@ void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * 
 // modchip: MUL of the MoE expert outputs by the router weights + ADD chain over the experts, AVX2 builds without AVX-512
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__) && defined(__GNUC__)
 #define GGML_CPU_MOE_SUM_FUSION 1
-void ggml_compute_forward_moe_weighted_sum(const struct ggml_compute_params * params, const struct ggml_tensor * experts, const struct ggml_tensor * weights, struct ggml_tensor * dst);
+// scratch: NULL writes dst directly; otherwise ne0 * n_tokens floats where the sums go first, copied into dst after a
+// barrier (dst overlaps the inputs, MODCHIP_MOE_SUM_SCRATCH)
+void ggml_compute_forward_moe_weighted_sum(const struct ggml_compute_params * params, const struct ggml_tensor * experts, const struct ggml_tensor * weights, struct ggml_tensor * dst, float * scratch);
 // modchip: depthwise 1D conv built as IM2COL + MUL_MAT + PERMUTE + CONT (qwen4exp PLE conv), same build condition
 void ggml_compute_forward_dwconv1d_fused(const struct ggml_compute_params * params, const struct ggml_tensor * x, const struct ggml_tensor * w, int d0, struct ggml_tensor * dst);
 // modchip: SSM_CONV + SILU, same build condition
