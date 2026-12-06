@@ -8964,9 +8964,93 @@ static inline int mc_panel16_enabled(void) {
     return v;
 }
 
+// modchip: 16-row tail (MODCHIP_PANEL_TAIL16=0 keeps two 8-row strips; default on unless the CPU reports AVX-512, =2
+// forces it) for the 1-2 columns the 3-column micro-kernel below leaves over. The 8-row strip on each pack ran one or
+// two dpbusd chains and waited on their latency (a leftover column cost ~1.5x a column of the 3-column kernel); here
+// both packs go in one pass and every (pack, column) block sum is split over groups 0-3 and 4-7, added in int32
+// before the float update: 4 or 8 chains, same block sums, same float ops per element, so bit-identical results.
+static int mc_panel_tail16_state = -1;
+static inline int mc_panel_tail16_enabled(void) {
+    int v = mc_panel_tail16_state;
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_PANEL_TAIL16");
+        const int ev = (e && e[0] != '\0') ? atoi(e) : 1;
+        v = (ev == 2 || (ev == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+        mc_panel_tail16_state = v;
+    }
+    return v;
+}
+
+// out of line: inlined into the panels, the 8-chain tail spilled and ran ~10% slower on the P-cores
+#define MC_DEFINE_STRIP16_TAIL(NT) \
+static __attribute__((noinline)) void mc_run_packed_strip16_tail##NT( \
+        int k_cnt, const __m256i * GGML_RESTRICT uA0, const __m256 * GGML_RESTRICT dxA0, \
+        const __m256i * GGML_RESTRICT uA1, const __m256 * GGML_RESTRICT dxA1, \
+        const mc_b8_blk_t * GGML_RESTRICT bp, float * const * GGML_RESTRICT dst_cols, \
+        int64_t r0, int n_rows1, int first_k, int bias_scalar) { \
+    __m256 f0[NT], f1[NT]; \
+    for (int c = 0; c < NT; ++c) { \
+        const float * d = dst_cols[c]; \
+        f0[c] = first_k ? _mm256_setzero_ps() : _mm256_loadu_ps(d + r0); \
+        if (first_k) { \
+            f1[c] = _mm256_setzero_ps(); \
+        } else if (n_rows1 == 8) { \
+            f1[c] = _mm256_loadu_ps(d + r0 + 8); \
+        } else { \
+            float t[8] = { 0 }; \
+            for (int r = 0; r < n_rows1; ++r) t[r] = d[r0 + 8 + r]; \
+            f1[c] = _mm256_loadu_ps(t); \
+        } \
+    } \
+    for (int b = 0; b < k_cnt; ++b) { \
+        const __m256i * ua0 = uA0 + b * 8; \
+        const __m256i * ua1 = uA1 + b * 8; \
+        __m256i x[NT], y[NT], xh[NT], yh[NT]; \
+        for (int c = 0; c < NT; ++c) { \
+            const int32_t ns = bp[c * k_cnt + b].neg16_sum; \
+            x[c] = y[c] = _mm256_set1_epi32(bias_scalar == 16 ? ns : ns * 8); \
+            xh[c] = yh[c] = _mm256_setzero_si256(); \
+        } \
+        for (int g = 0; g < 4; ++g) { \
+            for (int c = 0; c < NT; ++c) { \
+                const int8_t * q = bp[c * k_cnt + b].qs; \
+                const __m256i bl = _mm256_set1_epi32(mc_load_i32_u(q + g * 4)); \
+                const __m256i bh = _mm256_set1_epi32(mc_load_i32_u(q + g * 4 + 16)); \
+                x[c]  = _mm256_dpbusd_avx_epi32(x[c],  ua0[g],     bl); \
+                y[c]  = _mm256_dpbusd_avx_epi32(y[c],  ua1[g],     bl); \
+                xh[c] = _mm256_dpbusd_avx_epi32(xh[c], ua0[g + 4], bh); \
+                yh[c] = _mm256_dpbusd_avx_epi32(yh[c], ua1[g + 4], bh); \
+            } \
+        } \
+        for (int c = 0; c < NT; ++c) { \
+            const __m256 db = _mm256_set1_ps(bp[c * k_cnt + b].d); \
+            const __m256 s0 = _mm256_cvtepi32_ps(_mm256_add_epi32(x[c], xh[c])); \
+            const __m256 s1 = _mm256_cvtepi32_ps(_mm256_add_epi32(y[c], yh[c])); \
+            f0[c] = _mm256_fmadd_ps(_mm256_mul_ps(dxA0[b], db), s0, f0[c]); \
+            f1[c] = _mm256_fmadd_ps(_mm256_mul_ps(dxA1[b], db), s1, f1[c]); \
+        } \
+    } \
+    for (int c = 0; c < NT; ++c) { \
+        float * d = dst_cols[c]; \
+        _mm256_storeu_ps(d + r0, f0[c]); \
+        if (n_rows1 == 8) { \
+            _mm256_storeu_ps(d + r0 + 8, f1[c]); \
+        } else { \
+            float t[8]; \
+            _mm256_storeu_ps(t, f1[c]); \
+            for (int r = 0; r < n_rows1; ++r) d[r0 + 8 + r] = t[r]; \
+        } \
+    } \
+}
+
+MC_DEFINE_STRIP16_TAIL(1)
+MC_DEFINE_STRIP16_TAIL(2)
+#undef MC_DEFINE_STRIP16_TAIL
+
 #define MC8_DP(i, u, b) (i) = _mm256_dpbusd_avx_epi32((i), (u), (b))
 
-static inline void mc_run_packed_strip16_32(
+// forced inline: GCC may keep it out of line, and a Win64 call saves xmm6-15 on every 16-row block
+static inline __attribute__((always_inline)) void mc_run_packed_strip16_32(
         int k_cnt, const __m256i * GGML_RESTRICT uA0, const __m256 * GGML_RESTRICT dxA0,
         const __m256i * GGML_RESTRICT uA1, const __m256 * GGML_RESTRICT dxA1,
         const mc_b8_blk_t * GGML_RESTRICT bp, float * const * GGML_RESTRICT dst_cols, int n_cols,
@@ -9030,7 +9114,16 @@ static inline void mc_run_packed_strip16_32(
             for (int r = 0; r < n_rows1; ++r) { d0[r0 + 8 + r] = t0[r]; d1[r0 + 8 + r] = t1[r]; d2[r0 + 8 + r] = t2[r]; }
         }
     }
-    if (j < n_cols) {
+    if (j < n_cols && mc_panel_tail16_enabled()) {
+        // 1-2 remaining columns: both packs in one pass
+        if (n_cols - j == 1) {
+            mc_run_packed_strip16_tail1(k_cnt, uA0, dxA0, uA1, dxA1, bp + j * k_cnt, dst_cols + j,
+                                        r0, n_rows1, first_k, bias_scalar);
+        } else {
+            mc_run_packed_strip16_tail2(k_cnt, uA0, dxA0, uA1, dxA1, bp + j * k_cnt, dst_cols + j,
+                                        r0, n_rows1, first_k, bias_scalar);
+        }
+    } else if (j < n_cols) {
         // 1-2 remaining columns: the 8-row strip on each pack
         mc_run_packed_strip_32(k_cnt, uA0, dxA0, bp + j * k_cnt, dst_cols + j, n_cols - j, r0, 8, first_k, bias_scalar);
         mc_run_packed_strip_32(k_cnt, uA1, dxA1, bp + j * k_cnt, dst_cols + j, n_cols - j, r0 + 8, n_rows1, first_k, bias_scalar);
