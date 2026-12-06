@@ -185,6 +185,11 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
         }
         const int64_t nrows   = cur->ne[1] * cur->ne[2] * cur->ne[3];
         const int     n_tasks = modchip_ink2::choose_n_tasks(cur->ne[0] * nrows, nrows);
+        if (modchip_ink2::clip_inplace_enabled() && ggml_is_contiguous(cur)) {
+            // modchip: in place, the Q/K/R input has no other reader; src[0] stays cur, so the indices hold
+            return ggml_custom_inplace(ctx0, cur, args + 1, n_args - 1, modchip_ink2::fused_clip_op, n_tasks,
+                                       modchip_ink2::intern_clip_params(threshold, scale_idx, tau_idx));
+        }
         return ggml_custom_4d(
                 ctx0, GGML_TYPE_F32,
                 cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3],

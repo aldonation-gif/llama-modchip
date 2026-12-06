@@ -1170,6 +1170,8 @@ MODCHIP_AVX2_FN inline void fused_clip_avx2_rows(
                 }
                 for (; i0 < ne0; ++i0) y[i0] *= factor;
             }
+        } else if (factor == 1.0f && y == x) {
+            // in place: x*1 == x, the row stays as it is
         } else {
             int64_t i0 = 0;
             for (; i0 + 7 < ne0; i0 += 8) {
@@ -3976,6 +3978,17 @@ static inline void fused_moe_down_sum_n1_avxvnni(
 #endif
 
 #if MODCHIP_INK2_HAS_AVX2_TARGET
+// modchip: MODCHIP_INK2_CLIP_INPLACE=0 writes the Q/K/R clip to a new tensor; unset or 1: in place over its input
+// (no other reader) on hosts without AVX-512, 2: everywhere. Same values.
+inline bool clip_inplace_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CLIP_INPLACE");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
 // modchip: MODCHIP_INK2_BIAS_ROWS8=0 computes the bias table one block of 8 bins at a time; unset or 1: 8 blocks
 // interleaved on hosts without AVX-512, 2: everywhere. Every block keeps its own chain: same values.
 inline bool bias_rows8_enabled() {

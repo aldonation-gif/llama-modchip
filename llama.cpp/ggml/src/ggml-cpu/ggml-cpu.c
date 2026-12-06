@@ -528,6 +528,10 @@ typedef pthread_mutex_t    ggml_mutex_t;
 #define GGML_Q8_CACHE_SLOTS 8
 #define GGML_Q8_CACHE_SIZE  65536
 
+// modchip: q8 cache for the F32 src1 of MUL_MATs larger than a q8 cache slot (see mc_q8l_enabled)
+#define MC_Q8L_SLOTS 4
+#define MC_Q8L_MAX   ((size_t) 32 << 20)
+
 // Threadpool def
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
@@ -545,6 +549,10 @@ struct ggml_threadpool {
     bool dual_ccd_active;
     atomic_int GGML_CACHE_ALIGN shared_moe_skip_mask;
     uint8_t    GGML_CACHE_ALIGN q8_cache_buf[GGML_Q8_CACHE_SLOTS][GGML_Q8_CACHE_SIZE];
+    uint8_t *  mc_q8l_buf[MC_Q8L_SLOTS]; // modchip: slots of the large q8 cache (see mc_q8l_enabled)
+    size_t     mc_q8l_cap;               // bytes per slot
+    const struct ggml_cgraph * mc_q8l_graph; // last graph sized for it (a reused decode graph is not scanned again)
+    int        mc_q8l_graph_nodes;
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -1243,6 +1251,26 @@ static inline void ggml_deinterleave_f32(
 
 static MC_TLS void * g_tls_q8_wdata = NULL;
 static MC_TLS bool   g_tls_q8_valid = false;
+
+// modchip: MODCHIP_MM_Q8_LARGE=0 quantizes the F32 src1 of every MUL_MAT larger than a q8 cache slot (the prefill
+// activations) into params->wdata again; unset or 1: into a q8 cache of its own (MC_Q8L_SLOTS slots, kept until a
+// node writes into the src1) on hosts without AVX-512, 2: everywhere. A later MUL_MAT on the same src1 (the Q/gate/R/
+// sink projections of an Inkling layer) skips the quantization and, when the slot has it, the panel pre-pack.
+// Same bytes: bit-identical. The slot given to the MUL_MAT (-1: none), whether the slot holds the pre-pack, and
+// whether the MUL_MAT filled (or reused) the slot.
+static MC_TLS int  g_tls_q8l_slot = -1;
+static MC_TLS bool g_tls_q8l_bpre = false;
+static MC_TLS bool g_tls_q8l_done = false;
+
+static bool mc_q8l_enabled(void) {
+    static int en = -1;
+    if (en < 0) {
+        const char * e = getenv("MODCHIP_MM_Q8_LARGE");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        en = (v == 2 || (v == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+    }
+    return en == 1;
+}
 static MC_TLS bool   g_tls_mmid_ids_valid = false;
 static MC_TLS int g_tls_moe_skip_mask = 0;
 static MC_TLS const float * g_tls_swiglu_gate_data = NULL;
@@ -2170,14 +2198,15 @@ UseGgmlGemm1:;
     // the extra buffer costs more: +6%)
     ggml_gemm_panel_pre_t mc_bpre_fn  = NULL;
     char *                mc_bpre_buf = NULL;
-    if (!params->use_ref && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_0 && g_tls_q8_wdata == NULL &&
-            !g_tls_q8_valid && ne12 == 1 && ne13 == 1 && ne11 >= nth && ne11 >= modchip_panel_min_cols(src0->type) &&
+    if (!params->use_ref && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_0 &&
+            ((g_tls_q8_wdata == NULL && !g_tls_q8_valid) || g_tls_q8l_slot >= 0) &&
+            ne12 == 1 && ne13 == 1 && ne11 >= nth && ne11 >= modchip_panel_min_cols(src0->type) &&
             dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) && ne01 >= 512 && (ne00 % 32) == 0) {
         const size_t off  = GGML_PAD(ggml_row_size(GGML_TYPE_Q8_0, ne10) * ne11, 64);
         const size_t need = off + ggml_panel_q8_0_prepack_size(ne10, ne11);
-        if (params->wsize >= need) {
+        if (g_tls_q8l_slot >= 0 || params->wsize >= need) {
             mc_bpre_fn = ggml_get_gemm_panel_pre(src0->type);
-            mc_bpre_buf = (char *) params->wdata + off;
+            mc_bpre_buf = (g_tls_q8l_slot >= 0 ? (char *) g_tls_q8_wdata : (char *) params->wdata) + off;
         }
     }
 #endif
@@ -2235,6 +2264,20 @@ UseGgmlGemm1:;
                 }
             }
         }
+    }
+
+    // modchip: large q8 cache (see mc_q8l_enabled): a reused slot without the panel pre-pack gets it here
+    if (g_tls_q8l_slot >= 0) {
+#if MC_PANEL_BPRE_BUILT
+        if (g_tls_q8_valid && mc_bpre_fn != NULL && !g_tls_q8l_bpre) {
+            const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+                ggml_panel_q8_0_prepack_col(wdata_q8 + i11*nbw1, (int) ne10, i11, ne11, mc_bpre_buf);
+            }
+        }
+        g_tls_q8l_bpre = g_tls_q8l_bpre || mc_bpre_fn != NULL;
+#endif
+        g_tls_q8l_done = true;
     }
 
     if (!g_tls_q8_valid || (ne1 * ne2 * ne3) > 1 || ((ne0 + 63) / 64) >= nth * 4) {
@@ -4107,6 +4150,11 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 #endif // GGML_USE_OPENMP
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+    for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+        if (threadpool->mc_q8l_buf[s] != NULL) {
+            ggml_aligned_free(threadpool->mc_q8l_buf[s], threadpool->mc_q8l_cap);
+        }
+    }
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
 }
@@ -4987,6 +5035,32 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state * 
     return 0;
 }
 
+// modchip: bytes of a large q8 cache slot the MUL_MAT node needs (q8_0 rows, then the panel pre-pack), 0 when the
+// node is not for it (see mc_q8l_enabled)
+static size_t mc_q8l_need(const struct ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT || node->extra != NULL || node->src[0]->extra != NULL || node->src[1]->extra != NULL) {
+        return 0;
+    }
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+    if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+        type_traits_cpu[src0->type].vec_dot_type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 ||
+        src1->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
+        return 0;
+    }
+    const size_t q_bytes = ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(src1));
+    if (q_bytes <= GGML_Q8_CACHE_SIZE) {
+        return 0;
+    }
+    size_t need = GGML_PAD(q_bytes, 64);
+#if MC_PANEL_BPRE_BUILT
+    if (src1->ne[2] == 1 && src1->ne[3] == 1) {
+        need += ggml_panel_q8_0_prepack_size(src1->ne[0], src1->ne[1]);
+    }
+#endif
+    return need <= MC_Q8L_MAX ? need : 0;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -5063,6 +5137,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     } q8_cache[GGML_Q8_CACHE_SLOTS];
     memset(q8_cache, 0, sizeof(q8_cache));
     int q8_next_slot = 0;
+    // modchip: large q8 cache slots (see mc_q8l_enabled); every thread keeps the same table
+    struct {
+        uintptr_t src1_data;
+        uintptr_t base_start;
+        uintptr_t base_end;
+        int64_t   ne[4];
+        size_t    nb[4];
+        bool      bpre;
+    } q8l[MC_Q8L_SLOTS];
+    memset(q8l, 0, sizeof(q8l));
+    int q8l_next = 0;
     uintptr_t last_mmid_ids_data = 0;
     uintptr_t last_mmid_ids_base_start = 0;
     uintptr_t last_mmid_ids_base_end = 0;
@@ -5127,6 +5212,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             atomic_store_explicit(&s_moe_topk, tk, memory_order_release);
         }
     }
+    // modchip: size the large q8 cache slots for this graph (see mc_q8l_enabled); a node that does not fit is not
+    // cached, so skipping the scan of a graph seen before is safe
+    if (state->ith == 0 && mc_q8l_enabled() && (tp->mc_q8l_graph != cgraph || tp->mc_q8l_graph_nodes != cgraph->n_nodes)) {
+        tp->mc_q8l_graph       = cgraph;
+        tp->mc_q8l_graph_nodes = cgraph->n_nodes;
+        size_t need_max = 0;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const size_t need = mc_q8l_need(cgraph->nodes[i]);
+            need_max = need > need_max ? need : need_max;
+        }
+        if (need_max > tp->mc_q8l_cap) {
+            bool ok = true;
+            for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+                if (tp->mc_q8l_buf[s] != NULL) {
+                    ggml_aligned_free(tp->mc_q8l_buf[s], tp->mc_q8l_cap);
+                }
+                tp->mc_q8l_buf[s] = (uint8_t *) ggml_aligned_malloc(need_max);
+                ok = ok && tp->mc_q8l_buf[s] != NULL;
+            }
+            tp->mc_q8l_cap = need_max;
+            if (!ok) {
+                for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+                    if (tp->mc_q8l_buf[s] != NULL) {
+                        ggml_aligned_free(tp->mc_q8l_buf[s], need_max);
+                        tp->mc_q8l_buf[s] = NULL;
+                    }
+                }
+                tp->mc_q8l_cap = 0;
+            }
+        }
+    }
     ggml_barrier(state->threadpool);
     const bool moe_prune_enabled = (s_moe_cfg_mmap != NULL || atomic_load_explicit(&s_moe_topk, memory_order_relaxed) < 6 || s_moe_min_w > 0.0f);
     size_t last_mmid_q8_off = 0;
@@ -5180,6 +5296,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 for (int s = 0; s < GGML_Q8_CACHE_SLOTS; ++s) {
                     if (q8_cache[s].src1_data && ws < q8_cache[s].base_end && q8_cache[s].base_start < we) {
                         q8_cache[s].src1_data = 0;
+                    }
+                }
+                for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+                    if (q8l[s].src1_data && ws < q8l[s].base_end && q8l[s].base_start < we) {
+                        q8l[s].src1_data = 0;
                     }
                 }
             }
@@ -5239,6 +5360,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                                 }
                                 g_tls_q8_wdata = tp->q8_cache_buf[s];
                                 g_tls_q8_valid = false;
+                            }
+                        } else if (mc_q8l_enabled() && tp->mc_q8l_cap > 0) {
+                            const size_t need = mc_q8l_need(node);
+                            if (need > 0 && need <= tp->mc_q8l_cap) {
+                                int hit = -1;
+                                for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+                                    if (q8l[s].src1_data == (uintptr_t) src1->data &&
+                                        memcmp(q8l[s].ne, src1->ne, sizeof(src1->ne)) == 0 &&
+                                        memcmp(q8l[s].nb, src1->nb, sizeof(src1->nb)) == 0) {
+                                        hit = s;
+                                        break;
+                                    }
+                                }
+                                if (hit >= 0) {
+                                    g_tls_q8_valid = true;
+                                } else {
+                                    hit = (q8l_next++) % MC_Q8L_SLOTS;
+                                    const struct ggml_tensor * s1_base = src1;
+                                    while (s1_base->view_src) {
+                                        s1_base = s1_base->view_src;
+                                    }
+                                    q8l[hit].src1_data  = (uintptr_t) src1->data;
+                                    q8l[hit].base_start = (uintptr_t) s1_base->data;
+                                    q8l[hit].base_end   = q8l[hit].base_start + ggml_nbytes(s1_base);
+                                    memcpy(q8l[hit].ne, src1->ne, sizeof(src1->ne));
+                                    memcpy(q8l[hit].nb, src1->nb, sizeof(src1->nb));
+                                    q8l[hit].bpre = false;
+                                    g_tls_q8_valid = false;
+                                }
+                                g_tls_q8_wdata = tp->mc_q8l_buf[hit];
+                                g_tls_q8l_slot = hit;
+                                g_tls_q8l_bpre = q8l[hit].bpre;
+                                g_tls_q8l_done = false;
                             }
                         }
                     }
@@ -5326,6 +5480,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
             ggml_compute_forward(&params, node);
 
+            if (g_tls_q8l_slot >= 0) {
+                if (g_tls_q8l_done) {
+                    q8l[g_tls_q8l_slot].bpre = g_tls_q8l_bpre;
+                } else {
+                    q8l[g_tls_q8l_slot].src1_data = 0;
+                }
+                g_tls_q8l_slot = -1;
+            }
             g_tls_q8_wdata = NULL;
             g_tls_q8_valid = false;
             g_tls_mmid_ids_valid = false;
@@ -5342,6 +5504,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             for (int s = 0; s < GGML_Q8_CACHE_SLOTS; ++s) {
                 if (q8_cache[s].src1_data && ws < q8_cache[s].base_end && q8_cache[s].base_start < we) {
                     q8_cache[s].src1_data = 0;
+                }
+            }
+            for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+                if (q8l[s].src1_data && ws < q8l[s].base_end && q8l[s].base_start < we) {
+                    q8l[s].src1_data = 0;
                 }
             }
             if (last_mmid_ids_data && ws < last_mmid_ids_base_end && last_mmid_ids_base_start < we) {
@@ -5695,6 +5862,12 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+        for (int s = 0; s < MC_Q8L_SLOTS; ++s) {
+            threadpool->mc_q8l_buf[s] = NULL;
+        }
+        threadpool->mc_q8l_cap       = 0;
+        threadpool->mc_q8l_graph     = NULL;
+        threadpool->mc_q8l_graph_nodes = 0;
     }
 
     // Allocate and init workers state
