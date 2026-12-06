@@ -38,6 +38,7 @@ class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
+class llama_memory_hybrid_idx_context;
 class llama_memory_hybrid_iswa_context;
 
 // certain models (typically multi-modal) can produce different types of graphs
@@ -728,11 +729,13 @@ public:
             const llama_cparams & cparams,
             std::unique_ptr<llm_graph_input_attn_kv> inp_attn,
             std::unique_ptr<llm_graph_input_rs>      inp_rs,
-            const llama_memory_hybrid_context *      mctx) :
+            const llama_memory_hybrid_context *      mctx,
+            int                                      loop_pass_idx = -1) :
         inp_attn(std::move(inp_attn)),
         inp_rs(std::move(inp_rs)),
         cparams(cparams),
-        mctx(mctx) { }
+        mctx(mctx),
+        loop_pass_idx(loop_pass_idx) { }
     virtual ~llm_graph_input_mem_hybrid() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -748,6 +751,7 @@ public:
     const llama_cparams cparams;
 
     const llama_memory_hybrid_context * mctx;
+    int loop_pass_idx = -1;
 };
 
 class llm_graph_input_mem_hybrid_k : public llm_graph_input_i {
@@ -1575,6 +1579,7 @@ struct llm_graph_context {
     //
 
     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
+    llm_graph_input_mem_hybrid * build_inp_mem_hybrid_loop(const llama_memory_hybrid_idx_context * mctx_pass, int loop_pass_idx) const;
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;

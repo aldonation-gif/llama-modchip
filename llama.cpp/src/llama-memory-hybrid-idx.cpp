@@ -39,7 +39,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                 uint32_t   n_loop_extra_passes,
+                 uint32_t   loop_core_start,
+                 uint32_t   loop_core_end) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -69,7 +72,69 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    if (n_loop_extra_passes > 0 && loop_core_end > loop_core_start) {
+        this->loop_core_start = loop_core_start;
+        this->loop_core_end   = loop_core_end;
+
+        layer_filter_cb core_attn = [filter_attn, loop_core_start, loop_core_end](int32_t il) {
+            return il >= (int32_t) loop_core_start && il < (int32_t) loop_core_end &&
+                (filter_attn ? filter_attn(il) : true);
+        };
+        layer_filter_cb core_recr = [filter_recr, loop_core_start, loop_core_end](int32_t il) {
+            return il >= (int32_t) loop_core_start && il < (int32_t) loop_core_end &&
+                (filter_recr ? filter_recr(il) : true);
+        };
+        layer_filter_cb core_idx = nullptr;
+        if (filter_idx) {
+            core_idx = [filter_idx, loop_core_start, loop_core_end](int32_t il) {
+                return il >= (int32_t) loop_core_start && il < (int32_t) loop_core_end && filter_idx(il);
+            };
+        }
+
+        loop_pass_mems.reserve(n_loop_extra_passes);
+        for (uint32_t p = 0; p < n_loop_extra_passes; ++p) {
+            LLAMA_LOG_INFO("%s: creating isolated Core-only loop memory for extra pass %u (L%u..L%u)\n",
+                    __func__, p + 1, loop_core_start, loop_core_end - 1);
+            loop_pass_mems.push_back(std::make_unique<llama_memory_hybrid_idx>(
+                model, no_alloc,
+                type_k, type_v, v_trans, kv_size, n_swa, swa_type,
+                type_r, type_s, rs_size,
+                n_seq_max, n_rs_seq, rs_replay, offload, unified,
+                core_attn, core_recr, core_idx,
+                0, 0, 0));
+        }
+    }
+}
+
+std::unique_ptr<llama_memory_hybrid_idx_context> llama_memory_hybrid_idx::init_batch_ubatches(const std::vector<llama_ubatch> & ubatches) {
+    if (!get_mem_recr()->prepare(ubatches)) {
+        LLAMA_LOG_ERROR("%s: failed to prepare loop-pass recurrent ubatches\n", __func__);
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    auto heads_attn = get_mem_attn()->prepare(ubatches);
+    if (heads_attn.empty()) {
+        LLAMA_LOG_ERROR("%s: failed to prepare loop-pass attention ubatches\n", __func__);
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    }
+
+    llama_kv_cache::slot_info_vec_t heads_idx;
+    if (mem_idx) {
+        heads_idx = heads_attn;
+    }
+
+    return std::make_unique<llama_memory_hybrid_idx_context>(
+            this, std::move(heads_attn), std::move(heads_idx), ubatches);
+}
+
+std::unique_ptr<llama_memory_hybrid_idx_context> llama_memory_hybrid_idx::init_full_idx() {
+    return std::make_unique<llama_memory_hybrid_idx_context>(this);
+}
+
+std::unique_ptr<llama_memory_hybrid_idx_context> llama_memory_hybrid_idx::init_update_idx(llama_context * lctx, bool optimize) {
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -129,8 +194,21 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
             heads_idx = heads_attn;
         }
 
+        std::vector<std::unique_ptr<llama_memory_hybrid_idx_context>> loop_ctxs;
+        if (!loop_pass_mems.empty()) {
+            loop_ctxs.reserve(loop_pass_mems.size());
+            for (auto & pmem : loop_pass_mems) {
+                auto pctx = pmem->init_batch_ubatches(ubatches);
+                if (!pctx || pctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+                    LLAMA_LOG_ERROR("%s: failed to prepare loop-pass memory\n", __func__);
+                    return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+                }
+                loop_ctxs.push_back(std::move(pctx));
+            }
+        }
+
         return std::make_unique<llama_memory_hybrid_idx_context>(
-                this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches));
+                this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches), std::move(loop_ctxs));
     } while(false);
 
     return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -150,6 +228,10 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+    }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->clear(data);
     }
 }
 
@@ -181,7 +263,16 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+    // Atomic pre-flight across root + all loop-pass recurrent caches: if ANY refuses, mutate NOTHING.
+    if (!get_mem_recr()->can_seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
+    for (const auto & pmem : loop_pass_mems) {
+        if (!pmem->get_mem_recr()->can_seq_rm(seq_id, p0, p1)) {
+            return false;
+        }
+    }
+
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
     }
@@ -192,7 +283,11 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         mem_idx_stale_set(seq_id, stale);
     }
 
-    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+    bool ok = get_mem_attn()->seq_rm(seq_id, p0, p1);
+    for (auto & pmem : loop_pass_mems) {
+        ok = pmem->seq_rm(seq_id, p0, p1) && ok;
+    }
+    return ok;
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -207,6 +302,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
     }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
@@ -216,6 +315,10 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
         mem_idx->seq_keep(seq_id);
         // every other sequence loses its cells, so their layouts must rebuild
         mem_idx_stale_set(-1, 0);
+    }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->seq_keep(seq_id);
     }
 }
 
@@ -228,6 +331,10 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
         mem_idx->seq_add(seq_id, p0, p1, shift);
         mem_idx_stale_set(seq_id, stale);
     }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->seq_add(seq_id, p0, p1, shift);
+    }
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -236,6 +343,10 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     if (mem_idx) {
         mem_idx->seq_div(seq_id, p0, p1, d);
         mem_idx_stale_set(seq_id, 0);
+    }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->seq_div(seq_id, p0, p1, d);
     }
 }
 
@@ -248,8 +359,17 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
         }
     }
 
+    for (const auto & pmem : loop_pass_mems) {
+        for (const auto & buft_size : pmem->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    }
+
     return mb;
 }
+
+static constexpr uint32_t LLAMA_HYBRID_IDX_LOOP_STATE_MAGIC   = 0x4C4F4F50u; // "LOOP"
+static constexpr uint32_t LLAMA_HYBRID_IDX_LOOP_STATE_VERSION = 1u;
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
@@ -257,6 +377,20 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
         mem_idx->state_write(io, seq_id, flags);
+    }
+
+    if (!loop_pass_mems.empty()) {
+        const uint32_t hdr[5] = {
+            LLAMA_HYBRID_IDX_LOOP_STATE_MAGIC,
+            LLAMA_HYBRID_IDX_LOOP_STATE_VERSION,
+            (uint32_t) loop_pass_mems.size(),
+            loop_core_start,
+            loop_core_end,
+        };
+        io.write(hdr, sizeof(hdr));
+        for (const auto & pmem : loop_pass_mems) {
+            pmem->state_write(io, seq_id, flags);
+        }
     }
 }
 
@@ -284,6 +418,24 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
             }
         }
 
+        if (!loop_pass_mems.empty()) {
+            uint32_t hdr[5] = { 0, 0, 0, 0, 0 };
+            io.read(hdr, sizeof(hdr));
+            if (hdr[0] != LLAMA_HYBRID_IDX_LOOP_STATE_MAGIC ||
+                hdr[1] != LLAMA_HYBRID_IDX_LOOP_STATE_VERSION ||
+                hdr[2] != (uint32_t) loop_pass_mems.size() ||
+                hdr[3] != loop_core_start ||
+                hdr[4] != loop_core_end) {
+                throw std::runtime_error(format(
+                    "loop state header mismatch (got magic=0x%08x ver=%u passes=%u core=[%u,%u), expected passes=%zu core=[%u,%u))",
+                    hdr[0], hdr[1], hdr[2], hdr[3], hdr[4],
+                    loop_pass_mems.size(), loop_core_start, loop_core_end));
+            }
+            for (auto & pmem : loop_pass_mems) {
+                pmem->state_read(io, seq_id, flags);
+            }
+        }
+
     } catch (...) {
         // a half-restored context is the one state the indexer cannot fix by itself: attention holds new cells, the indexer old ones
         // drop what was being restored from all of them, which is a state they do agree on.
@@ -307,6 +459,10 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
+    }
+
+    for (auto & pmem : loop_pass_mems) {
+        pmem->state_drop(seq_id);
     }
 }
 
@@ -504,6 +660,13 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
+    const size_t n_lp = mem->get_n_loop_passes();
+    if (n_lp > 0) {
+        ctx_loop_passes.reserve(n_lp);
+        for (size_t p = 0; p < n_lp; ++p) {
+            ctx_loop_passes.push_back(mem->get_loop_pass_mem(p)->init_full_idx());
+        }
+    }
 }
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
@@ -514,25 +677,46 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem(mem),
     // update() applies a pending cross-stream seq_cp, else the copy keeps stale indexer keys
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        mem->get_mem_idx()->init_update(lctx, optimize)) {}
+        mem->get_mem_idx()->init_update(lctx, optimize)) {
+    const size_t n_lp = mem->get_n_loop_passes();
+    if (n_lp > 0) {
+        ctx_loop_passes.reserve(n_lp);
+        for (size_t p = 0; p < n_lp; ++p) {
+            ctx_loop_passes.push_back(mem->get_loop_pass_mem(p)->init_update_idx(lctx, optimize));
+        }
+    }
+}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         llama_memory_hybrid_idx * mem,
                 slot_info_vec_t   sinfos_attn,
                 slot_info_vec_t   sinfos_idx,
-      std::vector<llama_ubatch>   ubatches) :
+      std::vector<llama_ubatch>   ubatches,
+      std::vector<std::unique_ptr<llama_memory_hybrid_idx_context>> loop_ctxs) :
     // note: the base copies the ubatches; ctx_idx gets a copy of its own
     llama_memory_hybrid_context(mem, std::move(sinfos_attn), ubatches),
     mem(mem),
     ns_ubatch(llama_memory_hybrid_idx_ns(sinfos_idx)),
     sinfos_kpool(mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && mem->get_kpool_by_order() ? sinfos_idx : slot_info_vec_t()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
+        new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)),
+    ctx_loop_passes(std::move(loop_ctxs)) {
     // Sequence edits force the touched positions to re-pool.
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+
+llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
+    llama_memory_status st = llama_memory_hybrid_context::get_status();
+    if (ctx_idx) {
+        st = llama_memory_status_combine(st, ctx_idx->get_status());
+    }
+    for (const auto & pctx : ctx_loop_passes) {
+        st = llama_memory_status_combine(st, pctx->get_status());
+    }
+    return st;
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -542,6 +726,10 @@ bool llama_memory_hybrid_idx_context::next() {
 
     if (ctx_idx) {
         ctx_idx->next();
+    }
+
+    for (auto & pctx : ctx_loop_passes) {
+        pctx->next();
     }
 
     ++i_cur;
@@ -554,6 +742,10 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     if (ctx_idx) {
         res = res & ctx_idx->apply();
+    }
+
+    for (auto & pctx : ctx_loop_passes) {
+        res = res & pctx->apply();
     }
 
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
@@ -576,6 +768,11 @@ bool llama_memory_hybrid_idx_context::kpool_track() const {
 
 const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {
     return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+}
+
+const llama_memory_hybrid_idx_context * llama_memory_hybrid_idx_context::get_loop_pass(size_t idx) const {
+    GGML_ASSERT(idx < ctx_loop_passes.size());
+    return ctx_loop_passes[idx].get();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
@@ -741,6 +938,55 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
+}
+
+void llama_memory_hybrid_idx_context::set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const {
+    // Upstream llama.cpp PR #33873 (abdelkareemkobo): exact causal prefix mask in QSA cell order
+    // when all live k-pools fit inside indexer_top_k (100% lossless QSA lightning indexer bypass).
+    // Supports both host buffers (zero-copy CPU fast path) and device buffers (CUDA/Metal/Vulkan upload).
+    GGML_ASSERT(mem->get_kpool_by_order() && mask != nullptr && mask->buffer != nullptr);
+    const auto & sinfo  = sinfos_kpool[i_cur];
+    const auto & layout = mem->kpool_layout_get();
+    const uint32_t n_tps = (uint32_t) sinfo.size();
+    GGML_ASSERT(n_tps > 0);
+
+    const auto fill = [&](auto * data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        const T keep = llama_cast<T>(0.0f);
+        const T drop = llama_cast<T>(-INFINITY);
+
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const auto & cells = layout.seqs[ubatch->seq_id[i][0]].cells;
+            const int64_t rank = kpool_rank(cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
+            GGML_ASSERT(rank >= 0 && (size_t) rank < cells.size());
+
+            T * row = data + i*mask->ne[0];
+            std::fill(row, row + mask->ne[0], drop);
+            for (int64_t j = 0; j <= rank; ++j) {
+                GGML_ASSERT((int64_t) cells[j].second < mask->ne[0]);
+                row[cells[j].second] = keep;
+            }
+        }
+    };
+
+    if (ggml_backend_buffer_is_host(mask->buffer)) {
+        if (mask->type == GGML_TYPE_F16) {
+            fill(static_cast<ggml_fp16_t *>(mask->data));
+        } else {
+            fill(static_cast<float *>(mask->data));
+        }
+    } else {
+        const size_t nbytes = ggml_nbytes(mask);
+        if (kpool_prefix_staging.size() < nbytes) {
+            kpool_prefix_staging.resize(nbytes);
+        }
+        if (mask->type == GGML_TYPE_F16) {
+            fill(reinterpret_cast<ggml_fp16_t *>(kpool_prefix_staging.data()));
+        } else {
+            fill(reinterpret_cast<float *>(kpool_prefix_staging.data()));
+        }
+        ggml_backend_tensor_set(mask, kpool_prefix_staging.data(), 0, nbytes);
+    }
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {

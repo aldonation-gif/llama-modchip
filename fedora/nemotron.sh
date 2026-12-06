@@ -2,7 +2,7 @@
 # nemotron.sh — Nemotron 3.5 Lightning 30B-A3B with the llama.cpp web chat on Fedora.
 #
 # Target: GEEKOM A8, AMD Ryzen 7 8745HS (8 Zen 4 cores with AVX-512, Radeon 780M iGPU), 64 GB DDR5.
-# Builds the in-repo llama.cpp/ tree (llama.cpp b13013 @ 489b744 + llama-modchip v3.3.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
+# Builds the in-repo llama.cpp/ tree (llama.cpp b13041 @ 56354d9 + llama-modchip v3.4.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
 # types 44/45) and runs NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0 (or MaxQ-16GB / VQ3-64) with SPEC=routecrack2.
 #
 # Usage:
@@ -29,8 +29,8 @@
 # Extra arguments after "run" go to llama-server unchanged.
 set -euo pipefail
 
-LLAMA_TAG="b13013"
-LLAMA_COMMIT="489b7443e8611f256bef3bdd0d3344ec4510060d"
+LLAMA_TAG="b13041"
+LLAMA_COMMIT="56354d960f6da37d0de1d52f3cc5254b24298423"
 SCRIPT_DIR_FEDORA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_SRC="$(cd "${SCRIPT_DIR_FEDORA}/.." && pwd)/llama.cpp"
 MODEL_REPO="ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
@@ -100,11 +100,11 @@ build_llama() {
     mkdir -p "$LLAMA_DIR"
     # The build downloads the web UI for its build number from Hugging Face. Set the version explicitly,
     # so that the in-repo tree (no llama.cpp git history) also gets the web UI that belongs to this server.
-    export HF_UI_VERSION="$LLAMA_TAG"
+    export HF_UI_VERSION="${HF_UI_VERSION:-b13034}"
     log "building llama.cpp $LLAMA_TAG + llama-modchip (CPU native + Vulkan). This takes approximately 5-15 minutes."
     cmake -S "$LLAMA_SRC" -B "$LLAMA_DIR/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DLLAMA_BUILD_NUMBER=13013 \
+        -DLLAMA_BUILD_NUMBER=13041 \
         -DLLAMA_BUILD_COMMIT="${LLAMA_COMMIT:0:9}" \
         -DGGML_NATIVE=ON \
         -DGGML_VULKAN=ON \

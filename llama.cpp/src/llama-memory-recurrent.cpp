@@ -199,6 +199,43 @@ void llama_memory_recurrent::clear(bool data) {
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
 }
 
+bool llama_memory_recurrent::can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    if (p0 < 0) {
+        p0 = 0;
+    }
+    if (p1 < 0) {
+        p1 = std::numeric_limits<llama_pos>::max();
+    }
+    if ((uint32_t) seq_id >= this->n_seq_max) {
+        return false;
+    }
+    if (seq_id >= (int64_t) size) {
+        return false;
+    }
+    if (0 <= seq_id) {
+        const int32_t tail_id = cells[seq_id].tail;
+        if (tail_id >= 0) {
+            const auto & cell = cells[tail_id];
+            if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
+                if (cell.seq_id.size() > 1) {
+                    return false;
+                }
+                if (is_empty()) {
+                    return true;
+                }
+                const llama_pos rollback = cell.pos - (p0 - 1);
+                const bool pending = rs_idx[seq_id] != 0;
+                return !pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max;
+            }
+        }
+    } else {
+        if (p0 != p1 && (p0 != 0 || p1 != std::numeric_limits<llama_pos>::max())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
 

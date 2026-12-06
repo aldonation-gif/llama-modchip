@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# build_zen5_llama.sh — Build the llama-modchip v3.3.0 engine from the in-repo llama.cpp/ source tree
-# Source tree : llama.cpp/ (ggml-org/llama.cpp b13013 @ 489b7443 + llama-modchip v3.3.0 + CPU decode/prefill optimizations)
+# build_zen5_llama.sh — Build the llama-modchip v3.4.0 engine from the in-repo llama.cpp/ source tree
+# Source tree : llama.cpp/ (ggml-org/llama.cpp b13041 @ 56354d96 + llama-modchip v3.4.0 + CPU decode/prefill optimizations)
 # Architectures: Qwen4-35B-A3B & Qwen3.8-Flash-Next (qwen4exp), DeepSeek-V4 (deepseek4), Nemotron-3.5 (nemotron_h_moe), Qwen3.5-MoE, Inkling-2-Mini (inkling2)
 # Speculative  : RouteCrack 2.0 (--spec-type routecrack2: MTP / RCPredictor + Two-Zone Suffix + Stockfish-PVS + L1 Micro-Arbiter)
 # Custom Types : GGML_TYPE_FRACTAL_64 = 44 (30 B/64, CPU + Metal GPU), GGML_TYPE_VQ3_64 = 45 (24 B/64, CPU)
@@ -13,9 +13,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LLAMA_SRC="${LLAMA_SRC:-${REPO_ROOT}/llama.cpp}"
 LLAMA_OUT="${1:-${REPO_ROOT}/workspace/llama.cpp}"
 BUILD_DIR="${BUILD_DIR:-${LLAMA_OUT}/build}"
-LLAMA_COMMIT="489b7443e8611f256bef3bdd0d3344ec4510060d"
-LLAMA_BUILD_NUM="13013"
-export HF_UI_VERSION="${HF_UI_VERSION:-b${LLAMA_BUILD_NUM}}"
+LLAMA_COMMIT="56354d960f6da37d0de1d52f3cc5254b24298423"
+LLAMA_BUILD_NUM="13041"
+export HF_UI_VERSION="${HF_UI_VERSION:-b13034}"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
@@ -30,7 +30,7 @@ if [[ ! -f "$LLAMA_SRC/CMakeLists.txt" ]]; then
     echo "[!] ERROR: llama.cpp source tree missing at $LLAMA_SRC" >&2
     exit 1
 fi
-echo "[*] Building from $LLAMA_SRC (llama.cpp b${LLAMA_BUILD_NUM} @ ${LLAMA_COMMIT:0:9} + llama-modchip v3.3.0) into $BUILD_DIR"
+echo "[*] Building from $LLAMA_SRC (llama.cpp b${LLAMA_BUILD_NUM} @ ${LLAMA_COMMIT:0:9} + llama-modchip v3.4.0) into $BUILD_DIR"
 
 SHARED_LIBS_DEFAULT="ON"
 if [[ "${PORTABLE_STATIC:-0}" == "1" ]]; then

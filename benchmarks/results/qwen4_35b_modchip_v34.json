@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "model_label": "Qwen4-35B-A3B (Synchopate Q8-Smart & MaxQ-16GB-AllInOne) + Looped-Qwen4-35B-A3B default_t3",
+  "model_path": "Synchopate/Qwen4-35B-A3B-MaxQ-GGUF",
+  "engine": "llama-modchip v3.4.0 (llama.cpp @ 017c3a785 / b12981, commit d2413cd)",
+  "hardware": "Single-tenant pure CPU, AMD Ryzen 9 9955HX (16c/32t Zen 5 AVX-512), -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0",
+  "configs": {
+    "maxq16_ctx4k_pure": {
+      "t1_tg_tok_per_s": 20.58,
+      "t1_vmhwm_gib": 8.38,
+      "t2_tg_tok_per_s": 15.40,
+      "t2_vmhwm_gib": 8.57,
+      "t2_b2plus_tg_tok_per_s": 15.06,
+      "t2_b2plus_vmhwm_gib": 8.23,
+      "t3_tg_tok_per_s": 12.03,
+      "t3_vmhwm_gib": 8.73
+    },
+    "maxq16_ctx4k_routecrack2": {
+      "t1_tg_tok_per_s": 26.03,
+      "t1_speedup_pct": 26.5,
+      "t1_vmhwm_gib": 8.80,
+      "t2_tg_tok_per_s": 20.71,
+      "t2_speedup_pct": 34.5,
+      "t2_vmhwm_gib": 9.06,
+      "t2_b2plus_tg_tok_per_s": 19.69,
+      "t2_b2plus_speedup_pct": 30.7,
+      "t2_b2plus_vmhwm_gib": 9.13,
+      "t3_tg_tok_per_s": 16.72,
+      "t3_speedup_pct": 39.0,
+      "t3_vmhwm_gib": 9.28
+    },
+    "maxq16_ctx32k_filled_8488_routecrack2": {
+      "t1_tg_tok_per_s": 24.18,
+      "t1_vmhwm_gib": 11.29,
+      "t1_rss_anon_gib": 1.62,
+      "t2_tg_tok_per_s": 18.09,
+      "t2_vmhwm_gib": 11.48,
+      "t2_b2plus_tg_tok_per_s": 17.69,
+      "t2_b2plus_vmhwm_gib": 11.54,
+      "t3_tg_tok_per_s": 15.28,
+      "t3_vmhwm_gib": 11.74,
+      "t3_rss_anon_gib": 2.14,
+      "t3_overhead_vs_t1_gib": 0.45
+    },
+    "q8smart_mtp_vocab_trim_single_run": {
+      "trim_0_tg_tok_per_s": 16.57,
+      "trim_32768_tg_tok_per_s": 17.43,
+      "trim_65536_tg_tok_per_s": 17.90,
+      "trim_65536_delta_pct": 8.0,
+      "trim_98304_tg_tok_per_s": 17.73
+    },
+    "wikitext2_ppl_sealkv_k4v2": {
+      "q8smart_30x512_t1": 6.0349,
+      "q8smart_30x512_t2": 6.0572,
+      "q8smart_30x512_t2_b2plus": 6.0466,
+      "q8smart_30x512_t3": 6.0424,
+      "q8smart_4x4096_t1": 5.6507,
+      "q8smart_4x4096_t3": 5.6280,
+      "maxq16_30x512_t1": 7.1452,
+      "maxq16_30x512_t2": 7.1686,
+      "maxq16_30x512_t2_b2plus": 7.1446,
+      "maxq16_30x512_t3": 7.1614
+    },
+    "verification": {
+      "unit_parity_tests_passed": 22,
+      "unit_parity_tests_total": 22,
+      "pr33873_parity_exact_passed": 9,
+      "pr33873_parity_exact_total": 9,
+      "m8_np2_seq_bit_exact": true,
+      "m8_np2_concurrent_clean": true
+    }
+  }
+}

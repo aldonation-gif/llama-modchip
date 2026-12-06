@@ -1,20 +1,20 @@
 <div align="center">
 
-# llama-modchip (v3.3.0)
+# llama-modchip (v3.4.0)
 
 ### Unified 16 GB · 24 GB · 32 GB · 64 GB MaxQ Inference Engine for `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `DeepSeek-V4 284B`, `Nemotron-3.5 30B` & `Inkling-2-Mini`
-**Day-Zero `Qwen4-35B-A3B` CPU + Native `SealKV` on `QSA` + Drop-In `--ple` Engrams · Single-Pass `MaxQ` Compression · Unified `RouteCrack 2.0` (`L1 Micro-Arbiter`) · Bounded-Error `Inkling-2` AVX-512 Fusion + Opt-In Apple `LoopCD` · Quantized Split-KV Decode · Native C++ HARP-Cache v2 · Zero-Collision ABI**
+**Native Pure-CPU `Qwen4` `--loop-adapter` (`T=2`/`T=3` + HanaLLM `B2+` Pullback) + `PR #33873` QSA Bypass + `--mtp-vocab-trim` · Day-Zero `Qwen4-35B-A3B` CPU + Native `SealKV` on `QSA` + Drop-In `--ple` Engrams · Single-Pass `MaxQ` Compression · Unified `RouteCrack 2.0` (`L1 Micro-Arbiter`) · Bounded-Error `Inkling-2` AVX-512 Fusion + Opt-In Apple `LoopCD` · Quantized Split-KV Decode · Native C++ HARP-Cache v2 · Zero-Collision ABI**
 
-[![Release](https://img.shields.io/badge/release-v3.3.0-3fb950?style=flat-square)](RELEASE_NOTES.md)
+[![Release](https://img.shields.io/badge/release-v3.4.0-3fb950?style=flat-square)](RELEASE_NOTES.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-58a6ff?style=flat-square)](LICENSE)
 [![Quality Gate](https://img.shields.io/badge/Qwen4%20MMLU--300-85.67%25%20(MXFP4%20PLE)%20%C2%B7%20239.1%20pp512%20%C2%B7%2024.75%20tg-2ea043?style=flat-square)](benchmarks/results/qwen4_35b_modchip_v33.json)
-[![Technical Paper PDF](https://img.shields.io/badge/PDF-v3.3.0%20technical%20paper-b31b1b?style=flat-square)](paper/llama-modchip-paper.pdf)
+[![Technical Paper PDF](https://img.shields.io/badge/PDF-v3.4.0%20technical%20paper-b31b1b?style=flat-square)](paper/llama-modchip-paper.pdf)
 [![Architecture](https://img.shields.io/badge/docs-ARCHITECTURE.md-bc8cff?style=flat-square)](ARCHITECTURE.md)
 [![Drafter](https://img.shields.io/badge/drafter-RouteCrack%202.0%20(L1%20Micro--Arbiter)-d29922?style=flat-square)](speculative/ROUTECRACK_TECHNIQUES.md)
-[![HF Collection](https://img.shields.io/badge/Hugging%20Face-MaxQ%20v3.3.0%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-zero-gpu-frontier-fleet-v311-6afb6e2d63dfd573b4b1a95f)
+[![HF Collection](https://img.shields.io/badge/Hugging%20Face-MaxQ%20v3.4.0%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-zero-gpu-frontier-fleet-v311-6afb6e2d63dfd573b4b1a95f)
 [![Submit Benchmark](https://img.shields.io/badge/leaderboard-Submit%20Your%20CPU-2ea043?style=flat-square)](https://github.com/synchopate/llama-modchip/issues/new?template=cpu_benchmark_submission.yml)
 
-[**Quickstart (`./modchip setup`)**](#quickstart) · [**3-Tier RAM Matrix**](#the-3-tier-maxq-v330-ram-matrix) · [**`RouteCrack 2.0` & Fidelity Benchmarks**](#empirical-signal-fidelity-and-end-to-end-benchmarks) · [**Engine Architecture (`v3.3.0`)**](#what-is-new-in-llama-modchip-v330) · [**Supported Hardware**](#supported-chips-and-processor-specific-optimizations) · [**Leaderboard**](#community-cpu-and-hybrid-leaderboard) · [**FAQ**](FAQ.md)
+[**Quickstart (`./modchip setup`)**](#quickstart) · [**3-Tier RAM Matrix**](#the-3-tier-maxq-v340-ram-matrix) · [**`RouteCrack 2.0` & Fidelity Benchmarks**](#empirical-signal-fidelity-and-end-to-end-benchmarks) · [**Engine Architecture (`v3.4.0`)**](#what-is-new-in-llama-modchip-v340) · [**Supported Hardware**](#supported-chips-and-processor-specific-optimizations) · [**Leaderboard**](#community-cpu-and-hybrid-leaderboard) · [**FAQ**](FAQ.md)
 
 <table>
 <tr>
@@ -35,17 +35,17 @@
 
 ---
 
-## The 3-Tier `MaxQ v3.3.0` RAM Matrix
+## The 3-Tier `MaxQ v3.4.0` RAM Matrix
 
-One unified `llama-modchip v3.3.0` binary (`GLIBC <= 2.30`, static `libstdc++` & `libgomp`, zero external OpenMP `.so` needed, rebased onto `llama.cpp @ 489b7443e` / `b13013`) automatically detects your CPU ISA (`AVX-512 VBMI/VNNI`, `AVX2`, `ARM64 NEON`, `Apple Metal`), system RAM, and model family (`Qwen4-35B-A3B` vs `Qwen3.8` vs `DeepSeek-V4 284B` vs `Nemotron-30B` vs `Inkling-2-Mini`) to run **Day-Zero `Qwen4` CPU Acceleration + Native CPU `SealKV` on `QSA`**, **`RouteCrack 2.0` (`--spec-type routecrack2`)**, **Bounded-Error (`<1 ULP`) `Inkling-2` AVX-512 Fusion + Opt-In Apple `LoopCD`**, **Quantized Split-KV Decode**, and **Native C++ Chained-Prefix HARP-Cache v2** on the strongest open-weights model that fits cleanly on your machine:
+One unified `llama-modchip v3.4.0` binary (`GLIBC <= 2.30`, static `libstdc++` & `libgomp`, zero external OpenMP `.so` needed, rebased onto `llama.cpp @ 56354d960` / `b13041`) automatically detects your CPU ISA (`AVX-512 VBMI/VNNI`, `AVX2`, `ARM64 NEON`, `Apple Metal`), system RAM, and model family (`Qwen4-35B-A3B` vs `Qwen3.8` vs `DeepSeek-V4 284B` vs `Nemotron-30B` vs `Inkling-2-Mini`) to run **Day-Zero `Qwen4` CPU Acceleration + Native CPU `SealKV` on `QSA`**, **`RouteCrack 2.0` (`--spec-type routecrack2`)**, **Bounded-Error (`<1 ULP`) `Inkling-2` AVX-512 Fusion + Opt-In Apple `LoopCD`**, **Quantized Split-KV Decode**, and **Native C++ Chained-Prefix HARP-Cache v2** on the strongest open-weights model that fits cleanly on your machine:
 
 | System RAM Tier | Recommended Aligned Checkpoint | Disk Footprint (`Shards`) | Cold-Cache Cgroup v2 (`-c 32768`, `Swap=0`) | Verified Speed (`16C Zen 5`, `0 GPU`, `v3.1.1`/`v3.3.0`) | Backend Compatibility |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| **`64 GB` Tier**<br/>*(Flagship Default)* | **[`Qwen3.8-Flash-Next-MaxQ-64GB`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF)**<br/>*(`--preset qwen38-64gb` · `512/512` unpruned experts + `blk.48` MTP)* | **`53.99 GiB`** (`57,969,748,352 B`)<br/>*(`43.26` Trunk + `10.73` PLE)* | **`48.35 GiB <= 60.0 GiB`**<br/>*(`pgsteal=0`, `Swap=0`, [`JSON`](benchmarks/results/qwen38_64gb_cgroup60g_v311.json))* | **`15.64 ± 0.05 agg / 22.00 W1`** *(cold 60G cg, `n=3`)*<br/>*(`15.34 / 21.38` uncapped H2H)* | **Standard `ggml` (`types <= 42`, `0` ConeCollapse bias)**: pass `--no-repack` on unpatched upstream `llama.cpp`; `llama-modchip v3.3.0` recommended for zero-copy 3D MoE `--repack` & `RouteCrack 2.0` |
+| **`64 GB` Tier**<br/>*(Flagship Default)* | **[`Qwen3.8-Flash-Next-MaxQ-64GB`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF)**<br/>*(`--preset qwen38-64gb` · `512/512` unpruned experts + `blk.48` MTP)* | **`53.99 GiB`** (`57,969,748,352 B`)<br/>*(`43.26` Trunk + `10.73` PLE)* | **`48.35 GiB <= 60.0 GiB`**<br/>*(`pgsteal=0`, `Swap=0`, [`JSON`](benchmarks/results/qwen38_64gb_cgroup60g_v311.json))* | **`15.64 ± 0.05 agg / 22.00 W1`** *(cold 60G cg, `n=3`)*<br/>*(`15.34 / 21.38` uncapped H2H)* | **Standard `ggml` (`types <= 42`, `0` ConeCollapse bias)**: pass `--no-repack` on unpatched upstream `llama.cpp`; `llama-modchip v3.4.0` recommended for zero-copy 3D MoE `--repack` & `RouteCrack 2.0` |
 | **`64 GB` Tier**<br/>*(`284B` Alternative)* | **[`DeepSeek-V4-Flash-0731-MaxQ-v4`](https://huggingface.co/Synchopate/DeepSeek-V4-Flash-0731-MaxQ-v4-64GB-CPU-GGUF)**<br/>*(`--preset dsv4-maxq` · `284.3B` Total / `13.2B` Active)* | **`57.99 GiB`** (`62,270,037,248 B`)<br/>*(`3` shards, `34L` ConeCollapse)* | **`~60.5 GiB` WS** *(needs `>= 61 GiB` free; `60G` cg OOM-free via ARC reclaim, [`JSON`](benchmarks/results/dsv4_64gb_cgroup60g_v311.json))* | **`45.0–50.5 t/s` `pp`**<br/>**`7.79 agg / 12.31 W1 t/s`** *(uncapped `74G` host)* | **Standard `ggml` tensor types (`0` custom types)** for CPU, Metal, CUDA, Vulkan — **requires `llama-modchip v3.1.1+` loader** for `34×` ConeCollapse `ffn_down_exps.bias` |
 | **`32 GB` Tier**<br/>*(Consumer Default)* | **[`Qwen3.8-Flash-Next-MaxQ-32GB`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-32GB-GGUF)**<br/>*(`--preset qwen38-32gb` · `42L` ConeCollapse `K=640->512` + `blk.48` MTP)* | **`35.71 GiB`** (`38,341,683,424 B`)<br/>*(`24.98` RAM + `10.73` lazy NVMe PLE)* | **`28.26 GiB <= 28.5 GiB`** *(cold cg, `0.24 GiB` headroom at 32K, `pgsteal=0`, `>10.5 GiB` PLE unfaulted, [`JSON`](benchmarks/results/qwen38_32gb_cgroup28g_v311.json))* | **`14.58 ± 0.32 agg / 15.31 W1`** *(cold 28.5G cg, `n=3`)*<br/>*(`10.00 ± 0.01` `N=1`)* | **Standard `ggml` tensor types (`types <= 42`)** + NVMe `mmap` demand-paged PLE — **requires `llama-modchip v3.1.1+` loader** for `42×` ConeCollapse `ffn_down_exps.bias` |
 | **`16 GB` Tier**<br/>*(Two-Track: Universal + Modchip)* | **[`Nemotron-3.5-30B-A3B-MaxQ-16GB`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB-GGUF)** *(Universal Std `ggml`)*<br/>**[`Nemotron-3.5-30B-A3B-Fractal-64`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64-CPU-GGUF)** *(Modchip Pro, `0` `Q2_0`)*<br/>**[`Nemotron-3.5-30B-A3B-VQ3-64`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64-CPU-GGUF)** *(Modchip CPU-Turbo)* | **`13.39 / 14.36 / 13.30 GiB`**<br/>*(`1` file, `256K` Mamba-2+MoE)* | `MaxQ-16GB`: **`~15.0G` `N=1`** (`0.22 GiB` refault) / **`~15.8G` `RC2`** ([`JSON`](benchmarks/results/nemotron_16gb_cgroup15g_v311.json))<br/>`15.4–17.3` (`Fractal-64`) / `14.6–16.04` (`VQ3-64`, `16–24 GB`) | `MaxQ-16GB` (`15G` cg `N=1`): **`22.64 ± 0.03 t/s`** *(RC2 `26.28` ARC-reclaim)*<br/>`Fractal-MXFP4` ref H2H: **`28.20 agg / 42.18 W1 t/s`** | `MaxQ-16GB`: **Standard `ggml <= 42` (`0` custom types, `0` bias)** — unmodified upstream `llama.cpp` (`de32b268c+`) & `Q2_0`-capable runners<br/>`Fractal-64` / `VQ3-64`: **`llama-modchip v3.1.1+`** (`types 44/45`) |
-| **`16–32 GB` Tier**<br/>*(Looped-MoE Reasoning)* | **[`Inkling-2-Mini Monza-RS v3`](https://huggingface.co/Synchopate/Inkling-2-Mini-Monza-RS-v3-GGUF)**<br/>*(`--preset monza` · `26.07B` / `128` experts · Apache 2.0)* | **`14.34 GiB`** (`15,398,405,888 B`, `1` file) | *Not yet cgroup-certified* (`24 GB` Mac / `32 GB` PC / `16 GB` GPU short ctx) | **`227.43` `pp512` / `13.29` `tg128` t/s**<br/>*(`13.87` `tg128` at `-t 8` `MODCHIP_PIN_CORES=1`; `+144.6% / +27.8%` vs `92.98 / 10.40`, [`JSON`](benchmarks/results/inkling2_monza_v3_fuse_zen5_v321.json))* | **100% standard `ggml`** (`F32`/`Q8_0`/`IQ4_NL`/`MXFP4`) — drop-in on upstream `llama.cpp b12604+`; `llama-modchip v3.3.0` adds `+144.6%` prefill / `+27.8%` decode (`+33.4%` at `-t 8` pinned) on Zen 5 |
+| **`16–32 GB` Tier**<br/>*(Looped-MoE Reasoning)* | **[`Inkling-2-Mini Monza-RS v3`](https://huggingface.co/Synchopate/Inkling-2-Mini-Monza-RS-v3-GGUF)**<br/>*(`--preset monza` · `26.07B` / `128` experts · Apache 2.0)* | **`14.34 GiB`** (`15,398,405,888 B`, `1` file) | *Not yet cgroup-certified* (`24 GB` Mac / `32 GB` PC / `16 GB` GPU short ctx) | **`227.43` `pp512` / `13.29` `tg128` t/s**<br/>*(`13.87` `tg128` at `-t 8` `MODCHIP_PIN_CORES=1`; `+144.6% / +27.8%` vs `92.98 / 10.40`, [`JSON`](benchmarks/results/inkling2_monza_v3_fuse_zen5_v321.json))* | **100% standard `ggml`** (`F32`/`Q8_0`/`IQ4_NL`/`MXFP4`) — drop-in on upstream `llama.cpp b12604+`; `llama-modchip v3.4.0` adds `+144.6%` prefill / `+27.8%` decode (`+33.4%` at `-t 8` pinned) on Zen 5 |
 | **`24–64 GB` Tier**<br/>*(Day-Zero `Qwen4` + Baked MTP + Drop-In `--ple`)* | **[`Synchopate-Qwen4-35B-A3B`](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-GGUF)** *(3 tiers + 3 `--ple` engrams)*<br/>`Q8-Smart` (`38.23` + `10.88` `MXFP4`) · `MaxQ-32GB` (`21.13` + `7.68` `VQ3_64`) · `MaxQ-24GB` (`16.30` + `5.76` `SignedQ2_0`) | **`49.11 / 28.81 / 22.06 GB`**<br/>*(`blk.40` MTP baked in; `-9.4` to `-12.9 GB` vs Unsloth)* | **`38.49 / 22.53 / 18.52 GiB`** `VmHWM` (`10,477`-tok NIAH `PASS`, `SealKV k2v2`, [`JSON`](benchmarks/results/qwen4_35b_modchip_v33.json)) | **`17.06 / 23.83 / 28.25 t/s`** (`3×256` `RC2+SealKV`; **`31.52 t/s`** `MaxQ-24GB` NIAH; **`239.10` `pp512`** `+28.0%`) | **`Q8-Smart+MXFP4` (`85.33%` MMLU, `6.0275` PPL) & `MaxQ-32GB+SignedQ2_0` are 100% stock `llama.cpp` compatible**; `v3.3.0` unlocks `+28.0%` pp, `SealKV`, `VQ3_64`, & `RouteCrack 2.0` (`+37.7%`–`+63.2%` vs Unsloth `UD-Q4_K_XL`) |
 | **`8 GB+` Tier**<br/>*(Multimodal Vision-to-SVG)* | **[`baidu/Unlimited-SVG MaxQ`](https://huggingface.co/Synchopate/Unlimited-SVG-GGUF)**<br/>*(`--preset unlimited-svg` · `3.34B` / `0.5B` Active · MIT · Baked Plain Jinja)* | **`2.22 GiB`** + **`0.77 GiB`** `mmproj`<br/>*(`1.78 GiB` `MaxQ-4bit`, `2.91 GiB` `Q8_0`)* | **`4.83 – 5.58 GiB`** `VmHWM` *(`-c 16384`, incl. SAM+CLIP vision tower)* | **`85.0 – 93.1 t/s`** `MaxQ` (`0.0069` KLD)<br/>**`92.7 – 100.3 t/s`** `MaxQ-4bit` (`0 GPU`) | **100% standard `ggml`** (`Q8_0`/`Q5_K`/`IQ4_NL`/`F16`) — works on `llama-modchip v3.3.0` & upstream `llama.cpp b13013+`; baked `plain` Jinja template emits valid `<svg>` out of the box (not yet supported by Ollama) |
 
@@ -72,13 +72,13 @@ curl -sL https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/ins
 
 ### Direct Portable Binary Run (`GLIBC_2.30` Linux `x86_64` `-avx512` / `-avx2`)
 
-All 12 `v3.3.0` Linux `x86_64` binaries link `libstdc++`, `libgcc`, and `libgomp.a` statically (`NEEDED = [libdl.so.2, libpthread.so.0, libm.so.6, libc.so.6, ld-linux-x86-64.so.2]`, `max_glibc <= 2.30`, `0` `%zmm` instructions in `-avx2`, `0` `vdpbf16ps` in `-avx512`):
+All 12 `v3.4.0` Linux `x86_64` binaries link `libstdc++`, `libgcc`, and `libgomp.a` statically (`NEEDED = [libdl.so.2, libpthread.so.0, libm.so.6, libc.so.6, ld-linux-x86-64.so.2]`, `max_glibc <= 2.30`, `0` `%zmm` instructions in `-avx2`, `0` `vdpbf16ps` in `-avx512`):
 
 ```bash
 # 1. Auto-select -avx512 (Zen 4/5, Ice Lake+) or -avx2 (Haswell+, Zen 1-3, Alder/Raptor Lake) and verify SHA-256:
 BIN_ISA=$(grep -q "avx512f" /proc/cpuinfo && grep -Eq "avx512_?vbmi" /proc/cpuinfo && grep -Eq "avx512_?vnni" /proc/cpuinfo && echo "avx512" || echo "avx2")
-curl -fLO "https://github.com/synchopate/llama-modchip/releases/download/v3.3.0/llama-server-modchip-linux-x86_64-${BIN_ISA}"
-curl -fLO "https://github.com/synchopate/llama-modchip/releases/download/v3.3.0/SHA256SUMS"
+curl -fLO "https://github.com/synchopate/llama-modchip/releases/download/v3.4.0/llama-server-modchip-linux-x86_64-${BIN_ISA}"
+curl -fLO "https://github.com/synchopate/llama-modchip/releases/download/v3.4.0/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing
 chmod +x "llama-server-modchip-linux-x86_64-${BIN_ISA}"
 
@@ -125,7 +125,7 @@ env RC_TABLES_DIR=/nonexistent "./llama-server-modchip-linux-x86_64-${BIN_ISA}" 
 > **Critical Runtime Best Practices (`v3.3.0`):**
 > - **Non-Convoy Threading (`-t $((N_CORES - 1)) -tb $((N_CORES - 1)) --poll 0 --poll-batch 0`):** Leaving 1 core free for HTTP/OS dispatch and disabling busy-polling eliminates thread-pool barrier convoys (`+25.9%` `pp512`, `+31.3%` `tg128` over oversubscribed `-t N --poll 50`). `./modchip` configures this automatically.
 > - **Vocabulary Isolation (`RC_TABLES_DIR=/nonexistent` on Non-Nemotron Models):** When serving `Qwen4`, `Qwen3.8` (`248K` vocab), or `DeepSeek-V4` (`129K` vocab) from a working directory containing `./workspace/routecrack` Nemotron tables, always set `RC_TABLES_DIR=/nonexistent` (not merely unset) so `RouteCrack 2.0` runs in clean online session mode. `./modchip` enforces this automatically.
-> - **Default `--repack` ON (`v3.3.0`) vs. Unpatched Upstream `llama.cpp`:** `llama-modchip v3.3.0` fixes upstream `CPU_REPACK` `q8_cache` / `repack.cpp` bugs while preserving zero-copy `mmap` on 3D MoE tensors (`RssAnon = 1.81–1.92 GiB`) and automatically repacks `Qwen4` `hc_*` BF16/F16 tensors to `Q8_0` (`684.7 -> 363.8 MB`, override via `MODCHIP_HC_QUANT=off`). Users loading `Qwen3.8` GGUFs on **unpatched upstream `llama.cpp`** should pass `--no-repack` (`-nr`); `--no-repack` is **not** needed on `llama-modchip v3.3.0`.
+> - **Default `--repack` ON (`v3.3.0`) vs. Unpatched Upstream `llama.cpp`:** `llama-modchip v3.4.0` fixes upstream `CPU_REPACK` `q8_cache` / `repack.cpp` bugs while preserving zero-copy `mmap` on 3D MoE tensors (`RssAnon = 1.81–1.92 GiB`) and automatically repacks `Qwen4` `hc_*` BF16/F16 tensors to `Q8_0` (`684.7 -> 363.8 MB`, override via `MODCHIP_HC_QUANT=off`). Users loading `Qwen3.8` GGUFs on **unpatched upstream `llama.cpp`** should pass `--no-repack` (`-nr`); `--no-repack` is **not** needed on `llama-modchip v3.4.0`.
 > - **`MaxQ-32GB` Anti-Repetition Sampling & `<think>` Token Budgets:** At `1.63 bpw`, `MaxQ-32GB` must be run with `temperature=0.6`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.2`–`1.0`, `repeat_penalty=1.05` (`4 / 4 = 100%` loop-free on Blind-4 vs. greedy `temp=0` tail loops without penalties; `./modchip` passes these flags automatically on 32 GB presets). Whenever `enable_thinking=True`, set **`max_tokens >= 16384` on `Qwen3.8`** and **`max_tokens >= 4096` on `Nemotron-3.5`** (whose default Jinja template enables `<think>...</think>` unless `enable_thinking: false` / `--reasoning-budget 0` is passed).
 
 | `./modchip` Command | Description |
@@ -172,7 +172,7 @@ Evaluated on `40 x 512` blind `wiki-alt.txt` chunks (`0.000000%` 8-gram and 13-g
 </details>
 
 <details>
-<summary><b>Pinned <code>v3.3.0</code> Fleet GGUF, Binary &amp; Patch <code>SHA-256</code> Checksums (`./modchip checksums`)</b></summary>
+<summary><b>Pinned <code>v3.4.0</code> Fleet GGUF, Binary &amp; Patch <code>SHA-256</code> Checksums (`./modchip checksums`)</b></summary>
 <br/>
 
 ```text
@@ -206,18 +206,18 @@ c65d0bb9b001af02722ead451f773f3ecb3ac1a6c04270e73b6bfd6b52602485  Qwen4-35B-A3B-
 7ff98829516cb5704d0889ffc8c365e103bd89634fbd0ff78e223344f5cfb7c7  Synchopate-Qwen4-35B-A3B-MaxQ-32GB.gguf (21.132 GB · baked MTP · 100% stock ggml)
 1f545c5b3a31f51cbc1850e80ce02b5722d9b9ad7d797754980ec3ac2e8da20d  Synchopate-Qwen4-35B-A3B-MaxQ-24GB.gguf (16.303 GB · baked MTP · types <=45)
 
-# Portable llama-modchip v3.3.0 Linux x86_64 Binaries & Tarball (GLIBC <= 2.30)
-c9a0515ec33d3e85131b3758093490564d5ae61895cca5cf5d5c8c0e0184ef77  llama-server-modchip-linux-x86_64-avx512
-2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
-aa0fa39b76417585346de5f7cc903491f120cde09191b81be26d27f00571f299  llama-cli-modchip-linux-x86_64-avx512
-533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
-64c463a4c7627f7453221d818a6fb9e5d5c9118e4e75092b7868a3040e1ded21  llama-bench-modchip-linux-x86_64-avx512
-a6bf33555cb44d8a224008b10ddae17a2f6ee6bf52fcea4919745c95037b4cb6  llama-bench-modchip-linux-x86_64-avx2
-882b27a45f6faf6475b59d5ebe54d3cddd7e208ff40116c8486163cb6801da27  llama-perplexity-modchip-linux-x86_64-avx512
-00034e7267b476e3f297919de9f19617399e4d21bc7ed8c76ebb865a60903f8c  llama-perplexity-modchip-linux-x86_64-avx2
-992d80e917ed149ab10fbcdbde652a37e80df4da7a97b27efd9c521d094ce2a2  llama-quantize-modchip-linux-x86_64-avx512
-57f26416e23c3c5feae2ce603152c281a319cc58dc0d6b8317b335f3d13650e3  llama-quantize-modchip-linux-x86_64-avx2
-c34d59ae205b6fd85f376dfe9139f35385c34399bbddf24e09b4768d1294aa17  llama-modchip-v3.3.0-linux-x86_64.tar.gz
+# Portable llama-modchip v3.4.0 Linux x86_64 Binaries & Tarball (GLIBC <= 2.30)
+7dde61ee3996deac8461efb44872c7dc480bc5f661694a728e7d86f8ad7b952e  llama-server-modchip-linux-x86_64-avx512
+f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+6e012a345d0d1093d2958c22ac5e603212d915714c1b12cb554815d4967115dc  llama-cli-modchip-linux-x86_64-avx512
+4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+8b475c396c9cb99ef83a324ebd2175be96910e6e46cce64b35d2dd493354a3a3  llama-bench-modchip-linux-x86_64-avx512
+c92342397c6feb66f75fe87670785d3f0a439b1c40e31242604b5a82db2132cc  llama-bench-modchip-linux-x86_64-avx2
+05e3028bf70e61b8f58cfb0fe8bc257baad00fbdbb74fcdf6f696ec491ec6f2e  llama-perplexity-modchip-linux-x86_64-avx512
+be7fc596ae2868c925e8a53d43a2b0f782ec7e6e39e65e87217c2d454d90e689  llama-perplexity-modchip-linux-x86_64-avx2
+4a68f0af8514dc4d5c8cab47cd7369a65a99fff510648eea30fec4aeb6b0d014  llama-quantize-modchip-linux-x86_64-avx512
+c82eb767c1e916c0af18e5e5c14bfd4be7bd4a0b8f74aaec1f4cf011f3d92d52  llama-quantize-modchip-linux-x86_64-avx2
+47f84796cb13f0167a63f3b1229d95861e0120a1bd0505dda354e676fe39525c  llama-modchip-v3.4.0-linux-x86_64.tar.gz
 ```
 
 </details>
@@ -277,7 +277,12 @@ Full quality gate breakdowns, `ref5632.kld` 51-chunk / 49-chunk blind logs, and 
 
 ---
 
-## What Is New in `llama-modchip v3.3.0`
+## What Is New in `llama-modchip v3.4.0`
+
+0. **Native Pure-CPU `Qwen4` `--loop-adapter` (`T=2`/`T=3` + HanaLLM `B2+` Pullback), Upstream `PR #33873` QSA Bypass (+ `ggml-alloc.c` Orphan-Leaf Fix), `--mtp-vocab-trim` & Multi-Slot `SealKV` Fix (`v3.4.0`, [`llama.cpp/`](llama.cpp/), [`JSON`](benchmarks/results/qwen4_35b_modchip_v34.json)):**
+   - **Native Pure-CPU `--loop-adapter` (`--loop-passes 2|3`, `--loop-pullback b2plus` / `c0,c1,c2,c3`):** Loads unmodified [`@sliderforthewin` `Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) `default_t3` safetensors bundles (`44.81 MiB` F32 weights at `T=3`, `44.50 MiB` at `T=2 + B2+`) directly in `llama-server`, `llama-cli`, and `llama-perplexity` with isolated per-pass Core KV/GDN/Indexer caches (`22/22` unit parity PASS, `b2plus max_abs = 0.000e+00`, credit: [`@HanaLLM`, MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5)). On `MaxQ-16GB-AllInOne` at `32K` filled with `8,488` prompt tokens (`--sealkv k4v2 --spec-type routecrack2`), `T=3` (effective `72L`) runs at **`15.28 tok/s`** in **`11.74 GiB`** peak process RSS (`+0.45 GiB` over `T=1` `11.29 GiB` at `24.18 tok/s`; `T=2 + B2+` at `17.69 tok/s`, `11.54 GiB`).
+   - **Upstream `PR #33873` Lossless QSA Bypass (`@abdelkareemkobo`) + `ggml-alloc.c` Orphan-Leaf Fix:** Verified `9/9` bit-exact across the `2048`-token threshold (`T=1 FA+SealKV`, `T=1 NoFA F32`, `T=3 Loop+SealKV`), plus our `ggml_gallocr_needs_realloc` `graph->leafs` validation fix preventing stale/undersized pool-leaf allocations during Qwen4 MTP decoding.
+   - **Multi-Slot `SealKV` Active-Stream Fix & `--mtp-vocab-trim`:** Fixes `-np > 1 --no-kv-unified --sealkv k4v2` mask reshape (`-np 2` sequential bit-exact vs `-np 1`, concurrent `-np 2` leak-free at `T=3`), and adds optional MTP draft LM-head row trimming (`--mtp-vocab-trim 65536`: `16.57 -> 17.90 tok/s`, `+8.0%` on `Q8-Smart` single-run sweep).
 
 1. **Day-Zero `Qwen4-35B-A3B` CPU Engine, Native CPU `SealKV` on `QSA` & Drop-In `--ple` Engrams (`v3.3.0`, rebased onto `llama.cpp @ 489b7443e` / `b13013`, [`llama.cpp/`](llama.cpp/), [`JSON`](benchmarks/results/qwen4_35b_modchip_v33.json)):**
    - **Zero-Config `Qwen4` CPU Acceleration (`+28.0%` `pp512`):** Adds AVX-512 `dsv4_hc_pre`/`post`, early `-inf` skip Lightning Indexer, and RAII zero-leak automatic host `hc_*` BF16/F16 → `Q8_0` repack (`684.7 -> 363.8 MB`, `MODCHIP_HC_QUANT=q8_0` default, `38/38` ASan+UBSan PASS, 0 leaks), lifting `pp512` from `186.78` to **`239.10 ± 2.10 tok/s`**, `tg128` to **`17.17 ± 0.08 tok/s`**, and `MMLU-300` from `253/300 (84.33%)` to **`254/300 (84.67%)`** (Blind-250 `211/250`, NLL `0.4995` vs `0.5167`).
@@ -382,9 +387,9 @@ llama-modchip/
 ├── release_manifest.json                      # Canonical Single Source of Truth (version, ABI 41..45, SHA-256s, benchmarks)
 ├── README.md / ARCHITECTURE.md / FAQ.md       # Overview, Systems Architecture & Engineering FAQ
 ├── RELEASE_NOTES.md                           # v3.3.0 & Historical Release Notes
-├── llama.cpp/                                 # Engine source: llama.cpp b13013 (489b7443e) + llama-modchip v3.3.0, plain files (no patch)
+├── llama.cpp/                                 # Engine source: llama.cpp b13041 (56354d960) + llama-modchip v3.4.0, plain files (no patch)
 ├── scripts/
-│   ├── build_zen5_llama.sh                    # Cross-platform CMake builder (builds the in-repo llama.cpp/, pins b13013 UI)
+│   ├── build_zen5_llama.sh                    # Cross-platform CMake builder (builds the in-repo llama.cpp/, pins the b13034 UI)
 │   ├── build_trunk_quant.sh                   # Nemotron trunk-q5 / trunk-q4 selective quantizer (PR #49)
 │   ├── gguf_tensor_type.py                    # GGUF routed-expert tensor type inspector (ABI 0..45)
 │   ├── preflight_release_check.py             # Mandatory 12-Gate Release Preflight Verifier
@@ -398,12 +403,12 @@ llama-modchip/
 ├── windows/                                   # Windows 10/11 MinGW-w64 & CUDA Builder + Hybrid GPU/CPU Launcher
 ├── fedora/                                    # Fedora 44 / Ryzen 7 8745HS (GEEKOM A8) script
 ├── systemd/                                   # Production systemd service units & madvise THP tmpfiles.d config
-├── paper/                                     # v3.3.0 Technical Paper (main.tex, figures/*.pdf, llama-modchip-paper.pdf, arxiv-submission.tar.gz)
-├── benchmarks/                                # v3.3.0 Quality Gate reports, KLD/PPL evaluators & raw JSON logs
+├── paper/                                     # v3.4.0 Technical Paper (main.tex, figures/*.pdf, llama-modchip-paper.pdf, arxiv-submission.tar.gz)
+├── benchmarks/                                # v3.4.0 Quality Gate reports, KLD/PPL evaluators & raw JSON logs
 └── docs/                                      # Model, hardware, Windows port & release procedure guides
 ```
 
-The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ 489b7443e` / `b13013` with llama-modchip merged in, no patch). Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
+The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ 56354d960` / `b13041` with llama-modchip merged in, no patch). Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
 ```bash
 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```
@@ -426,7 +431,7 @@ On Windows (MinGW-w64 + CMake + Ninja, binaries in `windows/bin-modchip`):
 - **Foundational Models, Research & Contributors:**
   - **Baidu Inc. ([`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG), MIT)**, **Thinking Machines Lab ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini), Apache 2.0)**, **Qwen Team (`Qwen/Qwen3.8-Flash-Next`, [`qwen-community-1.0`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE))**, **DeepSeek AI (`deepseek-ai/DeepSeek-V4-Flash-0731`, MIT)**, and **NVIDIA (`NVIDIA-Nemotron-3.5-30B-A3B`, [`OpenMDW-1.1`](https://openmdw.ai/license/1-1/))** for the foundational hybrid, multimodal, and looped-MoE architectures, and **`ggml-org/llama.cpp`** for the upstream C/C++ runtime.
   - **Salvatore Sanfilippo ([`@antirez`](https://github.com/antirez))** for single-pass DeepSeek-V4 routed-MoE quantization research and the public `1.5M`-token [`routed-moe-ds4-1p5m.dat`](https://huggingface.co/antirez/deepseek-v4-gguf/blob/f71f23d552d664e523b422157b2befbf74040380/imatrix/DeepSeek-V4-Flash-chat-v2-routed-moe-ds4-1p5m.dat) importance matrix used in `DeepSeek-V4-Flash-0731-MaxQ-v4`.
-  - **AtomicChat ([`AtomicChat/dsv4-eval-artifacts`](https://huggingface.co/datasets/AtomicChat/dsv4-eval-artifacts))** for the open `wiki-alt.txt` evaluation corpus, plus community code and hardware contributors **`@notactuallytreyanastasio`**, **`@austindixson`**, **`@PStarH`**, **`@MR1KRAKEN`**, **`@jarorosFork`**, **`@pedrosousabarreto`**, **`@aifartist`**, **`@kevinblo`**, **`@khairullinr`**, **`@jbeckman1974`**, **`@Joesepf`**, **`@xma`**, and everyone on the CPU leaderboard.
+  - **AtomicChat ([`AtomicChat/dsv4-eval-artifacts`](https://huggingface.co/datasets/AtomicChat/dsv4-eval-artifacts))** for the open `wiki-alt.txt` evaluation corpus, **`@sliderforthewin`** (`Looped-Qwen4-35B-A3B`), **`@HanaLLM`** (`B2+` pullback, MIT), **`@abdelkareemkobo`** (`llama.cpp#33873`), plus community code and hardware contributors **`@notactuallytreyanastasio`**, **`@austindixson`**, **`@PStarH`**, **`@MR1KRAKEN`**, **`@jarorosFork`**, **`@pedrosousabarreto`**, **`@aifartist`**, **`@kevinblo`**, **`@khairullinr`**, **`@jbeckman1974`**, **`@Joesepf`**, **`@xma`**, and everyone on the CPU leaderboard.
 
 ---
 

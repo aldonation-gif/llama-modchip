@@ -1,15 +1,16 @@
-# Release Notes — `llama-modchip` (`v3.3.0`)
+# Release Notes - llama-modchip (v3.4.0)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
 
 ---
 
-## Engine source in the repository — `llama.cpp @ 489b7443e` (`b13013`) + `llama-modchip v3.3.0` + AVX2/AVX-VNNI CPU optimizations
+## Engine source in the repository — `llama.cpp @ 56354d960` (`b13041`) + `llama-modchip v3.4.0` + AVX2/AVX-VNNI CPU optimizations
 
 **Highlights:**
-1. **No patch any more:** the engine is the plain-file [`llama.cpp/`](llama.cpp/) tree (upstream `ggml-org/llama.cpp @ 489b7443e` / `b13013` with the `llama-modchip v3.3.0` code merged in). `patches/` is gone; [`scripts/build_zen5_llama.sh`](scripts/build_zen5_llama.sh), [`install.sh`](install.sh), [`windows/build_patched_engine.ps1`](windows/build_patched_engine.ps1), [`fedora/nemotron.sh`](fedora/nemotron.sh), [`apple-silicon/build-dsv4-engine.sh`](apple-silicon/build-dsv4-engine.sh) and [`flake.nix`](flake.nix) build that tree out of source (no clone, no `git apply`). `install.sh` now compiles this tree by default; the downloadable `v3.3.0` release binary (`--prebuilt`) is the upstream patch build without these optimizations. `build_zen5_llama.sh` keeps OpenMP on for Linux (libgomp barrier cost is the same as the ggml threadpool) and turns it off under MinGW/MSYS, where libgomp barriers block in the kernel (~40 us per graph node, 3x slower decode).
-2. **Upstream rebase `017c3a785` → `489b7443e`:** brings the upstream recurrent-state replay for speculative rollback (`ggml_gated_delta_net_ext`: the GDN op replays the kept pending tokens, no per-token state snapshots), the in-place recurrent state read, per-tensor weight/input scales for `mul_mat`, the FlashAttention attention bias and the `mtmd` `no_realloc` change.
-3. **CPU decode/prefill optimizations for AVX2 / AVX-VNNI hosts without AVX-512** (tuned on an Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`), each behind a `MODCHIP_*` switch (`=0` off; unset/`1` on for AVX2 hosts without AVX-512; `=2` on everywhere):
+1. **No patch any more:** the engine is the plain-file [`llama.cpp/`](llama.cpp/) tree (upstream `ggml-org/llama.cpp @ 56354d960` / `b13041` with the `llama-modchip v3.4.0` code merged in). `patches/` is gone; [`scripts/build_zen5_llama.sh`](scripts/build_zen5_llama.sh), [`install.sh`](install.sh), [`windows/build_patched_engine.ps1`](windows/build_patched_engine.ps1), [`fedora/nemotron.sh`](fedora/nemotron.sh), [`apple-silicon/build-dsv4-engine.sh`](apple-silicon/build-dsv4-engine.sh) and [`flake.nix`](flake.nix) build that tree out of source (no clone, no `git apply`). `install.sh` now compiles this tree by default; the downloadable `v3.3.0` release binary (`--prebuilt`) is the upstream patch build without these optimizations. `build_zen5_llama.sh` keeps OpenMP on for Linux (libgomp barrier cost is the same as the ggml threadpool) and turns it off under MinGW/MSYS, where libgomp barriers block in the kernel (~40 us per graph node, 3x slower decode).
+2. **`llama-modchip v3.4.0` and upstream `489b7443e` → `56354d960` (`b13041`):** the v3.3 → v3.4 modchip changes (pure-CPU `qwen4exp` `--loop-adapter` with the hybrid-idx loop-pass memories, the PR #33873 QSA bypass, the `ggml_gallocr_needs_realloc` leaf check, `--mtp-vocab-trim`, the multi-slot SealKV fix) applied to this tree, then 28 upstream commits (named tools for the Anthropic API in the server, the media marker fix, `qwen4exp` control vectors, pipelined direct I/O in the MoE cache, native `F8_E4M3` on Metal, CUDA / HIP / Vulkan / SYCL / Hexagon work, UI). The `qwen4exp` MTP draft head uses a `d2t` draft vocabulary when the model has one, then an explicit `--mtp-vocab-trim N` (`0` = full head), else the default 98,304-token draft vocabulary of this tree. The build scripts pin the prebuilt UI of `b13034` (no UI change after it).
+3. **Upstream rebase `017c3a785` → `489b7443e`:** brings the upstream recurrent-state replay for speculative rollback (`ggml_gated_delta_net_ext`: the GDN op replays the kept pending tokens, no per-token state snapshots), the in-place recurrent state read, per-tensor weight/input scales for `mul_mat`, the FlashAttention attention bias and the `mtmd` `no_realloc` change.
+4. **CPU decode/prefill optimizations for AVX2 / AVX-VNNI hosts without AVX-512** (tuned on an Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`), each behind a `MODCHIP_*` switch (`=0` off; unset/`1` on for AVX2 hosts without AVX-512; `=2` on everywhere):
    - **GatedDeltaNet:** state split per (head, 32-row block) taken dynamically, the two passes of consecutive tokens fused, dynamic blocks in decode, a denormal-safe path that keeps the float arithmetic exact, and the new state written straight into the recurrent cache row (the `GATED_DELTA_NET` + `CPY` pair is one op, `MODCHIP_GDN_STATE_DST`).
    - **Short convolution:** `SSM_CONV` + `SILU` fused (blocks of 16 tokens), computed from the token-major input both for the `CONCAT` window and for the speculative replay window (the replay window is built as `CONCAT(TRANSPOSE(window), TRANSPOSE(x))`, so the conv reads `x` in place, and the history row is stored from the window and `x` with two `CPY` instead of a column copy; `MODCHIP_CONV_CONCAT_FUSE`), a small-`T` path, multi-threaded `IM2COL` and a fused depthwise conv for the PLE.
    - **Matmul:** AVX-VNNI panel GEMM for `q4_K`/`q5_K`/`q6_K`/`iq4_xs` (8 and 16 rows), q8_0 `1xK` decode kernel, rows-first chunking and few-column chunking, activations packed once per matmul, bf16 matmul with activations rounded once, dynamic row groups in the tiled MoE experts, and a q8 cache for the prefill activations: an F32 `src1` larger than a q8 cache slot (64 KB) is quantized and panel-packed into one of 4 threadpool slots, kept until a node writes into it, so later matmuls on the same input skip both (`MODCHIP_MM_Q8_LARGE`; the Q/gate/R/sink projections of an `Inkling` layer read one input: 352 -> ~150 quantizations per 455-token ubatch); `quantize_row_q8_0` computes the scales of 8 blocks with one `divps` pair and one `cvtps_ph` instead of two scalar divisions per block (`MODCHIP_Q8_0_DIV8`: E-core 0.48 -> 0.32 ns/float, same bytes); tinyBLAS f32/f16/bf16 (AVX2) runs the tiles of a job over K in chunks of 512 when k >= 1024, so the A rows of a chunk stay in L1 across the tiles (`MODCHIP_SGEMM_KBLK`: Inkling router logits 69.9 -> 64.4 ms per 455-token prompt, same values); the AVX2 q8_0-style panels (`q8_0`, `iq4_nl`, `mxfp4`; dense and MoE) do the 1–2 columns left over by the 16-row x 3-column micro-kernel on both 8-row weight packs in one pass, each block sum split over two dpbusd chains and added in int32, instead of two 8-row strips that waited on one or two chains (`MODCHIP_PANEL_TAIL16`: `Inkling-2-Mini` chat prompt (69 + 257 + 4-token ubatches) 50–85 ms less per ~7.9 s prompt, same values).
@@ -19,14 +20,14 @@
    - **MTP / sampling / server:** draft head on a 98,304-token vocabulary (draft only, the verify uses the full head), deferred MTP catch-up, top-k straight from the logits, token probabilities without 248k serial `expf`, no sampler clone per verify, radix `ARGSORT`, `ROPE` cache over the rotated dims only, `SET_ROWS` split for few rows.
    - **Windows I/O:** asynchronous and mapped PLE gather with a persistent worker and next-ubatch prefetch.
    - **`Inkling-2-Mini` (`inkling2_loop`):** the GQA FlashAttention decode kernel takes the indexed relative bias (`src[6]`/`src[7]`; before, decode with the bias fell back to the scalar `one_chunk` path, ~12% of the decode graph; `MODCHIP_FA_GQA_BIAS=0` keeps the old path), the relative bias table `ggml_sub(ggml_mul_mat(ggml_pad(attn_rel_bias), Rcur), sinks)` as one AVX2 op that adds the rounded products in order as `ggml_vec_dot_f32` does for `K < 32` (`MODCHIP_INK2_REL_BIAS`), dynamic row chunks from a counter in `op_params` for the `n=1` MoE gate_up AVX-VNNI kernel and the AVX2 SITU / clip / mix / dual RMS concat / control mix / mul sigmoid / convolve ops (`MODCHIP_INK2_DYN`), and an AVX2 pack of mask + indexed bias with a gather in the tiled FA (`MODCHIP_FA_BIAS_PACK`). In prefill the FA computes the relative bias rows itself from the table weights, only the bins each row reads (`MODCHIP_INK2_BIAS_IN_FA`); the fused convolve reads its taps from the token rows instead of a transposed `CONCAT` of the whole ubatch (`MODCHIP_INK2_CONV_TAPS`); the AVX2 `tanh`/`sigmoid` drop the overflow and NaN handling their `exp` never needs, and `tanh` returns the series alone when all 8 lanes are small (`MODCHIP_INK2_TANH_SERIES`); in decode the router writes the sigmoid probabilities, so the single-thread top-k skips 128 `expf` calls (`MODCHIP_INK2_ROUTER_PROBS`). The tiled FA mask + bias pack reads runs of bias bins (a row of distances, the pad bin) with one load or broadcast instead of a gather (`MODCHIP_FA_BIAS_RUNS`), and in prefill the Q/K/V inputs of a layer read the mix output through strided views instead of copies (`MODCHIP_INK2_MIX_VIEWS`). Each prefill loop controller (96 per ubatch) runs as two ops with the arithmetic of the AVX2 tinyBLAS f32: dual RMS norm + `ctrl_down` (`MODCHIP_INK2_CTRL_DOWN_RMS`) and gain/forget + control mix (`MODCHIP_INK2_CTRL_FUSE`), without writing and reading back the gate and the two projections of every token; the relative bias rows and the bias table interleave 8 blocks of 8 bins (`MODCHIP_INK2_BIAS_ROWS8`), and the tiled FA finds the bin range of a lazy bias row 8 indices at a time with AVX2 integer min/max (`MODCHIP_INK2_BINS_RANGE`); the Q/K/R clip runs in place over its input (`MODCHIP_INK2_CLIP_INPLACE`). The controller `ctrl_down` (4608 -> 64 per token) runs K in chunks of 512 with the lane accumulators kept between chunks, so the w_down chunk stays in L1 across the token tiles (`MODCHIP_INK2_CTRL_KBLK`: 175 -> 153 ms per 455-token prompt), and gain/forget + control mix prefetches the cur/msg/dst lines two token tiles ahead (`MODCHIP_INK2_GFMIX_PF`: 265 -> 242 ms) and ends 8 outputs at once with one unpack/add/hadd hsum instead of 8 scalar ones (`MODCHIP_INK2_GFMIX_HSUM8`: 250.6 -> 240.5 ms). In decode each of the 4 short convolutions of a layer evaluation builds its taps from the recurrent state view and stores the shifted window into the state cell itself, with the channels split by thread in whole heads, instead of `CONCAT` + state `CPY` + conv (`MODCHIP_INK2_CONV_DEC`: ~2.2-2.8 -> 0.6-0.8 ms per token, 384 graph nodes fewer, same values and state).
-4. **Validation:** every bit-identical optimization gives the same output with its switch on and off (greedy text, top-5 logprobs with and without MTP, perplexity `3.9900` on 8 chunks of 512); `test-llama-archs` 162/162; graph-level differential tests of the new GDN and conv fusions with the graph allocator (864 + 90 + 108 cases, 1/4/10 threads), also on an OpenMP build. Not bit-identical by design: the K-quant panels and the small-batch FlashAttention (perplexity `3.9900` vs `3.9526` for plain v3.3 on the same chunks). `Inkling-2-Mini`: the bias table, dynamic chunks, bias pack, FA bias rows, conv taps, `tanh`/`sigmoid` changes, router probabilities, mix views, FA valid rows, fused FA softmax, bias bin runs, decode V rows, decode task order, controller fusions, bias rows8, bins range, clip in place, the large q8 cache, the q8_0 quantizer, the controller K-blocking, the gfmix prefetch and hsum of 8, the tinyBLAS K chunks, the decode convolution, the FA `-inf` lanes, the exact FA `expf`, the MoE sum scratch, the AVX2 FWHT, the panel tail and the decode V loads give the same greedy text and top-5 probabilities on and off (pthread and OpenMP builds, 10, 7 and 3 threads, prompts up to 2050 tokens; `tanh`/`sigmoid` also on all 2^32 inputs; the five FA changes, the large q8 cache and the q8_0 quantizer and the tinyBLAS K chunks, the three round-11 switches, the AVX2 FWHT, the panel tail and the decode V loads also on `Qwen4-35B-A3B`, the fused softmax also against the scalar sequence on 20,000 random tiles); the GQA decode FA with the bias is not bit-identical (block online softmax): decode KLD `0.0047` vs the scalar path, same top-1 `97.3%` (the existing split-KV FA path gives `0.0029` / `97.5%` on the same test); `test-backend-ops -o FLASH_ATTN_EXT` 6054/6054, `-o MUL_MAT` 3242/3242, `-o MUL_MAT_ID` 1465/1465, `-o MUL_MAT_HADAMARD` 32/32, `-o CPY` 572/572, `-o SET_ROWS` 725/725, `-o GET_ROWS` 279/279. No AVX-512 instruction in the AVX2 builds (`0 %zmm`).
-5. **Measured** (Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`, `-t 10`, FA on, KV `q8_0`; persistent `llama-server`, 295-token prompt + 128 generated, builds interleaved; medians):
+5. **Validation:** every bit-identical optimization gives the same output with its switch on and off (greedy text, top-5 logprobs with and without MTP, perplexity `3.9900` on 8 chunks of 512); `test-llama-archs` 162/162; graph-level differential tests of the new GDN and conv fusions with the graph allocator (864 + 90 + 108 cases, 1/4/10 threads), also on an OpenMP build. Not bit-identical by design: the K-quant panels and the small-batch FlashAttention (perplexity `3.9900` vs `3.9526` for plain v3.3 on the same chunks). `Inkling-2-Mini`: the bias table, dynamic chunks, bias pack, FA bias rows, conv taps, `tanh`/`sigmoid` changes, router probabilities, mix views, FA valid rows, fused FA softmax, bias bin runs, decode V rows, decode task order, controller fusions, bias rows8, bins range, clip in place, the large q8 cache, the q8_0 quantizer, the controller K-blocking, the gfmix prefetch and hsum of 8, the tinyBLAS K chunks, the decode convolution, the FA `-inf` lanes, the exact FA `expf`, the MoE sum scratch, the AVX2 FWHT, the panel tail and the decode V loads give the same greedy text and top-5 probabilities on and off (pthread and OpenMP builds, 10, 7 and 3 threads, prompts up to 2050 tokens; `tanh`/`sigmoid` also on all 2^32 inputs; the five FA changes, the large q8 cache and the q8_0 quantizer and the tinyBLAS K chunks, the three round-11 switches, the AVX2 FWHT, the panel tail and the decode V loads also on `Qwen4-35B-A3B`, the fused softmax also against the scalar sequence on 20,000 random tiles); the GQA decode FA with the bias is not bit-identical (block online softmax): decode KLD `0.0047` vs the scalar path, same top-1 `97.3%` (the existing split-KV FA path gives `0.0029` / `97.5%` on the same test); `test-backend-ops -o FLASH_ATTN_EXT` 6054/6054, `-o MUL_MAT` 3242/3242, `-o MUL_MAT_ID` 1465/1465, `-o MUL_MAT_HADAMARD` 32/32, `-o CPY` 572/572, `-o SET_ROWS` 725/725, `-o GET_ROWS` 279/279. No AVX-512 instruction in the AVX2 builds (`0 %zmm`).
+6. **Measured** (Intel Core i7-1255U, `Qwen4-35B-A3B` `UD-IQ4_XS`, `-t 10`, FA on, KV `q8_0`; persistent `llama-server`, 295-token prompt + 128 generated, builds interleaved; medians):
 
    | Build | Decode, MTP `n_max 2` | Decode, no MTP | Prefill (server) | `pp512` | `tg64` |
    |---|---|---|---|---|---|
    | `llama-modchip v3.3.0` on `llama.cpp @ 4066b9d4`, without these optimizations | `7.71 t/s` | `6.97 t/s` | `20.2 t/s` | `23.1 t/s` | `7.10 t/s` |
    | **This tree** | **`13.50 t/s`** (`+75%`) | **`9.11 t/s`** (`+31%`) | **`59.2 t/s`** (`x2.9`) | **`60.4 t/s`** (`x2.6`) | **`9.38 t/s`** |
-6. **Measured on `Inkling-2-Mini`** (`Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf`, same host and settings, interleaved A B B A; medians):
+7. **Measured on `Inkling-2-Mini`** (`Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf`, same host and settings, interleaved A B B A; medians):
 
    | Build | Prefill (server, ~330-token prompt) | Decode (128 tokens) | Prefill, 2590-token prompt | Decode after 2.6K tokens of context |
    |---|---|---|---|---|
@@ -36,6 +37,110 @@
    | **This tree** | **`40.0 t/s`** (`+18%`) | **`6.83 t/s`** (`+15%`) | **`40.4 t/s`** (`+19%`) | **`6.55 t/s`** (`+35%`) |
 
    The first two rows are the same binary with the switches off and on. The third row was measured against the `2c7b1d5f` binary in the same session (`38.2` / `6.77` / `38.3` / `6.49 t/s` there: `+2.6%` prefill, `+1.6%` decode, `+3.5%` long prefill, the last column within noise), the last one against the `342bb485` binary (`39.2` / `6.74` / `40.0` / `6.37 t/s` there: `+2.1%` prefill, `+1.3%` decode, `+1.0%` long prefill, `+2.7%` decode after 2.6K tokens); percentages are against the first row.
+
+---
+
+## v3.4.0 - Native Pure-CPU Qwen4 Loop Adapter (T=2/T=3 + HanaLLM B2+ Pullback), Upstream PR #33873 QSA Bypass (+ ggml-alloc Fix), MTP Vocab Trim & Multi-Slot SealKV Fix
+
+> **1-Click Qwen4-35B-A3B Single-File AllInOne & Modular GGUFs:** [**Synchopate/Qwen4-35B-A3B-MaxQ-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-GGUF) | **Uncensored Line:** [**Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF)
+> **Compatible Loop Adapter Weights:** [**sliderforthewin/Looped-Qwen4-35B-A3B**](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (loads unmodified default_t3 safetensors bundles directly; pure CPU verified, GPU backends not yet tested)
+
+### What's New in v3.4.0
+
+1. **Native Pure-CPU Qwen4 Loop Adapter (--loop-adapter, --loop-passes, --loop-pullback, --loop-cd-omega, --loop-cd-ref)**
+   - Runs looped-transformer Core passes (L12..L27, 16 layers looped -> effective 56L at T=2, effective 72L at T=3) directly inside llama-server, llama-cli, and llama-perplexity using unmodified @sliderforthewin Looped-Qwen4-35B-A3B safetensors bundles (44.81 MiB F32 weights buffer at T=3, 44.50 MiB at T=2 + B2+), with isolated per-pass Core KV/GDN/Indexer caches and full compatibility with --sealkv k4v2 and --spec-type routecrack2.
+   - **HanaLLM B2+ Per-Stream Pullback (--loop-pullback b2plus or c0,c1,c2,c3):** Implements the 4-parameter per-stream depth pullback R_out[s] = h_T[s] + c_s * (h_T[s] - h_{T-1}[s]) with c = [-0.380894, -0.435584, -0.400372, -0.216942] (credit: [HanaLLM, MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5)), verified 0.000e+00 max abs error vs reference.
+2. **Upstream ggml-org/llama.cpp PR #33873 Lossless QSA Prefix-Mask Bypass**
+   - Integrates [ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873) (credit: @abdelkareemkobo) to bypass redundant QSA Lightning Indexer scoring, top-k, and mask scatter while all live k-pools fit inside indexer_top_k (2048 tokens), while keeping raw and pooled keys updated for exact transitions past 2048.
+   - Adds causal_attn and indexer_kpool_by_order guards, explicit can_reuse bypass-topology checks, and an A/B toggle (LLAMA_MODCHIP_QSA_NO_BYPASS=1).
+3. **Upstream ggml-alloc.c Orphan-Leaf Reallocation Fix (3711324)**
+   - Fixes a stale/undersized leaf allocation and assert crash exposed when PR #33873 runs alongside Qwen4 MTP speculative decoding: ggml_gallocr_needs_realloc() validated graph->nodes and node->src but skipped graph->leafs. When n_pool grew across a kpool_pad step inside graph_mtp, bypassed pool leaves were reused at their smaller prior allocation and corrupted the adjacent inp->tokens leaf (-67044352), tripping GGML_ASSERT in ggml_compute_forward_get_rows. Validating graph->leafs[i] against leaf_allocs[i].leaf restores the ggml_gallocr_init_tensor invariant (zero unexpected graph reallocs observed across our full suite).
+4. **Multi-Slot SealKV QSA Crash Fix (1e7683a / d2413cd)**
+   - Fixes a v3.3.0 crash under -np > 1 --no-kv-unified --sealkv k4v2 where build_attn_qsa reshaped the QSA mask using total allocated streams instead of active ubatch streams. Sequential -np 2 --no-kv-unified verified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) verified leak-free at T=3 --sealkv k4v2.
+5. **MTP Vocab Trim (--mtp-vocab-trim N) for Qwen4 Speculative Drafting**
+   - Optional LM-head row trim on the Qwen4 MTP draft head (--mtp-vocab-trim 65536 / 98304 speeds up Q8-Smart decode by +7% to +8% in single-run sweeps with minimal or zero acceptance drop).
+
+### Verified Benchmarks (Single-Tenant Pure CPU, Ryzen 9 9955HX, -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 --spec-draft-n-max 3)
+
+#### 1. MaxQ-16GB-AllInOne (17.43 GB GGUF) - Filled-Context Memory & Throughput
+
+| Context (prompt_n) | Mode | Speculation | Prefill (tok/s) | Decode (tok/s) | VmHWM (GiB) | RssAnon (GiB) |
+|---|---|---|---:|---:|---:|---:|
+| 4096 (37) | T=1 | none / routecrack2 | 100.21 / 88.75 | 20.58 / **26.03** (+26.5%) | 8.38 / 8.80 | 0.87 / 0.99 |
+| 4096 (37) | T=2 | none / routecrack2 | 74.68 / 67.93 | 15.40 / **20.71** (+34.5%) | 8.57 / 9.06 | 1.02 / 1.18 |
+| 4096 (37) | T=2 + B2+ | none / routecrack2 | 75.46 / 69.41 | 15.06 / **19.69** (+30.7%) | 8.23 / 9.13 | 1.02 / 1.18 |
+| 4096 (37) | T=3 (72L) | none / routecrack2 | 58.89 / 52.67 | 12.03 / **16.72** (+39.0%) | 8.73 / 9.28 | 1.12 / 1.31 |
+| **32768 (8,488)** | T=1 | routecrack2 | 183.64 | **24.18** | **11.29** | 1.62 |
+| **32768 (8,488)** | T=2 | routecrack2 | 132.74 | 18.09 | 11.48 | 1.91 |
+| **32768 (8,488)** | T=2 + B2+ | routecrack2 | 132.78 | 17.69 | 11.54 | 1.93 |
+| **32768 (8,488)** | **T=3 (72L)** | routecrack2 | 104.23 | **15.28** | **11.74** (+0.45 GiB) | 2.14 |
+
+At 32K context filled with 8,488 real prompt tokens, T=3 (effective 72L) uses 11.74 GiB peak process RSS (VmHWM) on the test host (+0.45 GiB over T=1) at 15.28 tok/s pure CPU. Speculative RouteCrack 2.0 yields a larger relative gain at T=3 (+39.0%) than T=1 (+26.5%), likely because the costlier 3-pass target makes multi-token verify batching more valuable per draft step.
+
+#### 2. Perplexity (WikiText-2, --sealkv k4v2)
+
+| Model | Window | T=1 | T=2 | T=2 + B2+ | T=3 |
+|---|---|---:|---:|---:|---:|
+| Q8-Smart + engram-MXFP4 | 30 x 512 | 6.0349 ± 0.1770 | 6.0572 ± 0.1783 | 6.0466 ± 0.1777 | 6.0424 ± 0.1776 |
+| Q8-Smart + engram-MXFP4 | 4 x 4096 (>2048 QSA) | 5.6507 ± 0.1562 | - | - | 5.6280 ± 0.1554 |
+| MaxQ-16GB-AllInOne | 30 x 512 | 7.1452 ± 0.2183 | 7.1686 ± 0.2196 | 7.1446 ± 0.2187 | 7.1614 ± 0.2193 |
+
+*All PPL differences across T=1, T=2, T=2 + B2+, and T=3 sit within the reported standard errors (±0.16 to ±0.22).*
+
+#### 3. --mtp-vocab-trim Sweep (Q8-Smart, RouteCrack 2.0, 547 prompt -> 256 gen, single run per setting)
+
+| --mtp-vocab-trim | Decode (tok/s) | Delta vs 0 | Draft Accepted / Generated |
+|---:|---:|---:|---:|
+| 0 (full 248K) | 16.57 | baseline | 125 / 174 (71.8%) |
+| 32768 | 17.43 | +5.2% | 117 / 187 (62.6%) |
+| 65536 | 17.90 | +8.0% | 123 / 177 (69.5%) |
+| 98304 | 17.73 | +7.0% | 125 / 174 (71.8%) |
+
+#### 4. Verification Summary
+- **Loop math unit parity:** 22 / 22 PASS across reference fixtures (mlx/sushi max_abs <= 1.907e-6, nodrms <= 4.768e-7, b2plus_pullback max_abs = 0.000e+00, plus negative CLI and manifest validation).
+- **PR #33873 bypass parity:** 9 / 9 EXACT_MATCH=True across T=1 -fa on --sealkv k4v2, T=1 -fa off (F32 mask), and T=3 --sealkv k4v2 on short_bypass (35 tok), mid-decode decode_cross_2048 (1989 -> 2117 tok), and cross_2048 (3839 tok). On our AVX-512 test host, single-run throughput delta was -2.2% to +1.6% decode and -5.8% to +4.6% prefill (within the single-run noise band).
+- **Multi-slot (-np 2 --sealkv k4v2 at T=3):** Sequential -np 2 --no-kv-unified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) pass with zero cross-slot contamination.
+- **Small directional task slice (IT150 + HumanEval12):** Accuracy deltas across T=1 / T=2 / T=2+B2+ / T=3 sit within overlapping 95% Wilson CIs (Q8-Smart: IT150 107 -> 111 / 108 / 111, HE12 10/12 across all four; MaxQ-16GB: IT150 105 -> 109 / 107 / 105, HE12 9/12 across all four). In this single n=12 run on Q8-Smart, --loop-pullback b2plus removed T=2's one truncation (1 -> 0) and cut wall time by 41.9% (556.3s -> 323.4s).
+
+### Quick Start (T=3 or T=2 + B2+ Pure CPU)
+
+```bash
+# Effective 72-layer Qwen4 at 32K context (11.74 GiB peak process RSS on test host):
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 3 \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+
+# Faster 56-layer mode with HanaLLM B2+ per-stream pullback:
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 2 --loop-pullback b2plus \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+```
+
+### Credits
+- **@sliderforthewin** - [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter architecture & weights
+- **@HanaLLM** - B2+ per-stream pullback analysis & coefficients (MIT, [Looped-Qwen4-35B-A3B#5](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5))
+- **@abdelkareemkobo** - Lossless QSA prefix-mask bypass ([ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873))
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v3.4.0 SHA256SUMS)
+Built on ubuntu:20.04 (g++-10.5.0 + CMake 3.28.6, GLIBC <= 2.30, static libgomp.a + libstdc++.a + libgcc.a, 0 %zmm in -avx2, 0 vdpbf16ps in -avx512, 0 dynamic libgomp/libstdc++/libssl dependencies, embedded Web UI):
+- 7e40984b83d0d2b14fb5a463a220f8eb59931bebe49b757071a8c4ecbfdb375b  llama-modchip-v3.4.patch
+- 7dde61ee3996deac8461efb44872c7dc480bc5f661694a728e7d86f8ad7b952e  llama-server-modchip-linux-x86_64-avx512
+- f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 6e012a345d0d1093d2958c22ac5e603212d915714c1b12cb554815d4967115dc  llama-cli-modchip-linux-x86_64-avx512
+- 4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 8b475c396c9cb99ef83a324ebd2175be96910e6e46cce64b35d2dd493354a3a3  llama-bench-modchip-linux-x86_64-avx512
+- c92342397c6feb66f75fe87670785d3f0a439b1c40e31242604b5a82db2132cc  llama-bench-modchip-linux-x86_64-avx2
+- 05e3028bf70e61b8f58cfb0fe8bc257baad00fbdbb74fcdf6f696ec491ec6f2e  llama-perplexity-modchip-linux-x86_64-avx512
+- be7fc596ae2868c925e8a53d43a2b0f782ec7e6e39e65e87217c2d454d90e689  llama-perplexity-modchip-linux-x86_64-avx2
+- 4a68f0af8514dc4d5c8cab47cd7369a65a99fff510648eea30fec4aeb6b0d014  llama-quantize-modchip-linux-x86_64-avx512
+- c82eb767c1e916c0af18e5e5c14bfd4be7bd4a0b8f74aaec1f4cf011f3d92d52  llama-quantize-modchip-linux-x86_64-avx2
+- 47f84796cb13f0167a63f3b1229d95861e0120a1bd0505dda354e676fe39525c  llama-modchip-v3.4.0-linux-x86_64.tar.gz
 
 ---
 

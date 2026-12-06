@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-modchip-loop.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1478,6 +1479,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2186,8 +2188,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
 
@@ -2709,6 +2712,14 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
@@ -2728,6 +2739,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
+    }
+    if (modchip_loop && modchip_loop->memory_bytes() > 0 && modchip_loop->memory_buft() != nullptr) {
+        ret[modchip_loop->memory_buft()] += modchip_loop->memory_bytes();
     }
     return ret;
 }
@@ -3590,6 +3604,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        uint32_t n_loop_extra = 0;
+                        uint32_t loop_core_s  = 0;
+                        uint32_t loop_core_e  = 0;
+                        if (arch == LLM_ARCH_QWEN4EXP &&
+                                params.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+                                modchip_loop && modchip_loop->active()) {
+                            n_loop_extra = modchip_loop->n_extra_passes();
+                            loop_core_s  = (uint32_t) modchip_loop->core_start;
+                            loop_core_e  = (uint32_t) modchip_loop->core_end;
+                        }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3610,7 +3634,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* n_loop_extra      */ n_loop_extra,
+                            /* loop_core_start   */ loop_core_s,
+                            /* loop_core_end     */ loop_core_e);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

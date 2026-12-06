@@ -2494,6 +2494,74 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MODCHIP_SEALKV_WINDOW"));
     add_opt(common_arg(
+        {"--mtp-vocab-trim"}, "N",
+        "zero-copy MTP draft LM-head vocabulary trim for qwen4exp (0 = full vocab; e.g. 65536 or 98304 for faster lossless CPU drafting)",
+        [](common_params & /*params*/, int value) {
+            std::string s = std::to_string(value);
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_MTP_VOCAB_TRIM", s.c_str());
+#else
+            setenv("LLAMA_MODCHIP_MTP_VOCAB_TRIM", s.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_MTP_VOCAB_TRIM"));
+    add_opt(common_arg(
+        {"--loop-adapter"}, "PATH",
+        "native pure-CPU recurrent depth loop-adapter bundle (.safetensors or directory) for qwen4exp (e.g. Looped-Qwen4-35B-A3B mlx/default_t3)",
+        [](common_params & /*params*/, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_LOOP_ADAPTER", value.c_str());
+#else
+            setenv("LLAMA_MODCHIP_LOOP_ADAPTER", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_LOOP_ADAPTER"));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "override recurrent depth passes T for --loop-adapter (1 = exact stock control, 2 = 56L, 3 = 72L)",
+        [](common_params & /*params*/, int value) {
+            std::string s = std::to_string(value);
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_LOOP_PASSES", s.c_str());
+#else
+            setenv("LLAMA_MODCHIP_LOOP_PASSES", s.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_LOOP_PASSES"));
+    add_opt(common_arg(
+        {"--loop-cd-omega"}, "F",
+        "LoopCD-Hidden contrastive depth extrapolation weight before Coda (default: manifest value, e.g. 0.0 or 0.15)",
+        [](common_params & /*params*/, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_LOOP_CD_OMEGA", value.c_str());
+#else
+            setenv("LLAMA_MODCHIP_LOOP_CD_OMEGA", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_LOOP_CD_OMEGA"));
+    add_opt(common_arg(
+        {"--loop-cd-ref"}, "MODE",
+        "LoopCD-Hidden reference pass: 'first' (s_0, default) or 'prev' (s_{T-2})",
+        [](common_params & /*params*/, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_LOOP_CD_REF", value.c_str());
+#else
+            setenv("LLAMA_MODCHIP_LOOP_CD_REF", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_LOOP_CD_REF"));
+    add_opt(common_arg(
+        {"--loop-pullback"}, "SPEC",
+        "per-stream Coda-entry linear pullback R_out[s]=h_T[s]+c_s*(h_T[s]-h_{T-1}[s]): 'b2plus' (HanaLLM T=2 preset) or 'c0,c1,c2,c3'",
+        [](common_params & /*params*/, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_LOOP_PULLBACK", value.c_str());
+#else
+            setenv("LLAMA_MODCHIP_LOOP_PULLBACK", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_LOOP_PULLBACK"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {

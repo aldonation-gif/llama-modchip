@@ -16,6 +16,7 @@
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
@@ -1331,9 +1332,20 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
+    const llama_memory_hybrid_context * mctx = nullptr;
+    if (loop_pass_idx >= 0) {
+        const auto * hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        if ((size_t) loop_pass_idx >= hyb->get_n_loop_passes()) {
+            return false;
+        }
+        mctx = hyb->get_loop_pass((size_t) loop_pass_idx);
+    } else {
+        mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
+    }
 
-    this->mctx = mctx;
+    this->mctx           = mctx;
+    this->inp_attn->mctx = mctx->get_attn();
+    this->inp_rs->mctx   = mctx->get_recr();
 
     bool res = true;
 
@@ -4657,7 +4669,17 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
-    auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
+    auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, -1);
+
+    return (llm_graph_input_mem_hybrid *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid_loop(
+        const llama_memory_hybrid_idx_context * mctx_pass, int loop_pass_idx) const {
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_pass->get_recr());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_pass->get_attn());
+
+    auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_pass, loop_pass_idx);
 
     return (llm_graph_input_mem_hybrid *) res->add_input(std::move(inp));
 }

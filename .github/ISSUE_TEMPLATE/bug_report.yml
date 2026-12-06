@@ -8,7 +8,7 @@ body:
     attributes:
       label: "llama-modchip Version / Commit"
       description: "Output of `git rev-parse --short HEAD` or release tag"
-      placeholder: "v3.3.0"
+      placeholder: "v3.4.0"
     validations:
       required: true
 

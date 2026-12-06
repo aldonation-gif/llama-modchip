@@ -3320,6 +3320,11 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_stream_active() const {
+    GGML_ASSERT(i_cur < sinfos.size() && sinfos[i_cur].n_stream() > 0);
+    return (uint32_t) sinfos[i_cur].n_stream();
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }

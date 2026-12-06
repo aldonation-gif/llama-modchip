@@ -40,7 +40,11 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* optional isolated Core-only memories for recurrent loop passes (p = 1..T-1) */
+                 uint32_t   n_loop_extra_passes = 0,
+                 uint32_t   loop_core_start     = 0,
+                 uint32_t   loop_core_end       = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -109,6 +113,13 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // Isolated per-extra-pass Core memories for qwen4exp recurrent loop-adapter (empty unless active)
+    size_t get_n_loop_passes() const { return loop_pass_mems.size(); }
+    llama_memory_hybrid_idx * get_loop_pass_mem(size_t idx) const { return loop_pass_mems[idx].get(); }
+    std::unique_ptr<llama_memory_hybrid_idx_context> init_batch_ubatches(const std::vector<llama_ubatch> & ubatches);
+    std::unique_ptr<llama_memory_hybrid_idx_context> init_full_idx();
+    std::unique_ptr<llama_memory_hybrid_idx_context> init_update_idx(llama_context * lctx, bool optimize);
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -130,6 +141,11 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // Isolated Core-only (core_start <= il < core_end) memories for extra recurrent passes p = 1..T-1
+    uint32_t loop_core_start = 0;
+    uint32_t loop_core_end   = 0;
+    std::vector<std::unique_ptr<llama_memory_hybrid_idx>> loop_pass_mems;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -169,7 +185,8 @@ public:
             llama_memory_hybrid_idx * mem,
                     slot_info_vec_t   sinfos_attn,
                     slot_info_vec_t   sinfos_idx,
-          std::vector<llama_ubatch>   ubatches);
+          std::vector<llama_ubatch>   ubatches,
+          std::vector<std::unique_ptr<llama_memory_hybrid_idx_context>> loop_ctxs = {});
 
     ~llama_memory_hybrid_idx_context(); // Defined out of line because kpool_state is incomplete here.
 
@@ -179,6 +196,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    llama_memory_status get_status() const override;
 
     //
     // llama_memory_hybrid_idx_context specific API
@@ -187,11 +205,16 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
+    // Isolated Core-only context for extra recurrent loop pass idx in [0, get_n_loop_passes())
+    size_t get_n_loop_passes() const { return ctx_loop_passes.size(); }
+    const llama_memory_hybrid_idx_context * get_loop_pass(size_t idx) const;
+
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    void set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const;
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
@@ -234,4 +257,10 @@ private:
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
+
+    // Parallel typed memory contexts for extra recurrent loop passes (empty when non-looped)
+    std::vector<std::unique_ptr<llama_memory_hybrid_idx_context>> ctx_loop_passes;
+
+    // Reusable host staging buffer for device-backed prefix_mask uploads (zero-malloc GPU decode)
+    mutable std::vector<uint8_t> kpool_prefix_staging;
 };
