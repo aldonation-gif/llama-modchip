@@ -10355,6 +10355,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 // GQA-batched single-query decode chunk: loads K, V, and mask once per KV column
 // across g_cnt (1..GGML_FA_GQA_MAX) query heads sharing (ik2, ik3).
 #if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_DEC_ORDER=0 numbers the GQA decode FA tasks with the KV chunk fastest; unset or 1: with the KV head
+// fastest and the chunk slowest on hosts without AVX-512, 2: everywhere. The tasks of the last chunk, shorter when the
+// columns do not split evenly (and often partly masked), then fill the tail of the dynamic schedule, and the heads of a
+// chunk read the same token rows at the same time. Same tasks, same partials, same values.
+static bool mc_fa_dec_order_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_DEC_ORDER");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
 // modchip: MODCHIP_FA_DEC_VBLOCK=0 accumulates the q8_0 V rows of the GQA decode FA one column at a time; unset or 1: the
 // rows of a block of columns at once (fa_avx2_vec_mad_q8_0_gqa_rows) on hosts without AVX-512, 2: everywhere. Same values.
 static bool mc_fa_dec_vblock_enabled(void) {
@@ -11883,10 +11896,22 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             : nullptr;
 
         const int64_t total_tasks = n_base * n_kv_chunks;
+#if GGML_FA_USE_AVX2
+        const bool head_fastest = mc_fa_dec_order_enabled();
+#else
+        const bool head_fastest = false;
+#endif
         auto run_decode_task = [&](int64_t t) {
-            const int64_t chunk_idx = t % n_kv_chunks; t /= n_kv_chunks;
-            const int64_t ig        = t % ng;          t /= ng;
-            const int64_t ik2       = t % nek2;        t /= nek2;
+            int64_t chunk_idx, ig, ik2;
+            if (head_fastest) {
+                ig        = t % ng;          t /= ng;
+                ik2       = t % nek2;        t /= nek2;
+                chunk_idx = t % n_kv_chunks; t /= n_kv_chunks;
+            } else {
+                chunk_idx = t % n_kv_chunks; t /= n_kv_chunks;
+                ig        = t % ng;          t /= ng;
+                ik2       = t % nek2;        t /= nek2;
+            }
             const int64_t iq1       = t % neq1;        t /= neq1;
             const int64_t iq3       = t;
             const int64_t g0        = ig * g_blk;
