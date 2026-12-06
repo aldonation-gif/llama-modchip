@@ -3274,6 +3274,18 @@ inline bool router_probs_enabled() {
     return en;
 }
 
+// modchip: with more than one token the Q/K/V inputs of a layer stay strided views of the mix output, read by the fused
+// controller and rms norm ops through their row strides; the non-fused paths still copy them. Same values.
+// MODCHIP_INK2_MIX_VIEWS=0 off; unset or 1: on for hosts without AVX-512; 2: everywhere.
+inline bool mix_views_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_MIX_VIEWS");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
 // Op 1: Fused F32 Router GEMV [K -> M] for N=1
 static inline void fused_moe_router_f32_n1_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     (void) userdata;

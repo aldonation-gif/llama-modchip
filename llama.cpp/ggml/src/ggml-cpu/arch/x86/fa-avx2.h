@@ -228,16 +228,21 @@ static inline void fa_avx2_pack_mask_f16(
 // the tiled FA computes it (one rounding for the add, one for the product); 8 columns per step with a gather of the bias
 // bins. The bins are range checked as there. Returns true when every packed value of the tile is -inf. With rows the
 // bias rows of the tile come from there (tile_rows x n_bins, see mc_fa_bias_row) instead of the table.
+// With runs (see fa_avx2_bias_runs_enabled) 8 bins b, b-1, ..., b-7 (a row of distances) are one load and a lane reverse,
+// 8 equal bins one broadcast, other patterns the gather; the same floats either way.
 static inline bool fa_avx2_pack_mask_f16_bias(
         const ggml_tensor * mask, const ggml_tensor * bias, const ggml_tensor * bias_idxs,
         int64_t neq1, int iq1, int iq2, int iq3, int tile_rows,
         int64_t ic, int kv_tile, int kv_tile_sz, float slope,
-        float * GGML_RESTRICT mask32, const float * rows) {
+        float * GGML_RESTRICT mask32, const float * rows, bool runs = false) {
     const int64_t n_bins = bias->ne[0];
     const __m256  v_slope = _mm256_set1_ps(slope);
     const __m256  v_ninf  = _mm256_set1_ps(-INFINITY);
     const __m256i v_zero  = _mm256_setzero_si256();
     const __m256i v_bmax  = _mm256_set1_epi32((int32_t) (n_bins - 1));
+    const __m256i v_lane  = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i v_rev   = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    const __m256i v_ones  = _mm256_set1_epi32(-1);
     __m256 v_vis = _mm256_setzero_ps();
     bool vis = false;
     for (int tq = 0; tq < tile_rows; ++tq) {
@@ -252,7 +257,15 @@ static inline bool fa_avx2_pack_mask_f16_bias(
             const __m256i idx = _mm256_loadu_si256((const __m256i *) (bins + tk));
             const __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi32(v_zero, idx), _mm256_cmpgt_epi32(idx, v_bmax));
             GGML_ASSERT(_mm256_testz_si256(bad, bad));
-            const __m256 b = _mm256_i32gather_ps(brow, idx, 4);
+            __m256 b;
+            const __m256i first = _mm256_set1_epi32(bins[tk]);
+            if (runs && _mm256_testc_si256(_mm256_cmpeq_epi32(_mm256_add_epi32(idx, v_lane), first), v_ones)) {
+                b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(brow + bins[tk] - 7), v_rev);
+            } else if (runs && _mm256_testc_si256(_mm256_cmpeq_epi32(idx, first), v_ones)) {
+                b = _mm256_broadcast_ss(brow + bins[tk]);
+            } else {
+                b = _mm256_i32gather_ps(brow, idx, 4);
+            }
             const __m256 m = _mm256_add_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (mp + tk))), b);
             const __m256 r = _mm256_mul_ps(v_slope, m);
             _mm256_storeu_ps(dst_row + tk, r);
@@ -631,6 +644,57 @@ static inline bool fa_avx2_vec_mad_q_f32_gqa_t(
         }
         default:
             return false;
+    }
+}
+
+// modchip: y_ptrs[g][0..n) += vs[m][g] * V row m for the nm q8_0 rows vrow[0..nm), in that order: per q8_0 block the
+// scale va = vs[m][g] * d and the FMAs of fa_avx2_vec_mad_q_f32_gqa_t, with the 2 x G accumulators of 16 floats kept in
+// registers across the rows. n % 32 == 0, nm <= 8.
+template <int G>
+static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_ptrs, const char * const * vrow,
+                                                    const float (*vs)[GGML_FA_GQA_MAX], int nm) {
+    const int64_t nb = n / QK8_0;
+    for (int64_t i = 0; i < nb; ++i) {
+        float va[8][G];
+        for (int m = 0; m < nm; ++m) {
+            const float d = fa_fp16_to_fp32(((const block_q8_0 *) vrow[m])[i].d);
+            for (int g = 0; g < G; ++g) {
+                va[m][g] = vs[m][g] * d;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            __m256 acc[G][2];
+            for (int g = 0; g < G; ++g) {
+                acc[g][0] = _mm256_loadu_ps(y_ptrs[g] + i*32 + h*16);
+                acc[g][1] = _mm256_loadu_ps(y_ptrs[g] + i*32 + h*16 + 8);
+            }
+            for (int m = 0; m < nm; ++m) {
+                const __m128i q  = _mm_loadu_si128((const __m128i *) (((const block_q8_0 *) vrow[m])[i].qs + h*16));
+                const __m256  f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                const __m256  f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
+                for (int g = 0; g < G; ++g) {
+                    const __m256 vva = _mm256_set1_ps(va[m][g]);
+                    acc[g][0] = _mm256_fmadd_ps(f0, vva, acc[g][0]);
+                    acc[g][1] = _mm256_fmadd_ps(f1, vva, acc[g][1]);
+                }
+            }
+            for (int g = 0; g < G; ++g) {
+                _mm256_storeu_ps(y_ptrs[g] + i*32 + h*16,     acc[g][0]);
+                _mm256_storeu_ps(y_ptrs[g] + i*32 + h*16 + 8, acc[g][1]);
+            }
+        }
+    }
+}
+
+static inline bool fa_avx2_vec_mad_q8_0_gqa_rows(int g_cnt, int64_t n, float * const * y_ptrs, const char * const * vrow,
+                                                 const float (*vs)[GGML_FA_GQA_MAX], int nm) {
+    if ((n % QK8_0) != 0 || nm > 8) return false;
+    switch (g_cnt) {
+        case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1>(n, y_ptrs, vrow, vs, nm); return true;
+        case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2>(n, y_ptrs, vrow, vs, nm); return true;
+        case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3>(n, y_ptrs, vrow, vs, nm); return true;
+        case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4>(n, y_ptrs, vrow, vs, nm); return true;
+        default: return false;
     }
 }
 

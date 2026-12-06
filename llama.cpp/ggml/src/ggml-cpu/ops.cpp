@@ -10354,6 +10354,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
 // GQA-batched single-query decode chunk: loads K, V, and mask once per KV column
 // across g_cnt (1..GGML_FA_GQA_MAX) query heads sharing (ik2, ik3).
+#if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_DEC_VBLOCK=0 accumulates the q8_0 V rows of the GQA decode FA one column at a time; unset or 1: the
+// rows of a block of columns at once (fa_avx2_vec_mad_q8_0_gqa_rows) on hosts without AVX-512, 2: everywhere. Same values.
+static bool mc_fa_dec_vblock_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_DEC_VBLOCK");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -10477,6 +10490,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
     const char * v_head_base = (const char *) v->data + (iv2*nbv2 + iv3*nbv3);
 #if GGML_FA_USE_AVX2
     const bool k_q8_fast = (k->type == GGML_TYPE_Q8_0 && k_vec_dot_type == GGML_TYPE_Q8_0 && (DK % QK8_0) == 0);
+    const bool v_q8_rows = (v->type == GGML_TYPE_Q8_0 && (DV % QK8_0) == 0 && mc_fa_dec_vblock_enabled());
 #endif
 
     auto flush_block = [&](const int64_t * ik1_buf, const float (*mv_buf)[GGML_FA_GQA_MAX], const bool (*act_buf)[GGML_FA_GQA_MAX], int cnt) {
@@ -10558,6 +10572,30 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
 #endif
         }
 
+#if GGML_FA_USE_AVX2
+        // modchip: see mc_fa_dec_vblock_enabled; the columns with a non-zero weight, in order
+        if (v_q8_rows) {
+            const char * vrow[8];
+            float        vsr[8][GGML_FA_GQA_MAX];
+            int          nm = 0;
+            for (int m = 0; m < cnt; ++m) {
+                bool any_nz = false;
+                for (int g = 0; g < g_cnt; ++g) {
+                    vsr[nm][g] = vs_buf[g][m];
+                    if (vsr[nm][g] != 0.0f) {
+                        any_nz = true;
+                    }
+                }
+                if (any_nz) {
+                    vrow[nm++] = v_head_base + ik1_buf[m]*nbv1;
+                }
+            }
+            if (nm > 0) {
+                fa_avx2_vec_mad_q8_0_gqa_rows(g_cnt, DV, VKQ_ptrs, vrow, vsr, nm);
+            }
+            return;
+        }
+#endif
         for (int m = 0; m < cnt; ++m) {
             if (m + 2 < cnt) {
                 fa_prefetch_t0(v_head_base + ik1_buf[m + 2]*nbv1);
@@ -10776,6 +10814,162 @@ static bool mc_fa_bias_pack_enabled(void) {
 }
 #endif
 
+#if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_FUSED_SOFTMAX=0 keeps the separate scale, mask add, scalar row max and ggml_vec_soft_max_f32 calls of
+// the dense tiled FA; unset or 1: mc_fa_scale_mask_max + mc_fa_soft_max_rows on hosts without AVX-512; 2: everywhere.
+static bool mc_fa_fused_softmax_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_FUSED_SOFTMAX");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
+// rows [0, rows) of KQ: KQ*scale, -inf from column kv_tile on, + mask32, and the max of each row, in one pass. The
+// product is rounded before the add as in ggml_vec_scale_f32 then ggml_vec_add_f32; the max is the largest value of the
+// row, as the scalar loop of ggml_vec_max_f32 finds it (only the sign of a zero max may differ, and every later use of
+// the max goes through a subtraction, a comparison or fmaxf, where that sign does not show)
+static void mc_fa_scale_mask_max(float * KQ, const float * mask32, int rows, int kv_tile, int kv_tile_sz, float scale,
+                                 float * row_max) {
+    const __m256  vs   = _mm256_set1_ps(scale);
+    const __m256  ninf = _mm256_set1_ps(-INFINITY);
+    const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int tq = 0; tq < rows; ++tq) {
+        float       * r = KQ + (size_t) tq*kv_tile_sz;
+        const float * m = mask32 + (size_t) tq*kv_tile_sz;
+        __m256 mx = ninf;
+        for (int c = 0; c < kv_tile_sz; c += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_loadu_ps(r + c), vs);
+            __asm__("" : "+x"(v));
+            if (c + 8 > kv_tile) {
+                const __m256 valid = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(kv_tile - c), lane));
+                v = _mm256_blendv_ps(ninf, v, valid);
+            }
+            v = _mm256_add_ps(v, _mm256_loadu_ps(m + c));
+            _mm256_storeu_ps(r + c, v);
+            mx = _mm256_max_ps(mx, v);
+        }
+        __m128 h = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        row_max[tq] = _mm_cvtss_f32(h);
+    }
+}
+
+// x[r][i] = exp(x[r][i] - mx[r]) and sum[r] of them, R rows at a time, with the operations and order of
+// ggml_vec_soft_max_f32 (n a multiple of 8)
+template <int R>
+static inline void mc_fa_soft_max_rows(float * const * x, const float * mx, ggml_float * sum, int n) {
+    __m256 vm[R];
+    for (int r = 0; r < R; ++r) {
+        vm[r]  = _mm256_set1_ps(mx[r]);
+        sum[r] = 0;
+    }
+    for (int i = 0; i < n; i += 8) {
+        for (int r = 0; r < R; ++r) {
+            const __m256 val = ggml_v_expf(_mm256_sub_ps(_mm256_loadu_ps(x[r] + i), vm[r]));
+            _mm256_storeu_ps(x[r] + i, val);
+            __m128 val2 = _mm_add_ps(_mm256_extractf128_ps(val, 1), _mm256_castps256_ps128(val));
+            val2 = _mm_add_ps(val2, _mm_movehl_ps(val2, val2));
+            val2 = _mm_add_ss(val2, _mm_movehdup_ps(val2));
+            sum[r] += (ggml_float) _mm_cvtss_f32(val2);
+        }
+    }
+}
+
+// the rows act[0..n_act) of KQ: exp against M and S += the sum, as S[tq] += ggml_vec_soft_max_f32(...)
+static void mc_fa_soft_max_tile(float * KQ, int kv_tile_sz, const int * act, int n_act, const float * M, float * S) {
+    int i = 0;
+    for (; i + 4 <= n_act; i += 4) {
+        float * x[4]  = { KQ + (size_t) act[i]*kv_tile_sz, KQ + (size_t) act[i + 1]*kv_tile_sz,
+                          KQ + (size_t) act[i + 2]*kv_tile_sz, KQ + (size_t) act[i + 3]*kv_tile_sz };
+        const float mx[4] = { M[act[i]], M[act[i + 1]], M[act[i + 2]], M[act[i + 3]] };
+        ggml_float sum[4];
+        mc_fa_soft_max_rows<4>(x, mx, sum, kv_tile_sz);
+        for (int r = 0; r < 4; ++r) {
+            S[act[i + r]] += sum[r];
+        }
+    }
+    for (; i < n_act; ++i) {
+        float * x[1] = { KQ + (size_t) act[i]*kv_tile_sz };
+        const float mx[1] = { M[act[i]] };
+        ggml_float sum[1];
+        mc_fa_soft_max_rows<1>(x, mx, sum, kv_tile_sz);
+        S[act[i]] += sum[0];
+    }
+}
+#endif
+
+#if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_BIAS_RUNS=0 gathers every bias bin in fa_avx2_pack_mask_f16_bias; unset or 1: runs of bins as a load
+// or a broadcast on hosts without AVX-512, 2: everywhere. Same values.
+static bool mc_fa_bias_runs_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_BIAS_RUNS");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+#endif
+
+// modchip: MODCHIP_FA_TILE_ROWS=0 keeps QK and PV of the dense tiled FA on all GGML_FA_TILE_Q rows; unset or 1: only the
+// tile_rows valid rows (the last query tile of a ubatch is short), with the last rows % GEMM_RM as one block instead of
+// one row at a time, on hosts without AVX-512; 2: everywhere. Each element keeps its FMA sequence, same values.
+static bool mc_fa_tile_rows_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_TILE_ROWS");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && GGML_FA_USE_AVX2 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+// RM rows of simd_gemm (the same micro-kernels)
+template <int RM>
+static void mc_simd_gemm_block(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * GGML_RESTRICT B,
+                               int K, int N) {
+    static constexpr int KN = GGML_F32_EPR;
+    int64_t jj = 0;
+    for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+        simd_gemm_ukernel<RM, GEMM_RN>(C + jj, A, B + jj, K, N);
+    }
+    for (; jj + KN <= N; jj += KN) {
+        simd_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N);
+    }
+    if (jj < N) {
+        simd_gemm_ukernel_tail<RM>(C + jj, A, B + jj, K, N, N - jj);
+    }
+}
+
+// simd_gemm with the last M % GEMM_RM rows in one block
+static void mc_simd_gemm_rows(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * GGML_RESTRICT B,
+                              int M, int K, int N) {
+    const int full = M - M % GEMM_RM;
+    if (full > 0) {
+        simd_gemm(C, A, B, full, K, N);
+    }
+    C += (size_t) full * N;
+    A += (size_t) full * K;
+    switch (M - full) {
+        case 0: break;
+        case 1: mc_simd_gemm_block<1>(C, A, B, K, N); break;
+        case 2: mc_simd_gemm_block<2>(C, A, B, K, N); break;
+        case 3: mc_simd_gemm_block<3>(C, A, B, K, N); break;
+        case 4: mc_simd_gemm_block<4>(C, A, B, K, N); break;
+        case 5: mc_simd_gemm_block<5>(C, A, B, K, N); break;
+        default: simd_gemm(C, A, B, M - full, K, N); break;
+    }
+}
+#else
+static void mc_simd_gemm_rows(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * GGML_RESTRICT B,
+                              int M, int K, int N) {
+    simd_gemm(C, A, B, M, K, N);
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -10949,6 +11143,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 #endif
     const bool mask_shared_geom = (mask && mask->ne[2] == 1);
     const bool mask_shared_val  = (mask_shared_geom && !bias && (max_bias == 0.0f || g_cnt == 1));
+    const bool tile_rows_only   = mc_fa_tile_rows_enabled();
+#if GGML_FA_USE_AVX2
+    static_assert(KV_TILE_SZ % 8 == 0, "mc_fa_scale_mask_max needs whole vectors");
+    const bool fused_softmax    = mask && logit_softcap == 0.0f && mc_fa_fused_softmax_enabled();
+#endif
     const char * k_head_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
     const char * v_head_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
 
@@ -10961,7 +11160,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         }
         if (bias && bias_idxs && mc_fa_bias_pack_enabled()) {
             return fa_avx2_pack_mask_f16_bias(mask, bias, bias_idxs, neq1, (int) iq1, iq2, (int) iq3, tile_rows, ic, kv_tile,
-                                              KV_TILE_SZ, head_slope, mask32, lazy_rows);
+                                              KV_TILE_SZ, head_slope, mask32, lazy_rows, mc_fa_bias_runs_enabled());
         }
 #endif
         bool can_skip = true;
@@ -11285,7 +11484,45 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
 
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
-            simd_gemm(KQ, Q_f32, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
+            if (tile_rows_only) {
+                mc_simd_gemm_rows(KQ, Q_f32, K_f32, tile_rows, DK, KV_TILE_SZ);
+            } else {
+                simd_gemm(KQ, Q_f32, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
+            }
+#if GGML_FA_USE_AVX2
+            // modchip: see mc_fa_fused_softmax_enabled; the online softmax steps of each row as below
+            if (fused_softmax) {
+                float row_max[Q_TILE_SZ];
+                int   act[Q_TILE_SZ];
+                int   n_act = 0;
+                mc_fa_scale_mask_max(KQ, mask32, tile_rows, kv_tile, KV_TILE_SZ, scale, row_max);
+                float * VKQ32 = VKQ_all + (size_t) g * Q_TILE_SZ * DV;
+                for (int tq = 0; tq < tile_rows; ++tq) {
+                    const float tile_max = row_max[tq];
+                    if (tile_max == -INFINITY) {
+                        skip[g][tq] = true;
+                        continue;
+                    }
+                    skip[g][tq] = false;
+                    head_active[g] = true;
+                    const float Mold = M[g][tq];
+                    const float Mnew = fmaxf(Mold, tile_max);
+                    if (Mnew > Mold) {
+                        const float ms = expf(Mold - Mnew);
+                        ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
+                        S[g][tq] *= ms;
+                    }
+                    M[g][tq] = Mnew;
+                    act[n_act++] = tq;
+                }
+                mc_fa_soft_max_tile(KQ, KV_TILE_SZ, act, n_act, M[g], S[g]);
+                for (int tq = tile_rows; tq < Q_TILE_SZ; ++tq) {
+                    skip[g][tq] = true;
+                }
+                any_v_active |= head_active[g];
+                continue;
+            }
+#endif
             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
 
             if (logit_softcap != 0.0f) {
@@ -11374,7 +11611,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                 }
             }
-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+            if (tile_rows_only) {
+                mc_simd_gemm_rows(VKQ32, KQ, V32, tile_rows, KV_TILE_SZ, DV);
+            } else {
+                simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+            }
         }
     }
 

@@ -441,6 +441,9 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
                 nullptr);
     }
 
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur);
+    }
     // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
     ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
@@ -464,6 +467,9 @@ ggml_tensor * llama_model_inkling2::graph::norm_rms(ggml_tensor * cur, ggml_tens
                 modchip_ink2::fused_rms_norm_mul_op,
                 n_tasks,
                 modchip_ink2::intern_float_param(hparams.f_norm_rms_eps));
+    }
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur);
     }
     return build_norm(cur, weight, nullptr, LLM_NORM_RMS, il);
 }
@@ -531,10 +537,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+        // modchip: see mix_views_enabled; control() and norm_rms() copy a strided view on their non-fused paths
+        const bool mix_views = layer_on_cpu && modchip_ink2::mix_views_enabled();
         for (int j = 0; j < 3; ++j) {
             if (mixed->ne[0] == n_embd && mixed->ne[1] != n_embd) {
                 ggml_tensor * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
-                inputs[j] = (n_tokens == 1) ? v : ggml_cont(ctx0, v);
+                inputs[j] = (n_tokens == 1 || mix_views) ? v : ggml_cont(ctx0, v);
             } else {
                 inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
             }
