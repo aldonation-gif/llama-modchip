@@ -685,8 +685,9 @@ static inline bool fa_avx2_vec_mad_q_f32_gqa_t(
 
 // modchip: y_ptrs[g][0..n) += vs[m][g] * V row m for the nm q8_0 rows vrow[0..nm), in that order: per q8_0 block the
 // scale va = vs[m][g] * d and the FMAs of fa_avx2_vec_mad_q_f32_gqa_t, with the 2 x G accumulators of 16 floats kept in
-// registers across the rows. n % 32 == 0, nm <= 8.
-template <int G>
+// registers across the rows. n % 32 == 0, nm <= 8. LD8 (MODCHIP_FA_DEC_VLOAD): each half of 8 int8 is loaded by its
+// vpmovsxbd (no 16-byte load + psrldq) and va is broadcast from memory: same values, fewer shuffle uops.
+template <int G, bool LD8>
 static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_ptrs, const char * const * vrow,
                                                     const float (*vs)[GGML_FA_GQA_MAX], int nm) {
     const int64_t nb = n / QK8_0;
@@ -705,11 +706,18 @@ static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_
                 acc[g][1] = _mm256_loadu_ps(y_ptrs[g] + i*32 + h*16 + 8);
             }
             for (int m = 0; m < nm; ++m) {
-                const __m128i q  = _mm_loadu_si128((const __m128i *) (((const block_q8_0 *) vrow[m])[i].qs + h*16));
-                const __m256  f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
-                const __m256  f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
+                const int8_t * qs = ((const block_q8_0 *) vrow[m])[i].qs + h*16;
+                __m256 f0, f1;
+                if (LD8) {
+                    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) qs)));
+                    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (qs + 8))));
+                } else {
+                    const __m128i q = _mm_loadu_si128((const __m128i *) qs);
+                    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
+                }
                 for (int g = 0; g < G; ++g) {
-                    const __m256 vva = _mm256_set1_ps(va[m][g]);
+                    const __m256 vva = LD8 ? _mm256_broadcast_ss(&va[m][g]) : _mm256_set1_ps(va[m][g]);
                     acc[g][0] = _mm256_fmadd_ps(f0, vva, acc[g][0]);
                     acc[g][1] = _mm256_fmadd_ps(f1, vva, acc[g][1]);
                 }
@@ -723,13 +731,22 @@ static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_
 }
 
 static inline bool fa_avx2_vec_mad_q8_0_gqa_rows(int g_cnt, int64_t n, float * const * y_ptrs, const char * const * vrow,
-                                                 const float (*vs)[GGML_FA_GQA_MAX], int nm) {
+                                                 const float (*vs)[GGML_FA_GQA_MAX], int nm, bool ld8) {
     if ((n % QK8_0) != 0 || nm > 8) return false;
+    if (ld8) {
+        switch (g_cnt) {
+            case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, true>(n, y_ptrs, vrow, vs, nm); return true;
+            case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, true>(n, y_ptrs, vrow, vs, nm); return true;
+            case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, true>(n, y_ptrs, vrow, vs, nm); return true;
+            case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, true>(n, y_ptrs, vrow, vs, nm); return true;
+            default: return false;
+        }
+    }
     switch (g_cnt) {
-        case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1>(n, y_ptrs, vrow, vs, nm); return true;
-        case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2>(n, y_ptrs, vrow, vs, nm); return true;
-        case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3>(n, y_ptrs, vrow, vs, nm); return true;
-        case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4>(n, y_ptrs, vrow, vs, nm); return true;
+        case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, false>(n, y_ptrs, vrow, vs, nm); return true;
+        case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, false>(n, y_ptrs, vrow, vs, nm); return true;
+        case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, false>(n, y_ptrs, vrow, vs, nm); return true;
+        case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, false>(n, y_ptrs, vrow, vs, nm); return true;
         default: return false;
     }
 }

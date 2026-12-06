@@ -10461,6 +10461,17 @@ static bool mc_fa_dec_vblock_enabled(void) {
     }();
     return en;
 }
+
+// modchip: MODCHIP_FA_DEC_VLOAD=0 keeps the 16-byte load + psrldq per half block in those V rows; unset or 1: each half
+// of 8 int8 loaded by its vpmovsxbd on hosts without AVX-512, 2: everywhere. Same values.
+static bool mc_fa_dec_vload_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_DEC_VLOAD");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
 #endif
 
 #if GGML_FA_USE_AVX2
@@ -10593,6 +10604,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
 #if GGML_FA_USE_AVX2
     const bool k_q8_fast = (k->type == GGML_TYPE_Q8_0 && k_vec_dot_type == GGML_TYPE_Q8_0 && (DK % QK8_0) == 0);
     const bool v_q8_rows = (v->type == GGML_TYPE_Q8_0 && (DV % QK8_0) == 0 && mc_fa_dec_vblock_enabled());
+    const bool v_q8_ld8  = mc_fa_dec_vload_enabled();
     const bool exp_nodn  = mc_fa_exp_ninf_enabled();
     const bool mc_fa_dec_exact = mc_fa_exact_exp_enabled();
 #endif
@@ -10761,7 +10773,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
                 }
             }
             if (nm > 0) {
-                fa_avx2_vec_mad_q8_0_gqa_rows(g_cnt, DV, VKQ_ptrs, vrow, vsr, nm);
+                fa_avx2_vec_mad_q8_0_gqa_rows(g_cnt, DV, VKQ_ptrs, vrow, vsr, nm, v_q8_ld8);
             }
             return;
         }
