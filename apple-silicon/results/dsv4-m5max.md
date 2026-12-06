@@ -7,7 +7,7 @@
 Machine: Apple M5 Max (6 Super + 12 Performance cores), 64 GB unified memory, macOS 27.2,
 `iogpu.wired_limit_mb=57344`. Model: `DeepSeek-V4-Flash-0731-Fractal-0000{1,2,3}-of-00003.gguf`
 (60,729,886,080 bytes, 56.56 GiB). Engine: built by [`../build-dsv4-engine.sh`](../build-dsv4-engine.sh)
-(originally measured on llama.cpp `d2f83055` with the M5 Max Metal port; now folded into unified [`../../patches/llama-modchip-v3.3.patch`](../../patches/llama-modchip-v3.3.patch) on `017c3a785`).
+(originally measured on llama.cpp `d2f83055` with the M5 Max Metal port; now folded into unified [`../../patches/llama-modchip-v3.4.patch`](../../patches/llama-modchip-v3.4.patch) on `017c3a785`).
 Launch with [`../run-dsv4.sh`](../run-dsv4.sh).
 
 ## Results

@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     # Base engine, pinned to the exact commit asserted by LLAMA_COMMIT in
-    # scripts/build_zen5_llama.sh. patches/llama-modchip-v3.3.patch applies on top.
+    # scripts/build_zen5_llama.sh. patches/llama-modchip-v3.4.patch applies on top.
     llama-cpp = {
       url = "github:ggml-org/llama.cpp/017c3a785bf2118947b3593f5f7696d4225f0306";
       flake = false;
@@ -47,10 +47,10 @@
       assert lib.assertOneOf "isa" isa ["dispatch" "avx2" "avx512"];
         stdenv.mkDerivation {
           pname = "llama-modchip" + lib.optionalString (!dispatch) "-${isa}";
-          version = "3.3.0";
+          version = "3.4.0";
 
           src = llama-cpp;
-          patches = [./patches/llama-modchip-v3.3.patch];
+          patches = [./patches/llama-modchip-v3.4.patch];
 
           nativeBuildInputs = [cmake pkg-config];
 

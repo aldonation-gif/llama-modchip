@@ -2,7 +2,7 @@
 # nemotron.sh — Nemotron 3.5 Lightning 30B-A3B with the llama.cpp web chat on Fedora.
 #
 # Target: GEEKOM A8, AMD Ryzen 7 8745HS (8 Zen 4 cores with AVX-512, Radeon 780M iGPU), 64 GB DDR5.
-# Builds llama.cpp @ 017c3a7 (b12981) + patches/llama-modchip-v3.3.patch (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
+# Builds llama.cpp @ 017c3a7 (b12981) + patches/llama-modchip-v3.4.patch (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
 # types 44/45) and runs NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0 (or MaxQ-16GB / VQ3-64) with SPEC=routecrack2.
 #
 # Usage:
@@ -32,7 +32,7 @@ set -euo pipefail
 LLAMA_TAG="b12981"
 LLAMA_COMMIT="017c3a785bf2118947b3593f5f7696d4225f0306"
 SCRIPT_DIR_FEDORA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH_V33="${SCRIPT_DIR_FEDORA}/../patches/llama-modchip-v3.3.patch"
+PATCH_V33="${SCRIPT_DIR_FEDORA}/../patches/llama-modchip-v3.4.patch"
 MODEL_REPO="ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
 MODEL_REV="8cd082170ed313484be1cf44f256a5caa2cfdad3"
 MODEL_FILE="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
@@ -108,7 +108,7 @@ build_llama() {
     fi
     if [[ -f "$PATCH_V33" ]]; then
         if git -C "$LLAMA_DIR" apply --check "$PATCH_V33" 2>/dev/null; then
-            log "applying llama-modchip-v3.3.patch (Qwen4 + SealKV + RouteCrack 2.0 + Split-KV + HARP-Cache v2)"
+            log "applying llama-modchip-v3.4.patch (Qwen4 + SealKV + RouteCrack 2.0 + Split-KV + HARP-Cache v2)"
             git -C "$LLAMA_DIR" apply "$PATCH_V33"
         fi
     fi

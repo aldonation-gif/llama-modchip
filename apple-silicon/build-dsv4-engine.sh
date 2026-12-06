@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-dsv4-engine.sh — Build unified llama-modchip v3.3.0 engine on Apple Silicon (Qwen4-35B-A3B + SealKV + Metal + ARM64 NEON SDOT + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2).
+# build-dsv4-engine.sh — Build unified llama-modchip v3.4.0 engine on Apple Silicon (Qwen4-35B-A3B + SealKV + Metal + ARM64 NEON SDOT + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, Nemotron-3.5-30B, and Inkling-2-Mini with a single source tree.
 #
 # Environment:
@@ -30,7 +30,7 @@ fi
 git -C "$LLAMA_SRC" worktree add --detach "$DEST" "$BASE"
 cd "$DEST"
 
-git apply "$REPO/patches/llama-modchip-v3.3.patch"
+git apply "$REPO/patches/llama-modchip-v3.4.patch"
 
 if [[ "${BUILD:-1}" == 0 ]]; then
     echo "[build-modchip-v3] source tree ready in $DEST (BUILD=0)" >&2

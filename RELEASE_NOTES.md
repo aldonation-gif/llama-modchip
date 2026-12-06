@@ -1,6 +1,110 @@
-# Release Notes — `llama-modchip` (`v3.3.0`)
+# Release Notes - llama-modchip (v3.4.0)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## v3.4.0 - Native Pure-CPU Qwen4 Loop Adapter (T=2/T=3 + HanaLLM B2+ Pullback), Upstream PR #33873 QSA Bypass (+ ggml-alloc Fix), MTP Vocab Trim & Multi-Slot SealKV Fix
+
+> **1-Click Qwen4-35B-A3B Single-File AllInOne & Modular GGUFs:** [**Synchopate/Qwen4-35B-A3B-MaxQ-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-GGUF) | **Uncensored Line:** [**Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF)
+> **Compatible Loop Adapter Weights:** [**sliderforthewin/Looped-Qwen4-35B-A3B**](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (loads unmodified default_t3 safetensors bundles directly; pure CPU verified, GPU backends not yet tested)
+
+### What's New in v3.4.0
+
+1. **Native Pure-CPU Qwen4 Loop Adapter (--loop-adapter, --loop-passes, --loop-pullback, --loop-cd-omega, --loop-cd-ref)**
+   - Runs looped-transformer Core passes (L12..L27, 16 layers looped -> effective 56L at T=2, effective 72L at T=3) directly inside llama-server, llama-cli, and llama-perplexity using unmodified @sliderforthewin Looped-Qwen4-35B-A3B safetensors bundles (44.81 MiB F32 weights buffer at T=3, 44.50 MiB at T=2 + B2+), with isolated per-pass Core KV/GDN/Indexer caches and full compatibility with --sealkv k4v2 and --spec-type routecrack2.
+   - **HanaLLM B2+ Per-Stream Pullback (--loop-pullback b2plus or c0,c1,c2,c3):** Implements the 4-parameter per-stream depth pullback R_out[s] = h_T[s] + c_s * (h_T[s] - h_{T-1}[s]) with c = [-0.380894, -0.435584, -0.400372, -0.216942] (credit: [HanaLLM, MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5)), verified 0.000e+00 max abs error vs reference.
+2. **Upstream ggml-org/llama.cpp PR #33873 Lossless QSA Prefix-Mask Bypass**
+   - Integrates [ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873) (credit: @abdelkareemkobo) to bypass redundant QSA Lightning Indexer scoring, top-k, and mask scatter while all live k-pools fit inside indexer_top_k (2048 tokens), while keeping raw and pooled keys updated for exact transitions past 2048.
+   - Adds causal_attn and indexer_kpool_by_order guards, explicit can_reuse bypass-topology checks, and an A/B toggle (LLAMA_MODCHIP_QSA_NO_BYPASS=1).
+3. **Upstream ggml-alloc.c Orphan-Leaf Reallocation Fix (3711324)**
+   - Fixes a stale/undersized leaf allocation and assert crash exposed when PR #33873 runs alongside Qwen4 MTP speculative decoding: ggml_gallocr_needs_realloc() validated graph->nodes and node->src but skipped graph->leafs. When n_pool grew across a kpool_pad step inside graph_mtp, bypassed pool leaves were reused at their smaller prior allocation and corrupted the adjacent inp->tokens leaf (-67044352), tripping GGML_ASSERT in ggml_compute_forward_get_rows. Validating graph->leafs[i] against leaf_allocs[i].leaf restores the ggml_gallocr_init_tensor invariant (zero unexpected graph reallocs observed across our full suite).
+4. **Multi-Slot SealKV QSA Crash Fix (1e7683a / d2413cd)**
+   - Fixes a v3.3.0 crash under -np > 1 --no-kv-unified --sealkv k4v2 where build_attn_qsa reshaped the QSA mask using total allocated streams instead of active ubatch streams. Sequential -np 2 --no-kv-unified verified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) verified leak-free at T=3 --sealkv k4v2.
+5. **MTP Vocab Trim (--mtp-vocab-trim N) for Qwen4 Speculative Drafting**
+   - Optional LM-head row trim on the Qwen4 MTP draft head (--mtp-vocab-trim 65536 / 98304 speeds up Q8-Smart decode by +7% to +8% in single-run sweeps with minimal or zero acceptance drop).
+
+### Verified Benchmarks (Single-Tenant Pure CPU, Ryzen 9 9955HX, -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 --spec-draft-n-max 3)
+
+#### 1. MaxQ-16GB-AllInOne (17.43 GB GGUF) - Filled-Context Memory & Throughput
+
+| Context (prompt_n) | Mode | Speculation | Prefill (tok/s) | Decode (tok/s) | VmHWM (GiB) | RssAnon (GiB) |
+|---|---|---|---:|---:|---:|---:|
+| 4096 (37) | T=1 | none / routecrack2 | 100.21 / 88.75 | 20.58 / **26.03** (+26.5%) | 8.38 / 8.80 | 0.87 / 0.99 |
+| 4096 (37) | T=2 | none / routecrack2 | 74.68 / 67.93 | 15.40 / **20.71** (+34.5%) | 8.57 / 9.06 | 1.02 / 1.18 |
+| 4096 (37) | T=2 + B2+ | none / routecrack2 | 75.46 / 69.41 | 15.06 / **19.69** (+30.7%) | 8.23 / 9.13 | 1.02 / 1.18 |
+| 4096 (37) | T=3 (72L) | none / routecrack2 | 58.89 / 52.67 | 12.03 / **16.72** (+39.0%) | 8.73 / 9.28 | 1.12 / 1.31 |
+| **32768 (8,488)** | T=1 | routecrack2 | 183.64 | **24.18** | **11.29** | 1.62 |
+| **32768 (8,488)** | T=2 | routecrack2 | 132.74 | 18.09 | 11.48 | 1.91 |
+| **32768 (8,488)** | T=2 + B2+ | routecrack2 | 132.78 | 17.69 | 11.54 | 1.93 |
+| **32768 (8,488)** | **T=3 (72L)** | routecrack2 | 104.23 | **15.28** | **11.74** (+0.45 GiB) | 2.14 |
+
+At 32K context filled with 8,488 real prompt tokens, T=3 (effective 72L) uses 11.74 GiB peak process RSS (VmHWM) on the test host (+0.45 GiB over T=1) at 15.28 tok/s pure CPU. Speculative RouteCrack 2.0 yields a larger relative gain at T=3 (+39.0%) than T=1 (+26.5%), likely because the costlier 3-pass target makes multi-token verify batching more valuable per draft step.
+
+#### 2. Perplexity (WikiText-2, --sealkv k4v2)
+
+| Model | Window | T=1 | T=2 | T=2 + B2+ | T=3 |
+|---|---|---:|---:|---:|---:|
+| Q8-Smart + engram-MXFP4 | 30 x 512 | 6.0349 ± 0.1770 | 6.0572 ± 0.1783 | 6.0466 ± 0.1777 | 6.0424 ± 0.1776 |
+| Q8-Smart + engram-MXFP4 | 4 x 4096 (>2048 QSA) | 5.6507 ± 0.1562 | - | - | 5.6280 ± 0.1554 |
+| MaxQ-16GB-AllInOne | 30 x 512 | 7.1452 ± 0.2183 | 7.1686 ± 0.2196 | 7.1446 ± 0.2187 | 7.1614 ± 0.2193 |
+
+*All PPL differences across T=1, T=2, T=2 + B2+, and T=3 sit within the reported standard errors (±0.16 to ±0.22).*
+
+#### 3. --mtp-vocab-trim Sweep (Q8-Smart, RouteCrack 2.0, 547 prompt -> 256 gen, single run per setting)
+
+| --mtp-vocab-trim | Decode (tok/s) | Delta vs 0 | Draft Accepted / Generated |
+|---:|---:|---:|---:|
+| 0 (full 248K) | 16.57 | baseline | 125 / 174 (71.8%) |
+| 32768 | 17.43 | +5.2% | 117 / 187 (62.6%) |
+| 65536 | 17.90 | +8.0% | 123 / 177 (69.5%) |
+| 98304 | 17.73 | +7.0% | 125 / 174 (71.8%) |
+
+#### 4. Verification Summary
+- **Loop math unit parity:** 22 / 22 PASS across reference fixtures (mlx/sushi max_abs <= 1.907e-6, nodrms <= 4.768e-7, b2plus_pullback max_abs = 0.000e+00, plus negative CLI and manifest validation).
+- **PR #33873 bypass parity:** 9 / 9 EXACT_MATCH=True across T=1 -fa on --sealkv k4v2, T=1 -fa off (F32 mask), and T=3 --sealkv k4v2 on short_bypass (35 tok), mid-decode decode_cross_2048 (1989 -> 2117 tok), and cross_2048 (3839 tok). On our AVX-512 test host, single-run throughput delta was -2.2% to +1.6% decode and -5.8% to +4.6% prefill (within the single-run noise band).
+- **Multi-slot (-np 2 --sealkv k4v2 at T=3):** Sequential -np 2 --no-kv-unified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) pass with zero cross-slot contamination.
+- **Small directional task slice (IT150 + HumanEval12):** Accuracy deltas across T=1 / T=2 / T=2+B2+ / T=3 sit within overlapping 95% Wilson CIs (Q8-Smart: IT150 107 -> 111 / 108 / 111, HE12 10/12 across all four; MaxQ-16GB: IT150 105 -> 109 / 107 / 105, HE12 9/12 across all four). In this single n=12 run on Q8-Smart, --loop-pullback b2plus removed T=2's one truncation (1 -> 0) and cut wall time by 41.9% (556.3s -> 323.4s).
+
+### Quick Start (T=3 or T=2 + B2+ Pure CPU)
+
+```bash
+# Effective 72-layer Qwen4 at 32K context (11.74 GiB peak process RSS on test host):
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 3 \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+
+# Faster 56-layer mode with HanaLLM B2+ per-stream pullback:
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 2 --loop-pullback b2plus \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+```
+
+### Credits
+- **@sliderforthewin** - [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter architecture & weights
+- **@HanaLLM** - B2+ per-stream pullback analysis & coefficients (MIT, [Looped-Qwen4-35B-A3B#5](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5))
+- **@abdelkareemkobo** - Lossless QSA prefix-mask bypass ([ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873))
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v3.4.0 SHA256SUMS)
+Built on ubuntu:20.04 (g++-10.5.0 + CMake 3.28.6, GLIBC <= 2.30, static libgomp.a + libstdc++.a + libgcc.a, 0 %zmm in -avx2, 0 vdpbf16ps in -avx512, 0 dynamic libgomp/libstdc++/libssl dependencies, embedded Web UI):
+- 7e40984b83d0d2b14fb5a463a220f8eb59931bebe49b757071a8c4ecbfdb375b  llama-modchip-v3.4.patch
+- 7dde61ee3996deac8461efb44872c7dc480bc5f661694a728e7d86f8ad7b952e  llama-server-modchip-linux-x86_64-avx512
+- f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 6e012a345d0d1093d2958c22ac5e603212d915714c1b12cb554815d4967115dc  llama-cli-modchip-linux-x86_64-avx512
+- 4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 8b475c396c9cb99ef83a324ebd2175be96910e6e46cce64b35d2dd493354a3a3  llama-bench-modchip-linux-x86_64-avx512
+- c92342397c6feb66f75fe87670785d3f0a439b1c40e31242604b5a82db2132cc  llama-bench-modchip-linux-x86_64-avx2
+- 05e3028bf70e61b8f58cfb0fe8bc257baad00fbdbb74fcdf6f696ec491ec6f2e  llama-perplexity-modchip-linux-x86_64-avx512
+- be7fc596ae2868c925e8a53d43a2b0f782ec7e6e39e65e87217c2d454d90e689  llama-perplexity-modchip-linux-x86_64-avx2
+- 4a68f0af8514dc4d5c8cab47cd7369a65a99fff510648eea30fec4aeb6b0d014  llama-quantize-modchip-linux-x86_64-avx512
+- c82eb767c1e916c0af18e5e5c14bfd4be7bd4a0b8f74aaec1f4cf011f3d92d52  llama-quantize-modchip-linux-x86_64-avx2
+- 47f84796cb13f0167a63f3b1229d95861e0120a1bd0505dda354e676fe39525c  llama-modchip-v3.4.0-linux-x86_64.tar.gz
 
 ---
 

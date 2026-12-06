@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# build_zen5_llama.sh — Build Unified llama-modchip v3.3.0 Engine (Qwen4-35B-A3B + Native CPU SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2)
+# build_zen5_llama.sh — Build Unified llama-modchip v3.4.0 Engine (Qwen4-35B-A3B + Native CPU SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2)
 # Base commit : ggml-org/llama.cpp 017c3a785bf2118947b3593f5f7696d4225f0306
-# Patch       : patches/llama-modchip-v3.3.patch
+# Patch       : patches/llama-modchip-v3.4.patch
 # Architectures: Qwen4-35B-A3B & Qwen3.8-Flash-Next (qwen4exp), DeepSeek-V4 (deepseek4), Nemotron-3.5 (nemotron_h_moe), Qwen3.5-MoE, Inkling-2-Mini (inkling2)
 # Speculative  : RouteCrack 2.0 (--spec-type routecrack2: MTP / RCPredictor + Two-Zone Suffix + Stockfish-PVS + L1 Micro-Arbiter)
 # Custom Types : GGML_TYPE_FRACTAL_64 = 44 (30 B/64, CPU + Metal GPU), GGML_TYPE_VQ3_64 = 45 (24 B/64, CPU)
@@ -15,7 +15,7 @@ LLAMA_BUILD_NUM="12981"
 export HF_UI_VERSION="${HF_UI_VERSION:-b${LLAMA_BUILD_NUM}}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PATCH_FILE="${REPO_ROOT}/patches/llama-modchip-v3.3.patch"
+PATCH_FILE="${REPO_ROOT}/patches/llama-modchip-v3.4.patch"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
@@ -67,18 +67,18 @@ if [[ "${RESET_LLAMA_TREE:-0}" == "1" ]]; then
     reset_tree
 fi
 
-echo "[*] Applying unified llama-modchip v3.3 patch ($(basename "$PATCH_FILE"))..."
+echo "[*] Applying unified llama-modchip v3.4 patch ($(basename "$PATCH_FILE"))..."
 if git -C "$LLAMA_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
-    echo "[i] llama-modchip-v3.3.patch already applied cleanly in $LLAMA_DIR."
+    echo "[i] llama-modchip-v3.4.patch already applied cleanly in $LLAMA_DIR."
 elif git -C "$LLAMA_DIR" apply --check "$PATCH_FILE" 2>/dev/null; then
     git -C "$LLAMA_DIR" apply "$PATCH_FILE"
-    echo "[+] llama-modchip-v3.3.patch applied cleanly."
+    echo "[+] llama-modchip-v3.4.patch applied cleanly."
 else
-    echo "[*] Resetting $LLAMA_DIR working tree to clean $LLAMA_COMMIT before applying llama-modchip-v3.3.patch..."
+    echo "[*] Resetting $LLAMA_DIR working tree to clean $LLAMA_COMMIT before applying llama-modchip-v3.4.patch..."
     reset_tree
     if git -C "$LLAMA_DIR" apply --check "$PATCH_FILE"; then
         git -C "$LLAMA_DIR" apply "$PATCH_FILE"
-        echo "[+] llama-modchip-v3.3.patch applied cleanly."
+        echo "[+] llama-modchip-v3.4.patch applied cleanly."
     else
         echo "[!] ERROR: Failed to apply $PATCH_FILE onto $LLAMA_DIR (expected commit $LLAMA_COMMIT)." >&2
         exit 1

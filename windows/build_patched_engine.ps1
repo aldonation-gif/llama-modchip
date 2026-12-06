@@ -9,7 +9,7 @@
     [string]$SrcRoot = ""
 )
 
-# Builds the unified llama-modchip v3.3.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA).
+# Builds the unified llama-modchip v3.4.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
 #   - GGML_TYPE_Q2_0       = 42 (upstream 18 B/64 untouched)
 #   - GGML_TYPE_F8_E4M3    = 43 (upstream untouched)
@@ -24,7 +24,7 @@ if (-not $SrcRoot) { $SrcRoot = Join-Path $RepoRoot "workspace" }
 
 $BaseCommit = "017c3a785bf2118947b3593f5f7696d4225f0306"
 $env:HF_UI_VERSION = "b12981"
-$PatchFile  = Join-Path $RepoRoot "patches\llama-modchip-v3.3.patch"
+$PatchFile  = Join-Path $RepoRoot "patches\llama-modchip-v3.4.patch"
 $LlamaDir   = Join-Path $SrcRoot "llama.cpp-src"
 $OutDir     = if ($Cuda) { Join-Path $WindowsDir "bin-modchip-cuda" } else { Join-Path $WindowsDir "bin-modchip" }
 $BuildDir   = if ($Cuda) { Join-Path $LlamaDir "build-cuda" } else { Join-Path $LlamaDir "build-mingw" }
@@ -32,7 +32,7 @@ $BuildDir   = if ($Cuda) { Join-Path $LlamaDir "build-cuda" } else { Join-Path $
 function Fail([string]$Msg) { Write-Host "[!] $Msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  llama-modchip v3.3.0 Unified Windows Engine Build (Qwen4 + Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
+Write-Host "  llama-modchip v3.4.0 Unified Windows Engine Build (Qwen4 + Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
 Write-Host ("  Target : {0} | Backend: {1}" -f $Target, $(if ($Cuda) { "CUDA sm_$Arch + CPU (MSVC)" } else { "CPU Native SIMD (MinGW-w64)" })) -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 

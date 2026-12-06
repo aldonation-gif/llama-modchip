@@ -13,7 +13,7 @@ Group=llama
 # Verify your CPU's non-SMT physical core IDs via: python3 scripts/check_cpu_readiness.py
 CPUAffinity=0-15
 
-# Runtime Environment Variables (verified against patches/llama-modchip-v3.3.patch):
+# Runtime Environment Variables (verified against patches/llama-modchip-v3.4.patch):
 # - LLAMA_MOE_TOP_K=4           : Norm-preserving active-expert pruning override (reduces Nemotron 3.5
 #                                 routed experts from 6 -> 4, and Qwen3-30B-A3B from 8 -> 4; surviving
 #                                 4 gates are automatically renormalized via expert_weights_norm=True).
@@ -47,7 +47,7 @@ Environment="LLAMA_KV_L3_WINDOW=2048" "LLAMA_ATTN_WINDOW=0" "LLAMA_ATTN_SINKS=16
 # Threading: use non-convoy physical_cores - 1 (e.g., -t 15 -tb 15 on 16-core Zen 5) with --poll 0 --poll-batch 0
 # so OS / HTTP threads never preempt OpenMP barrier workers.
 #
-# Drop-in examples for other v3.3.0 model families (override ExecStart + Environment via `systemctl edit`):
+# Drop-in examples for other v3.4.0 model families (override ExecStart + Environment via `systemctl edit`):
 # - Qwen3.8-Flash-Next MaxQ-64GB / 32GB (set RC_TABLES_DIR=/nonexistent):
 #     --model /var/lib/llama-modchip/models/Qwen3.8-Flash-Next-MaxQ-64GB-00001-of-00002.gguf \
 #     -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 --load-mode mmap --flash-attn on \

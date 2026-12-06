@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "release_version": "3.3.0",
-  "release_tag": "v3.3.0",
-  "patch_file": "patches/llama-modchip-v3.3.patch",
-  "patch_sha256": "792c03df9916fcd039bebbac58877e5b9a5b08f26c5599090df547c1c0356259",
+  "release_version": "3.4.0",
+  "release_tag": "v3.4.0",
+  "patch_file": "patches/llama-modchip-v3.4.patch",
+  "patch_sha256": "7e40984b83d0d2b14fb5a463a220f8eb59931bebe49b757071a8c4ecbfdb375b",
   "upstream_llama_cpp": {
     "commit": "017c3a785",
     "build_number": 12981
@@ -42,7 +42,7 @@
     "tex": "paper/main.tex",
     "pdf": "paper/llama-modchip-paper.pdf",
     "tarball": "paper/arxiv-submission.tar.gz",
-    "required_version_string": "v3.3.0",
+    "required_version_string": "v3.4.0",
     "required_sections": [
       "RouteCrack 2.0",
       "Qwen4",
@@ -54,25 +54,25 @@
     "min_figures": 3
   },
   "mirrors": {
-    "github_release_base": "https://github.com/synchopate/llama-modchip/releases/download/v3.3.0",
+    "github_release_base": "https://github.com/synchopate/llama-modchip/releases/download/v3.4.0",
     "hf_binary_fallback_base": "https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF/resolve/main"
   },
   "artifacts": {
-    "llama-server-modchip-linux-x86_64-avx512": "c9a0515ec33d3e85131b3758093490564d5ae61895cca5cf5d5c8c0e0184ef77",
-    "llama-server-modchip-linux-x86_64-avx2": "2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82",
-    "llama-server-modchip-linux-x86_64": "2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82",
-    "llama-cli-modchip-linux-x86_64-avx512": "aa0fa39b76417585346de5f7cc903491f120cde09191b81be26d27f00571f299",
-    "llama-cli-modchip-linux-x86_64-avx2": "533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969",
-    "llama-cli-modchip-linux-x86_64": "533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969",
-    "llama-bench-modchip-linux-x86_64-avx512": "64c463a4c7627f7453221d818a6fb9e5d5c9118e4e75092b7868a3040e1ded21",
-    "llama-bench-modchip-linux-x86_64-avx2": "a6bf33555cb44d8a224008b10ddae17a2f6ee6bf52fcea4919745c95037b4cb6",
-    "llama-perplexity-modchip-linux-x86_64-avx512": "882b27a45f6faf6475b59d5ebe54d3cddd7e208ff40116c8486163cb6801da27",
-    "llama-perplexity-modchip-linux-x86_64-avx2": "00034e7267b476e3f297919de9f19617399e4d21bc7ed8c76ebb865a60903f8c",
-    "llama-quantize-modchip-linux-x86_64-avx512": "992d80e917ed149ab10fbcdbde652a37e80df4da7a97b27efd9c521d094ce2a2",
-    "llama-quantize-modchip-linux-x86_64-avx2": "57f26416e23c3c5feae2ce603152c281a319cc58dc0d6b8317b335f3d13650e3"
+    "llama-server-modchip-linux-x86_64-avx512": "7dde61ee3996deac8461efb44872c7dc480bc5f661694a728e7d86f8ad7b952e",
+    "llama-server-modchip-linux-x86_64-avx2": "f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c",
+    "llama-server-modchip-linux-x86_64": "f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c",
+    "llama-cli-modchip-linux-x86_64-avx512": "6e012a345d0d1093d2958c22ac5e603212d915714c1b12cb554815d4967115dc",
+    "llama-cli-modchip-linux-x86_64-avx2": "4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1",
+    "llama-cli-modchip-linux-x86_64": "4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1",
+    "llama-bench-modchip-linux-x86_64-avx512": "8b475c396c9cb99ef83a324ebd2175be96910e6e46cce64b35d2dd493354a3a3",
+    "llama-bench-modchip-linux-x86_64-avx2": "c92342397c6feb66f75fe87670785d3f0a439b1c40e31242604b5a82db2132cc",
+    "llama-perplexity-modchip-linux-x86_64-avx512": "05e3028bf70e61b8f58cfb0fe8bc257baad00fbdbb74fcdf6f696ec491ec6f2e",
+    "llama-perplexity-modchip-linux-x86_64-avx2": "be7fc596ae2868c925e8a53d43a2b0f782ec7e6e39e65e87217c2d454d90e689",
+    "llama-quantize-modchip-linux-x86_64-avx512": "4a68f0af8514dc4d5c8cab47cd7369a65a99fff510648eea30fec4aeb6b0d014",
+    "llama-quantize-modchip-linux-x86_64-avx2": "c82eb767c1e916c0af18e5e5c14bfd4be7bd4a0b8f74aaec1f4cf011f3d92d52"
   },
   "github_only_artifacts": {
-    "llama-modchip-v3.3.0-linux-x86_64.tar.gz": "c34d59ae205b6fd85f376dfe9139f35385c34399bbddf24e09b4768d1294aa17"
+    "llama-modchip-v3.4.0-linux-x86_64.tar.gz": "47f84796cb13f0167a63f3b1229d95861e0120a1bd0505dda354e676fe39525c"
   },
   "benchmarks": [
     {
@@ -161,10 +161,24 @@
       ],
       "key_metrics": {
         "configs.upstream_stock_base.pp512_tok_per_s": 186.78,
-        "configs.modchip_v33_zero_config.pp512_tok_per_s": 239.10,
+        "configs.modchip_v33_zero_config.pp512_tok_per_s": 239.1,
         "configs.modchip_v33_zero_config.mmlu_300_acc_pct": 84.67,
         "configs.sealkv_qsa_10k_niah.rc2_sealkv_k2v2.niah_tg_tok_per_s": 24.75,
         "configs.dropin_ple_engrams.engram_mxfp4.mmlu_300_acc_pct": 85.67
+      }
+    },
+    {
+      "json": "benchmarks/results/qwen4_35b_modchip_v34.json",
+      "docs": [
+        "README.md",
+        "RELEASE_NOTES.md",
+        "ARCHITECTURE.md",
+        "paper/main.tex"
+      ],
+      "key_metrics": {
+        "configs.maxq16_ctx32k_filled_8488_routecrack2.t3_tg_tok_per_s": 15.28,
+        "configs.maxq16_ctx32k_filled_8488_routecrack2.t3_vmhwm_gib": 11.74,
+        "configs.q8smart_mtp_vocab_trim_single_run.trim_65536_tg_tok_per_s": 17.9
       }
     }
   ]
