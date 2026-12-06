@@ -17121,6 +17121,69 @@ static inline float ggml_fwht_load(const ggml_fp16_t value) {
     return ggml_fp16_to_fp32(value);
 }
 
+#if defined(__AVX2__) && !defined(__AVX512F__)
+// modchip: MODCHIP_FWHT_AVX2=0 keeps the scalar passes for the stages below 8 of the FWHT; unset or 1: the AVX2 rows
+// below, on hosts without AVX-512; 2: everywhere. Same values.
+static bool mc_fwht_avx2_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FWHT_AVX2");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v == 2 || (v == 1 && !ggml_cpu_has_avx512());
+    }();
+    return en;
+}
+
+// stages len = 1, 2, 4 of 8 values in one register: (u, v) -> (u + v, u - v), u - v computed as (-v) + u (exact)
+static inline __m256 mc_fwht8_avx2(__m256 x) {
+    const __m256 sg1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sg2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 sg4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+    x = _mm256_add_ps(_mm256_xor_ps(x, sg1), _mm256_permute_ps(x, 0xB1));
+    x = _mm256_add_ps(_mm256_xor_ps(x, sg2), _mm256_permute_ps(x, 0x4E));
+    x = _mm256_add_ps(_mm256_xor_ps(x, sg4), _mm256_permute2f128_ps(x, x, 0x01));
+    return x;
+}
+
+// one row of n floats (n a power of 2, n >= 8): the scale, the stages inside each block of 8 in registers, then the
+// stages across blocks in the order of the generic passes; a row of 64 (the KV rotations) stays in registers
+static inline void mc_fwht_row_avx2(const float * src_row, float * dst_row, int64_t n, float scale) {
+    const __m256 vs = _mm256_set1_ps(scale);
+    if (n == 64) {
+        __m256 x[8];
+        for (int k = 0; k < 8; ++k) {
+            x[k] = mc_fwht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src_row + 8*k), vs));
+        }
+        for (int len = 1; len < 8; len <<= 1) {
+            for (int i = 0; i < 8; i += 2*len) {
+                for (int j = 0; j < len; ++j) {
+                    const __m256 u = x[i + j];
+                    const __m256 v = x[i + len + j];
+                    x[i + j]       = _mm256_add_ps(u, v);
+                    x[i + len + j] = _mm256_sub_ps(u, v);
+                }
+            }
+        }
+        for (int k = 0; k < 8; ++k) {
+            _mm256_storeu_ps(dst_row + 8*k, x[k]);
+        }
+        return;
+    }
+    for (int64_t i = 0; i < n; i += 8) {
+        _mm256_storeu_ps(dst_row + i, mc_fwht8_avx2(_mm256_mul_ps(_mm256_loadu_ps(src_row + i), vs)));
+    }
+    for (int64_t len = 8; len < n; len <<= 1) {
+        for (int64_t i = 0; i < n; i += 2*len) {
+            for (int64_t j = 0; j < len; j += 8) {
+                const __m256 u = _mm256_loadu_ps(dst_row + i + j);
+                const __m256 v = _mm256_loadu_ps(dst_row + i + len + j);
+                _mm256_storeu_ps(dst_row + i + j,       _mm256_add_ps(u, v));
+                _mm256_storeu_ps(dst_row + i + len + j, _mm256_sub_ps(u, v));
+            }
+        }
+    }
+}
+#endif
+
 template<typename src_t>
 static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -17151,6 +17214,8 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
 #if defined(__AVX512F__)
     const __m512 v_scale = _mm512_set1_ps(scale);
     const __m512 v_zero  = _mm512_setzero_ps();
+#elif defined(__AVX2__)
+    const bool mc_fwht_avx2 = std::is_same_v<src_t, float> && n >= 8 && mc_fwht_avx2_enabled();
 #endif
     int64_t i13 = start_row / (ne11 * ne12);
     int64_t rem = start_row - i13 * (ne11 * ne12);
@@ -17187,6 +17252,13 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
                         }
                     }
                 }
+                continue;
+            }
+        }
+#elif defined(__AVX2__)
+        if constexpr (std::is_same_v<src_t, float>) {
+            if (mc_fwht_avx2) {
+                mc_fwht_row_avx2(src_row, dst_row, n, scale);
                 continue;
             }
         }
