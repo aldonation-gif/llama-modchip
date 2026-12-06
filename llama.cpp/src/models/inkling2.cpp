@@ -312,6 +312,32 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         weight->type == GGML_TYPE_F32 && (!dynamic || dynamic->type == GGML_TYPE_F32) &&
         modchip_ink2::conv_cur_taps_ok(n_channels, n_conv, dynamic);
 
+    // modchip: one token of one sequence: the conv reads the past taps from the state view and stores the shifted
+    // window into the state cell itself (fused_convolve_dec_avx2), no concat and no state store nodes. Same values.
+    if (n_seq_tokens == 1 && n_seqs == 1 && n_tokens == 1 && cparams.n_rs_seq == 0 && layer_on_cpu &&
+        modchip_ink2::fusion_enabled(3) && modchip_ink2::conv_dec_ok(n_channels, n_conv, dynamic) &&
+        modchip_ink2::tensor_on_cpu(cur) && modchip_ink2::tensor_on_cpu(weight) &&
+        modchip_ink2::tensor_on_cpu(dynamic) && modchip_ink2::tensor_on_cpu(state) &&
+        modchip_ink2::tensor_on_cpu(history) && cur->type == GGML_TYPE_F32 && history->type == GGML_TYPE_F32 &&
+        state->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
+        (!dynamic || dynamic->type == GGML_TYPE_F32) &&
+        cur->ne[0] == n_channels && cur->nb[0] == sizeof(float) && past->nb[0] == sizeof(float) &&
+        weight->nb[0] == sizeof(float) && (!dynamic || dynamic->nb[0] == sizeof(float))) {
+        // the cell of build_conv_state_store (n_rs_seq == 0)
+        const size_t row_size  = state->nb[1];
+        const size_t cell_offs = inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state);
+        ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, n_seqs, row_size, cell_offs);
+        ggml_tensor * args[5] = { cur, past, weight, cell, dynamic };
+        const float inv_sqrt_d = 1.0f / sqrtf((float) ((dynamic ? 2 : 1) * n_conv + 1));
+        return ggml_custom_4d(
+                ctx0, GGML_TYPE_F32,
+                n_channels, n_tokens, 1, 1,
+                args, dynamic ? 5 : 4,
+                modchip_ink2::fused_convolve_op,
+                GGML_N_TASKS_MAX,
+                modchip_ink2::intern_conv_params(n_conv, n_seq_tokens, n_seqs, dynamic ? 1 : 0, inv_sqrt_d, 0, 1));
+    }
+
     ggml_tensor * x = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
     if (cur_taps) {
         x = ggml_view_3d(ctx0, x, n_channels, n_tail, n_seqs, x->nb[1], x->nb[2], (n_seq_tokens - n_tail)*x->nb[1]);

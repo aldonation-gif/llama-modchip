@@ -358,20 +358,22 @@ struct ConvParams {
     int     has_dynamic;
     float   inv_sqrt;
     int     cur_taps; // taps read from the rows of cur, x holds the past columns and a tail (see conv_cur_taps_ok)
+    int     dec;      // one token: src[1] is the past view, src[3] the state cell, src[4] dynamic (see conv_dec_ok)
 };
 
 inline void * intern_conv_params(int64_t n_conv, int64_t n_seq_tokens, int64_t n_seqs, int has_dynamic, float inv_sqrt,
-                                 int cur_taps = 0) {
+                                 int cur_taps = 0, int dec = 0) {
     static std::mutex mtx;
     static std::deque<ConvParams> slots;
-    const ConvParams cand{ n_conv, n_seq_tokens, n_seqs, has_dynamic, inv_sqrt, cur_taps };
+    const ConvParams cand{ n_conv, n_seq_tokens, n_seqs, has_dynamic, inv_sqrt, cur_taps, dec };
     return intern_append_only(mtx, slots, cand, [](const ConvParams & a, const ConvParams & b) {
         return a.n_conv == b.n_conv &&
                a.n_seq_tokens == b.n_seq_tokens &&
                a.n_seqs == b.n_seqs &&
                a.has_dynamic == b.has_dynamic &&
                a.inv_sqrt == b.inv_sqrt &&
-               a.cur_taps == b.cur_taps;
+               a.cur_taps == b.cur_taps &&
+               a.dec == b.dec;
     });
 }
 
@@ -1890,8 +1892,106 @@ MODCHIP_AVX2_FN inline void fused_convolve_cur_avx2_rows(
     }
 }
 
+// modchip: channels [c0, c1) of the conv of one token of one sequence, without the concat and state store
+// nodes: x (the 4 taps of each channel 16 bytes apart, the layout the CONCAT wrote) is built in buf from the
+// state view (src[1], 3 past taps per channel) and cur, fused_convolve_avx2_rows runs on those channels (same
+// function, same data per channel), then taps 1..3 go to the state cell (src[3]) as the CPY of
+// build_conv_state_store wrote them. A channel's cell is written from buf after its past was read; cell and
+// past of different channels never overlap.
+MODCHIP_AVX2_FN inline void fused_convolve_dec_avx2(struct ggml_tensor * dst, const ConvParams & p, float * buf,
+                                                    int64_t c0, int64_t c1) {
+    const struct ggml_tensor * cur     = dst->src[0];
+    const struct ggml_tensor * past    = dst->src[1];
+    const struct ggml_tensor * weight  = dst->src[2];
+    const struct ggml_tensor * dynamic = p.has_dynamic ? dst->src[4] : nullptr;
+    const int64_t C  = dst->ne[0];
+    const int64_t n  = c1 - c0;
+    const float * cr = (const float *) cur->data;
+    const char  * pb = (const char *) past->data;
+    const size_t  pn = past->nb[1];
+    int64_t c = c0;
+    if (pn == 3*sizeof(float)) {
+        // taps 0..2 and the next channel's tap 0 in one load, then cur into lane 3; the last channel of the
+        // range below (the next one may belong to another thread)
+        for (; c + 1 < c1; ++c) {
+            const __m128 v = _mm_loadu_ps((const float *) (pb + c*pn));
+            _mm_storeu_ps(buf + 4*(c - c0), _mm_insert_ps(v, _mm_load_ss(cr + c), 0x30));
+        }
+    }
+    for (; c < c1; ++c) {
+        const float * pc = (const float *) (pb + c*pn);
+        float       * b  = buf + 4*(c - c0);
+        b[0] = pc[0];
+        b[1] = pc[1];
+        b[2] = pc[2];
+        b[3] = cr[c];
+    }
+
+    // channels c0..c1 as a conv of n channels (heads are not split: c0 and n are multiples of the head size)
+    struct ggml_tensor xt = *past;
+    xt.data  = buf;
+    xt.ne[0] = 4;
+    xt.ne[1] = n;
+    xt.ne[2] = 1;
+    xt.ne[3] = 1;
+    xt.nb[0] = sizeof(float);
+    xt.nb[1] = 4*sizeof(float);
+    xt.nb[2] = 4*sizeof(float)*n;
+    xt.nb[3] = xt.nb[2];
+    struct ggml_tensor ct = *cur;
+    ct.data  = (char *) cur->data + c0*sizeof(float);
+    ct.ne[0] = n;
+    struct ggml_tensor wt = *weight;
+    wt.data  = (char *) weight->data + c0*weight->nb[1];
+    wt.ne[1] = n;
+    struct ggml_tensor yt = *weight;
+    if (dynamic) {
+        const int64_t hd = C / (dynamic->ne[0] / 4);
+        yt = *dynamic;
+        yt.data  = (char *) dynamic->data + (c0 / hd)*4*sizeof(float);
+        yt.ne[0] = (n / hd)*4;
+    }
+    struct ggml_tensor dt = *dst;
+    dt.data   = (char *) dst->data + c0*sizeof(float);
+    dt.ne[0]  = n;
+    dt.src[0] = &ct;
+    dt.src[1] = &xt;
+    dt.src[2] = &wt;
+    dt.src[3] = dynamic ? &yt : nullptr;
+    ConvParams pr = p;
+    pr.dec = 0;
+    fused_convolve_avx2_rows(&dt, 0, 1, pr);
+
+    float * cs = (float *) dst->src[3]->data;
+    for (c = c0; c + 1 < c1; ++c) {
+        // taps 1..3; the 4th float lands on the next channel's slot of this range, written by the next store
+        _mm_storeu_ps(cs + 3*c, _mm_loadu_ps(buf + 4*(c - c0) + 1));
+    }
+    const float * b = buf + 4*(c - c0);
+    cs[3*c + 0] = b[1];
+    cs[3*c + 1] = b[2];
+    cs[3*c + 2] = b[3];
+}
+
 inline void fused_convolve_avx2(
         struct ggml_tensor * dst, int ith, int nth, const ConvParams & p) {
+    if (p.dec) {
+        // channels split by thread in blocks of whole heads (8 channels without dynamic taps)
+        const int64_t C    = dst->ne[0];
+        const int64_t blk  = p.has_dynamic ? std::max<int64_t>(8, C / (dst->src[4]->ne[0] / 4)) : 8;
+        const int64_t nblk = C / blk;
+        const int64_t per  = (nblk + nth - 1) / nth;
+        const int64_t c0   = std::min<int64_t>(nblk, per*ith)*blk;
+        const int64_t c1   = std::min<int64_t>(nblk, per*(ith + 1))*blk;
+        if (c0 < c1) {
+            static thread_local std::vector<float> tl_dec;
+            if (tl_dec.size() < (size_t) (4*(c1 - c0))) {
+                tl_dec.resize(4*(c1 - c0));
+            }
+            fused_convolve_dec_avx2(dst, p, tl_dec.data(), c0, c1);
+        }
+        return;
+    }
     if (p.cur_taps) {
         // per thread: the taps transposed [4][C], then 3 rows for the past taps
         static thread_local std::vector<float> tl_buf;
@@ -1921,12 +2021,12 @@ inline void fused_convolve_avx2(
 inline void fused_convolve_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     const ConvParams p = *static_cast<const ConvParams *>(userdata);
 #if MODCHIP_INK2_HAS_AVX2_TARGET
-    if (p.cur_taps || (!has_avx512f() && has_avx2_fma())) {
+    if (p.cur_taps || p.dec || (!has_avx512f() && has_avx2_fma())) {
         fused_convolve_avx2(dst, ith, nth, p);
         return;
     }
 #endif
-    GGML_ASSERT(!p.cur_taps);
+    GGML_ASSERT(!p.cur_taps && !p.dec);
     const struct ggml_tensor * cur     = dst->src[0];
     const struct ggml_tensor * x       = dst->src[1];
     const struct ggml_tensor * weight  = dst->src[2];
@@ -4673,6 +4773,40 @@ inline bool conv_cur_taps_enabled() {
 #else
     return false;
 #endif
+}
+
+// modchip: MODCHIP_INK2_CONV_DEC=0 keeps concat + state store + conv for one token; unset or 1: one conv op that reads
+// the past taps from the state and stores the window itself (fused_convolve_dec_avx2) on AVX2 hosts without AVX-512,
+// 2: on every AVX2 host. Same values and state.
+inline bool conv_dec_enabled() {
+#if MODCHIP_INK2_HAS_AVX2_TARGET
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CONV_DEC");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return has_avx2_fma() && (v == 2 || (v == 1 && !has_avx512f()));
+    }();
+    return en;
+#else
+    return false;
+#endif
+}
+
+// 4 taps, channels in blocks of 8, heads of the dynamic taps a multiple of 8 channels
+inline bool conv_taps_shape_ok(int64_t n_channels, int64_t n_conv, const struct ggml_tensor * dynamic) {
+    if (n_conv != 4 || n_channels % 8 != 0) {
+        return false;
+    }
+    if (dynamic) {
+        const int64_t n_heads = dynamic->ne[0] / 4;
+        if (dynamic->ne[0] % 4 != 0 || n_heads <= 0 || n_channels % n_heads != 0 || (n_channels / n_heads) % 8 != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool conv_dec_ok(int64_t n_channels, int64_t n_conv, const struct ggml_tensor * dynamic) {
+    return conv_dec_enabled() && conv_taps_shape_ok(n_channels, n_conv, dynamic);
 }
 
 // 4 taps, channels in blocks of 8, heads of the dynamic taps a multiple of 8 channels
