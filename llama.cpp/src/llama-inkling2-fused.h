@@ -3989,6 +3989,29 @@ inline bool clip_inplace_enabled() {
     return en;
 }
 
+// modchip: MODCHIP_INK2_CTRL_KBLK=0 runs the controller down projection tiles over the whole K; unset or 1: K in
+// chunks of 512 with the tile accumulators kept between chunks, on hosts without AVX-512, 2: everywhere. Same FMA
+// chain per lane: same values.
+inline bool ctrl_kblk_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_CTRL_KBLK");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
+// modchip: MODCHIP_INK2_GFMIX_PF=0 runs the controller gfmix without prefetch; unset or 1: prefetch the cur, msg and
+// dst lines of the token tile two tiles ahead on hosts without AVX-512, 2: everywhere. No value changes.
+inline bool gfmix_pf_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_GFMIX_PF");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
 // modchip: MODCHIP_INK2_BIAS_ROWS8=0 computes the bias table one block of 8 bins at a time; unset or 1: 8 blocks
 // interleaved on hosts without AVX-512, 2: everywhere. Every block keeps its own chain: same values.
 inline bool bias_rows8_enabled() {
@@ -4135,6 +4158,17 @@ MODCHIP_AVX2_INLINE void ctrl_gfmix_cols_avx2(struct ggml_tensor * dst, int64_t 
     for (int j = 0; j < RN; ++j) {
         b[j] = (const float *) ((const char *) gate->data + (t0 + j)*gate->nb[1]);
     }
+    if (gfmix_pf_enabled()) {
+        // the 16 floats of a token row are one 64-byte line apart from the next token's by a whole row
+        for (int j = 0; j < RN; ++j) {
+            const int64_t tp = t0 + 6 + j;
+            if (tp < dst->ne[1]) {
+                _mm_prefetch((const char *) cur->data + tp*cur->nb[1] + e0*sizeof(float), _MM_HINT_T0);
+                _mm_prefetch((const char *) msg->data + tp*msg->nb[1] + e0*sizeof(float), _MM_HINT_T0);
+                _mm_prefetch((const char *) dst->data + tp*dst->nb[1] + e0*sizeof(float), _MM_HINT_T0);
+            }
+        }
+    }
     float g[RN][16], f[RN][16];
     for (int r = 0; r < 16; r += 2) {
         const float * wg0 = (const float *) ((const char *) wg->data + (e0 + r)*wg->nb[1]);
@@ -4184,6 +4218,35 @@ MODCHIP_AVX2_INLINE void ctrl_tile4_avx2(const float * w, int64_t lda, const flo
     }
 }
 
+// ctrl_tile4_avx2 over [l0, l1) only: the RN x 4 lane accumulators start at zero (first) or from acc and go back there
+template <int RN>
+MODCHIP_AVX2_INLINE void ctrl_tile4_part_avx2(const float * w, int64_t lda, const float * b, int64_t ldb, int64_t l0,
+                                             int64_t l1, float * acc, bool first) {
+    __m256 a4[RN][4];
+    for (int j = 0; j < RN; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            a4[j][i] = first ? _mm256_setzero_ps() : _mm256_loadu_ps(acc + (j*4 + i)*8);
+        }
+    }
+    for (int64_t l = l0; l < l1; l += 8) {
+        __m256 vb[RN];
+        for (int j = 0; j < RN; ++j) {
+            vb[j] = _mm256_loadu_ps(b + j*ldb + l);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const __m256 a = _mm256_loadu_ps(w + i*lda + l);
+            for (int j = 0; j < RN; ++j) {
+                a4[j][i] = _mm256_fmadd_ps(a, vb[j], a4[j][i]);
+            }
+        }
+    }
+    for (int j = 0; j < RN; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            _mm256_storeu_ps(acc + (j*4 + i)*8, a4[j][i]);
+        }
+    }
+}
+
 // modchip: tokens [t0, t1) of the controller down projection: the dual rms norm of each token into nb (2*n_embd floats
 // per token), then gate = w_down @ nb for those tokens
 MODCHIP_AVX2_FN static void ctrl_down_rms_avx2_tokens(struct ggml_tensor * dst, int64_t t0, int64_t t1, float * nb) {
@@ -4203,6 +4266,47 @@ MODCHIP_AVX2_FN static void ctrl_down_rms_avx2_tokens(struct ggml_tensor * dst, 
         dual_rms_row_avx2(xa, xb, nb + t*K, nb + t*K + n_embd, n_embd, inv_n);
     }
     float * c0 = (float *) ((char *) dst->data + t0*dst->nb[1]);
+    if (nt > 1 && ctrl_kblk_enabled()) {
+        // K in chunks of KC: the chunk of the w_down rows stays in L1 across the token tiles, the chunk of nb across
+        // the row groups; acc holds the 12 lane accumulators of every (row group, tile)
+        constexpr int64_t KC = 512;
+        const int64_t ntile = (nt + 2) / 3;
+        static thread_local std::vector<float> accbuf;
+        if (accbuf.size() < (size_t) ((M / 4) * ntile * 96)) {
+            accbuf.resize((M / 4) * ntile * 96);
+        }
+        float * acc = accbuf.data();
+        for (int64_t l0 = 0; l0 < K; l0 += KC) {
+            const int64_t l1 = std::min(K, l0 + KC);
+            for (int64_t ii = 0; ii < M; ii += 4) {
+                const float * w = (const float *) ((const char *) wd->data + ii*wd->nb[1]);
+                for (int64_t q = 0; q < ntile; ++q) {
+                    float * a = acc + ((ii / 4)*ntile + q)*96;
+                    const int64_t jj = q*3;
+                    if (nt - jj >= 3) {
+                        ctrl_tile4_part_avx2<3>(w, lda, nb + jj*K, K, l0, l1, a, l0 == 0);
+                    } else if (nt - jj == 2) {
+                        ctrl_tile4_part_avx2<2>(w, lda, nb + jj*K, K, l0, l1, a, l0 == 0);
+                    } else {
+                        ctrl_tile4_part_avx2<1>(w, lda, nb + jj*K, K, l0, l1, a, l0 == 0);
+                    }
+                }
+            }
+        }
+        for (int64_t ii = 0; ii < M; ii += 4) {
+            for (int64_t q = 0; q < ntile; ++q) {
+                const float * a = acc + ((ii / 4)*ntile + q)*96;
+                const int64_t jj = q*3;
+                const int64_t rn = std::min<int64_t>(3, nt - jj);
+                for (int64_t j = 0; j < rn; ++j) {
+                    for (int i = 0; i < 4; ++i) {
+                        c0[(jj + j)*ldc + ii + i] = hsum_tinyblas_avx2(_mm256_loadu_ps(a + (j*4 + i)*8));
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (int64_t ii = 0; ii < M; ii += 4) {
         const float * w = (const float *) ((const char *) wd->data + ii*wd->nb[1]);
         int64_t jj = 0;
