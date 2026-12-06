@@ -54,8 +54,10 @@
 #include "ggml-quants.h"
 #include "simd-mappings.h"
 
+#include <algorithm>
 #include <array>
 #include <type_traits>
+#include <vector>
 
 #ifdef _MSC_VER
 #define NOINLINE __declspec(noinline)
@@ -79,6 +81,21 @@ namespace {
 
 inline float unhalf(ggml_fp16_t d) {
     return GGML_CPU_FP16_TO_FP32(d);
+}
+
+// modchip: MODCHIP_SGEMM_KBLK=0 runs every tinyBLAS tile over the whole K; unset or 1: for k >= 1024 the tiles of a
+// job go over K in chunks of 512 (AVX2 builds without AVX-512), 2: also with AVX-512. Same values.
+inline bool mc_sgemm_kblk_enabled() {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_SGEMM_KBLK");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v == 1 || v == 2;
+#endif
+    }();
+    return en;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -676,6 +693,96 @@ class tinyBLAS {
                 C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
     }
 
+#if defined(__AVX2__)
+    // gemm_bloc over [l0, l1) only (k % KN == 0): the lane accumulators start at zero (first) or from acc (RN x RM x 8
+    // floats) and go back there
+    template <int RM, int RN>
+    inline void gemm_bloc_part(int64_t ii, int64_t jj, int64_t l0, int64_t l1, float * acc, bool first) {
+        D Cv[RN][RM];
+        for (int64_t j = 0; j < RN; ++j)
+            for (int64_t i = 0; i < RM; ++i)
+                Cv[j][i] = first ? _mm256_setzero_ps() : _mm256_loadu_ps(acc + (j * RM + i) * 8);
+        for (int64_t l = l0; l < l1; l += KN) {
+            if constexpr (RM <= RN) {
+                V Av[RM];
+                for (int64_t i = 0; i < RM; ++i) {
+                    Av[i] = load<V>(A + lda * (ii + i) + l);
+                }
+                for (int64_t j = 0; j < RN; ++j) {
+                    V Bv = load<V>(B + ldb * (jj + j) + l);
+                    for (int64_t i = 0; i < RM; ++i) {
+                        Cv[j][i] = madd(Av[i], Bv, Cv[j][i]);
+                    }
+                }
+            } else {
+                V Bv[RN];
+                for (int64_t j = 0; j < RN; ++j) {
+                    Bv[j] = load<V>(B + ldb * (jj + j) + l);
+                }
+                for (int64_t i = 0; i < RM; ++i) {
+                    V Av = load<V>(A + lda * (ii + i) + l);
+                    for (int64_t j = 0; j < RN; ++j) {
+                        Cv[j][i] = madd(Av, Bv[j], Cv[j][i]);
+                    }
+                }
+            }
+        }
+        for (int64_t j = 0; j < RN; ++j)
+            for (int64_t i = 0; i < RM; ++i)
+                _mm256_storeu_ps(acc + (j * RM + i) * 8, Cv[j][i]);
+    }
+
+    template <int RM, int RN>
+    inline void gemm_bloc_fin(int64_t ii, int64_t jj, const float * acc) {
+        for (int64_t j = 0; j < RN; ++j)
+            for (int64_t i = 0; i < RM; ++i)
+                C[ldc * (jj + j) + (ii + i)] = hsum(_mm256_loadu_ps(acc + (j * RM + i) * 8));
+    }
+
+    // the tiles of one job (rows ii .. ii + BM*RM, columns jj0 .. jj2) over K in chunks of KC: the A rows of a chunk
+    // stay in L1 across the tiles
+    template <int RM, int RN, int BM>
+    inline void gemm_job_kblk(int64_t ii, int64_t jj0, int64_t jj1, int64_t jj2) {
+        constexpr int64_t KC = 512;
+        constexpr int64_t SLOT = RM * RN * 8;
+        int64_t ntile = (jj1 - jj0) / RN;
+        if constexpr (RN > 1) {
+            ntile += (jj2 - jj1) / (RN - 1);
+        }
+        static thread_local std::vector<float> accbuf;
+        if (accbuf.size() < (size_t) (BM * ntile * SLOT)) {
+            accbuf.resize((size_t) (BM * ntile * SLOT));
+        }
+        for (int64_t l0 = 0; l0 < k; l0 += KC) {
+            const int64_t l1 = std::min<int64_t>(k, l0 + KC);
+            float * a = accbuf.data();
+            for (int64_t bi = 0; bi < BM * RM; bi += RM) {
+                int64_t jj = jj0;
+                for (; jj < jj1; jj += RN, a += SLOT) {
+                    gemm_bloc_part<RM, RN>(ii + bi, jj, l0, l1, a, l0 == 0);
+                }
+                if constexpr (RN > 1) {
+                    for (; jj < jj2; jj += RN - 1, a += SLOT) {
+                        gemm_bloc_part<RM, RN-1>(ii + bi, jj, l0, l1, a, l0 == 0);
+                    }
+                }
+            }
+        }
+        const float * a = accbuf.data();
+        for (int64_t bi = 0; bi < BM * RM; bi += RM) {
+            int64_t jj = jj0;
+            for (; jj < jj1; jj += RN, a += SLOT) {
+                gemm_bloc_fin<RM, RN>(ii + bi, jj, a);
+            }
+            if constexpr (RN > 1) {
+                for (; jj < jj2; jj += RN - 1, a += SLOT) {
+                    gemm_bloc_fin<RM, RN-1>(ii + bi, jj, a);
+                }
+            }
+        }
+    }
+#endif
+
     template <int RM, int RN, int BM>
     NOINLINE void gemm(int64_t m, int64_t n, int64_t BN) {
         GGML_ASSERT(m % (RM * BM) == 0);
@@ -708,6 +815,15 @@ class tinyBLAS {
             const int64_t jj2 = BLOC_POS(jrN, jj_RN, RN);
             const int64_t jj1 = jj2 < jj_RN * RN ? jj2 : jj_RN * RN;
 
+#if defined(__AVX2__)
+            if constexpr (std::is_same_v<D, __m256>) {
+                if (k % KN == 0 && k >= 1024 && jj2 - jj0 >= 4 * RN && mc_sgemm_kblk_enabled()) {
+                    gemm_job_kblk<RM, RN, BM>(ii, jj0, jj1, jj2);
+                    job = ggml_threadpool_chunk_add(params->threadpool, 1);
+                    continue;
+                }
+            }
+#endif
             for (int64_t bi = 0; bi < BM * RM; bi += RM) {
                 int64_t jj = jj0;
                 for (; jj < jj1; jj += RN) {

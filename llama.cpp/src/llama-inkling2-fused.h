@@ -4012,6 +4012,17 @@ inline bool gfmix_pf_enabled() {
     return en;
 }
 
+// modchip: MODCHIP_INK2_GFMIX_HSUM8=0 ends every gfmix output with its own hsum; unset or 1: the hsum of 8 outputs at
+// once on hosts without AVX-512, 2: everywhere. Same additions in the same order: same values.
+inline bool gfmix_hsum8_enabled() {
+    static const bool en = [] {
+        const char * e = std::getenv("MODCHIP_INK2_GFMIX_HSUM8");
+        const int v = (e && e[0] != '\0') ? std::atoi(e) : 1;
+        return v == 2 || (v == 1 && !has_avx512f());
+    }();
+    return en;
+}
+
 // modchip: MODCHIP_INK2_BIAS_ROWS8=0 computes the bias table one block of 8 bins at a time; unset or 1: 8 blocks
 // interleaved on hosts without AVX-512, 2: everywhere. Every block keeps its own chain: same values.
 inline bool bias_rows8_enabled() {
@@ -4144,6 +4155,52 @@ MODCHIP_AVX2_INLINE void ctrl_gf_tile_avx2(const float * wg0, const float * wg1,
     }
 }
 
+// ctrl_gf_tile_avx2 for rows a and b, then the first step of hsum_tinyblas_avx2 (hi + lo) of each output:
+// pg[j] = [row a | row b] of gain for column j, pf[j] the same for forget
+template <int RN>
+MODCHIP_AVX2_INLINE void ctrl_gf_tile_p_avx2(const float * wg0, const float * wg1, const float * wf0,
+                                            const float * wf1, const float * const * b, int64_t R, __m256 * pg,
+                                            __m256 * pf) {
+    __m256 c[RN][4];
+    for (int j = 0; j < RN; ++j) {
+        c[j][0] = c[j][1] = c[j][2] = c[j][3] = _mm256_setzero_ps();
+    }
+    for (int64_t l = 0; l < R; l += 8) {
+        __m256 vb[RN];
+        for (int j = 0; j < RN; ++j) {
+            vb[j] = _mm256_loadu_ps(b[j] + l);
+        }
+        const __m256 a0 = _mm256_loadu_ps(wg0 + l);
+        for (int j = 0; j < RN; ++j) c[j][0] = _mm256_fmadd_ps(a0, vb[j], c[j][0]);
+        const __m256 a1 = _mm256_loadu_ps(wg1 + l);
+        for (int j = 0; j < RN; ++j) c[j][1] = _mm256_fmadd_ps(a1, vb[j], c[j][1]);
+        const __m256 a2 = _mm256_loadu_ps(wf0 + l);
+        for (int j = 0; j < RN; ++j) c[j][2] = _mm256_fmadd_ps(a2, vb[j], c[j][2]);
+        const __m256 a3 = _mm256_loadu_ps(wf1 + l);
+        for (int j = 0; j < RN; ++j) c[j][3] = _mm256_fmadd_ps(a3, vb[j], c[j][3]);
+    }
+    for (int j = 0; j < RN; ++j) {
+        pg[j] = _mm256_add_ps(_mm256_permute2f128_ps(c[j][0], c[j][1], 0x31),
+                              _mm256_permute2f128_ps(c[j][0], c[j][1], 0x20));
+        pf[j] = _mm256_add_ps(_mm256_permute2f128_ps(c[j][2], c[j][3], 0x31),
+                              _mm256_permute2f128_ps(c[j][2], c[j][3], 0x20));
+    }
+}
+
+// outputs 0..7 from ya = [p0 | p4], yb = [p1 | p5], yc = [p2 | p6], yd = [p3 | p7], p = hi + lo of an accumulator:
+// (p[0] + p[2]) + (p[1] + p[3]) for each, the last two steps of hsum_tinyblas_avx2
+MODCHIP_AVX2_INLINE __m256 hsum8_tinyblas_avx2(__m256 ya, __m256 yb, __m256 yc, __m256 yd) {
+    const __m256d a = _mm256_castps_pd(ya);
+    const __m256d b = _mm256_castps_pd(yb);
+    const __m256d c = _mm256_castps_pd(yc);
+    const __m256d d = _mm256_castps_pd(yd);
+    const __m256 s0 = _mm256_add_ps(_mm256_castpd_ps(_mm256_unpacklo_pd(a, b)),
+                                    _mm256_castpd_ps(_mm256_unpackhi_pd(a, b)));
+    const __m256 s1 = _mm256_add_ps(_mm256_castpd_ps(_mm256_unpacklo_pd(c, d)),
+                                    _mm256_castpd_ps(_mm256_unpackhi_pd(c, d)));
+    return _mm256_hadd_ps(s0, s1);
+}
+
 // modchip: loop controller of a prefill ubatch, rows [16*q0, 16*q1) of every token: g = gain @ gate and f = forget @ gate
 // as the f32 MUL_MAT computes them with tinyBLAS, then (c - tanh(f)*c) + tanh(g)*m as fused_control_mix_avx2_rows
 template <int RN>
@@ -4168,6 +4225,33 @@ MODCHIP_AVX2_INLINE void ctrl_gfmix_cols_avx2(struct ggml_tensor * dst, int64_t 
                 _mm_prefetch((const char *) dst->data + tp*dst->nb[1] + e0*sizeof(float), _MM_HINT_T0);
             }
         }
+    }
+    if (gfmix_hsum8_enabled()) {
+        // tile k: rows r and r + 4 (0/4, 1/5, 2/6, 3/7, 8/12, ...), so 4 tiles hold the 8 outputs of one half
+        __m256 pg[8][RN], pf[8][RN];
+        for (int k = 0; k < 8; ++k) {
+            const int r = (k & 3) + (k >> 2) * 8;
+            const float * wg0 = (const float *) ((const char *) wg->data + (e0 + r)*wg->nb[1]);
+            const float * wf0 = (const float *) ((const char *) wf->data + (e0 + r)*wf->nb[1]);
+            ctrl_gf_tile_p_avx2<RN>(wg0, (const float *) ((const char *) wg0 + 4*wg->nb[1]),
+                                    wf0, (const float *) ((const char *) wf0 + 4*wf->nb[1]), b, R, pg[k], pf[k]);
+        }
+        for (int j = 0; j < RN; ++j) {
+            const float * xc = (const float *) ((const char *) cur->data + (t0 + j)*cur->nb[1]) + e0;
+            const float * xm = (const float *) ((const char *) msg->data + (t0 + j)*msg->nb[1]) + e0;
+            float       * y  = (float *)       ((char *) dst->data       + (t0 + j)*dst->nb[1]) + e0;
+            for (int h = 0; h < 2; ++h) {
+                const int k = 4 * h;
+                const __m256 vc = _mm256_loadu_ps(xc + 8*h);
+                const __m256 vm = _mm256_loadu_ps(xm + 8*h);
+                const __m256 sf = hsum8_tinyblas_avx2(pf[k][j], pf[k + 1][j], pf[k + 2][j], pf[k + 3][j]);
+                const __m256 sg = hsum8_tinyblas_avx2(pg[k][j], pg[k + 1][j], pg[k + 2][j], pg[k + 3][j]);
+                const __m256 vf = fast_tanh_ps_avx2(sf);
+                const __m256 vg = fast_tanh_ps_avx2(sg);
+                _mm256_storeu_ps(y + 8*h, _mm256_fmadd_ps(vg, vm, _mm256_fnmadd_ps(vf, vc, vc)));
+            }
+        }
+        return;
     }
     float g[RN][16], f[RN][16];
     for (int r = 0; r < 16; r += 2) {
