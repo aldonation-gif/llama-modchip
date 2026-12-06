@@ -320,6 +320,21 @@ static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 
 #endif // __AVX__ || __AVX2__ || __AVX512F__
 #endif // defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 
+#if defined(__AVX2__) && defined(__F16C__)
+// modchip: MODCHIP_Q8_0_DIV8=0 quantizes one q8_0 block at a time; unset or 1: the scales of 8 blocks with one divps
+// pair and one cvtps_ph (faster on the E-cores, where the two scalar divisions per block were the bottleneck) on
+// hosts without AVX-512, 2: everywhere. Same bytes.
+static bool mc_q8_0_div8_enabled(void) {
+    static int en = -1;
+    if (en < 0) {
+        const char * e = getenv("MODCHIP_Q8_0_DIV8");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        en = (v == 2 || (v == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+    }
+    return en == 1;
+}
+#endif
+
 void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
@@ -328,7 +343,52 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
     block_q8_0 * GGML_RESTRICT y = vy;
 
 #if defined(__AVX2__) || defined(__AVX__)
-    for (int i = 0; i < nb; i++) {
+    int ib = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    if (nb >= 8 && mc_q8_0_div8_enabled()) {
+        // per block the max(abs) of below; d and id of 8 blocks as vectors (IEEE division: same values), then the
+        // multiply, convert and pack of below
+        const __m256  signBit = _mm256_set1_ps( -0.0f );
+        const __m256i perm    = _mm256_setr_epi32( 0, 4, 1, 5, 2, 6, 3, 7 );
+        for (; ib + 8 <= nb; ib += 8) {
+            float mx[8];
+            for (int b = 0; b < 8; ++b) {
+                const float * xb = x + (ib + b)*QK8_0;
+                __m256 maxAbs = _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb ) );
+                maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb + 8 ) ) );
+                maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb + 16 ) ) );
+                maxAbs = _mm256_max_ps( maxAbs, _mm256_andnot_ps( signBit, _mm256_loadu_ps( xb + 24 ) ) );
+                __m128 max4 = _mm_max_ps( _mm256_extractf128_ps( maxAbs, 1 ), _mm256_castps256_ps128( maxAbs ) );
+                max4 = _mm_max_ps( max4, _mm_movehl_ps( max4, max4 ) );
+                max4 = _mm_max_ss( max4, _mm_movehdup_ps( max4 ) );
+                mx[b] = _mm_cvtss_f32( max4 );
+            }
+            const __m256 vmx = _mm256_loadu_ps( mx );
+            const __m256 vd  = _mm256_div_ps( vmx, _mm256_set1_ps( 127.f ) );
+            const __m256 vid = _mm256_blendv_ps( _mm256_setzero_ps(), _mm256_div_ps( _mm256_set1_ps( 127.f ), vmx ),
+                                                 _mm256_cmp_ps( vmx, _mm256_setzero_ps(), _CMP_NEQ_UQ ) );
+            uint16_t dh[8];
+            float    idv[8];
+            _mm_storeu_si128( (__m128i *) dh, _mm256_cvtps_ph( vd, 0 ) );
+            _mm256_storeu_ps( idv, vid );
+            for (int b = 0; b < 8; ++b) {
+                const float * xb = x + (ib + b)*QK8_0;
+                y[ib + b].d = dh[b];
+                const __m256 mul = _mm256_set1_ps( idv[b] );
+                __m256i i0 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb ), mul ) );
+                __m256i i1 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb + 8 ), mul ) );
+                __m256i i2 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb + 16 ), mul ) );
+                __m256i i3 = _mm256_cvtps_epi32( _mm256_mul_ps( _mm256_loadu_ps( xb + 24 ), mul ) );
+                i0 = _mm256_packs_epi32( i0, i1 );
+                i2 = _mm256_packs_epi32( i2, i3 );
+                i0 = _mm256_packs_epi16( i0, i2 );
+                _mm256_storeu_si256( (__m256i *) y[ib + b].qs, _mm256_permutevar8x32_epi32( i0, perm ) );
+            }
+        }
+        x += ib*QK8_0;
+    }
+#endif
+    for (int i = ib; i < nb; i++) {
         // Load elements into 4 AVX vectors
         __m256 v0 = _mm256_loadu_ps( x );
         __m256 v1 = _mm256_loadu_ps( x + 8 );
