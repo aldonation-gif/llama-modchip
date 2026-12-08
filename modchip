@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ♟️ ./modchip — Unified CLI for llama-modchip v3.5.0 (Qwen4 + 16GB / 32GB / 64GB MaxQ)
+# ♟️ ./modchip — Unified CLI for llama-modchip v4.0.0 (Qwen4 + 16GB / 32GB / 64GB MaxQ)
 # ==============================================================================
 # Usage:
-#   ./modchip setup [args]          # Install unified v3.5.0 engine & select 16GB/32GB/64GB GGUF
-#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v3.5.0 binary (--all-tools adds bench/perplexity/quantize)
-#   ./modchip start [model.gguf]    # Start v3.5.0 CPU/Hybrid Server + Web UI Gateway in background
+#   ./modchip setup [args]          # Install unified v4.0.0 engine & select 16GB/32GB/64GB GGUF
+#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v4.0.0 binary (--all-tools adds bench/perplexity/quantize)
+#   ./modchip start [model.gguf]    # Start v4.0.0 CPU/Hybrid Server + Web UI Gateway in background
 #   ./modchip chat [-p "prompt"]    # Interactive terminal chat with live tok/s & RouteCrack 2.0 telemetry
 #   ./modchip bench                 # Run 2-stage speed test & print shareable CPU scorecard
 #   ./modchip eval [args]           # Run 100-pt Quality, Tool-Calling, Coding & Needle Gate
 #   ./modchip web                   # Open Live Web Chat & Telemetry HUD (http://127.0.0.1:8787)
 #   ./modchip claude [args]         # Launch Claude Code CLI wired to local CPU engine
 #   ./modchip status                # Inspect live server, HugePages & per-UID Modchip SHM
-#   ./modchip checksums             # Print pinned v3.5.0 Fleet GGUF & portable binary SHA-256s
+#   ./modchip checksums             # Print pinned v4.0.0 Fleet GGUF & portable binary SHA-256s
 #   ./modchip tui                   # Launch interactive Curses TUI controller
 #   ./modchip stop                  # Stop background server & gateway
 # ==============================================================================
@@ -300,7 +300,7 @@ cmd_start() {
 
     if [[ ! -f "$model" ]]; then
         echo -e "${YELLOW}[!] Model file not found at: ${model}${RESET}"
-        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v3.5.0 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
+        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v4.0.0 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
         echo -e "    • Or bring your own GGUF: ${BOLD}./modchip start /path/to/your_model.gguf${RESET}"
         exit 1
     fi
@@ -336,7 +336,7 @@ cmd_start() {
             echo -e "${YELLOW}[!] start_server.sh not found. Running './modchip setup --skip-model --model $model' first...${RESET}"
             "${REPO_ROOT}/install.sh" --skip-model --model "$model"
         fi
-        echo -e "${CYAN}[*] Starting llama-modchip v3.5.0 Engine ($(basename "$model")) in background...${RESET}"
+        echo -e "${CYAN}[*] Starting llama-modchip v4.0.0 Engine ($(basename "$model")) in background...${RESET}"
         SERVER_HOST="${SERVER_HOST}" nohup "${REPO_ROOT}/start_server.sh" "$model" "$@" > "${WORKSPACE_DIR}/logs/server.log" 2>&1 &
         echo $! > "$SERVER_PID_FILE"
         if [[ -n "$explicit_model" ]]; then
@@ -520,7 +520,7 @@ ensure_ready_and_running() {
         return 0
     fi
     if [[ ! -f "$DEFAULT_MODEL" ]] || [[ ! -x "${WORKSPACE_DIR}/bin/llama-server-nemotron" ]]; then
-        echo -e "${CYAN}[*] First run detected — installing v3.5.0 engine & downloading model automatically...${RESET}"
+        echo -e "${CYAN}[*] First run detected — installing v4.0.0 engine & downloading model automatically...${RESET}"
         "${REPO_ROOT}/install.sh"
         DEFAULT_MODEL="$(resolve_default_model)"
     fi
@@ -564,7 +564,7 @@ cmd_quantize() {
     if [[ $# -gt 0 && -x "$qbin" ]]; then
         exec "$qbin" "$@"
     fi
-    echo -e "${CYAN}[i] Pre-quantized MaxQ v3.5.0 checkpoints (16 GB / 24 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
+    echo -e "${CYAN}[i] Pre-quantized MaxQ v4.0.0 checkpoints (16 GB / 24 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
     echo -e "    Run ${BOLD}./modchip setup${RESET} to download & verify any Aligned or Abliterated checkpoint."
     echo -e "    For standard GGUF quantization via llama-quantize, install all binaries with ${BOLD}./modchip download-bin --all-tools${RESET}."
 }
@@ -619,13 +619,13 @@ cmd_claude() {
     elif [[ "$raw_model" == *[Nn]emotron* ]]; then
         if [[ "$raw_model" == *[Aa]bliterated* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.5.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.0.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         elif [[ "$raw_model" == *[Mm]ax[Qq]*16* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB (30B-A3B Hybrid Mamba-2 · Standard ggml · RouteCrack 2.0 · CPU/Metal/CUDA)"
         elif [[ "$raw_model" == *[Vv][Qq]3* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.5.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.0.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         else
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64 (30B-A3B Hybrid Mamba-2 · 256K CPU)"
@@ -692,29 +692,29 @@ cmd_download_bin() {
     local flags=""
     [[ -r /proc/cpuinfo ]] && flags="$(grep -m1 -E '^flags' /proc/cpuinfo || true)"
     local isa_suffix="avx2"
-    local srv_sha256="d0d7f8bf19cfa390453d7cb5cee32653253d5792821c31d449e26c8cf5b617bb"
-    local cli_sha256="7f4b6817a32a9075bf6795f3efdf128e36db633d6a1f79e313c773ac9ee3eae2"
-    local bnc_sha256="6518d45a5624ec9b38caa0db497e9e210f0521c8d0845253a788fc234ce3666e"
-    local ppl_sha256="755ffc20e5d91da2a61f9dc6344142ee28c65fb758b7dc56b3cc4b4e1402722b"
-    local qnt_sha256="e3994c43e5d41201900d626acd0fe93f4e5e1758882558cd32cbdc5f3b2a5271"
+    local srv_sha256="f256049d066ce29b3c53faa1f2e7e8d23a23e47f3b8569bf70d4e5017a8976a2"
+    local cli_sha256="2e6079eeade289768d931451d0f4da8dd4ed2ce20ee33f37523382ac4e90276b"
+    local bnc_sha256="eefe54c4ddaace48b682ffcf77a1de562e2c2cc1a988f2722f62cceefdc1a231"
+    local ppl_sha256="fd7e5a7dd12f801a2bba6c14885466649be5258de1a7f47440f9e5c3a74bf55e"
+    local qnt_sha256="b0dc95562ee318252be3caf10251951487e30e333ecb35e00310ee08d708c724"
     if echo "$flags" | grep -q "avx512f" && echo "$flags" | grep -qE "avx512_?vbmi" && echo "$flags" | grep -qE "avx512_?vnni"; then
         isa_suffix="avx512"
-        srv_sha256="8abcc044f38e33936d3dccae843b34a5089b5dca4299feb730809dc2cc652799"
-        cli_sha256="bca3991a1acdecc85a4049ac467bda89bb869c08bbd43d8423d25cbd6478eca7"
-        bnc_sha256="dc07f931b07a37515c30d845a48ba33cf5becc4f150c58d70c54170c868b4ec6"
-        ppl_sha256="43cdf6204fbc13ab420ef4643fd6671108645fc30863bd4876ef3e114b5695c0"
-        qnt_sha256="193fc73dd5a92d0e21dfc1793179da1af068a8df78a38a749d676f4c82afbcee"
+        srv_sha256="1e480b114c832d6f53d97e971731c6edea6514a1ea40284392b9a4e428d7226d"
+        cli_sha256="2381cd62fe35be6ae8cae728543c982adafb15b96dd6583cdb5161d8411fea70"
+        bnc_sha256="98cd99375ee9af008c414c35090ec9ccabec0541e44c29840c7fedd1f572002c"
+        ppl_sha256="f204c9675f0915f7127d3079d0c677455eb4744ba9f16d3f0f9bedd87ab0c50b"
+        qnt_sha256="cfb06675e7acd2d48f819cbb849750132a46b5818cf4de8a8dcf2d3aaf079878"
     elif ! echo "$flags" | grep -q "avx2"; then
         echo -e "${YELLOW}[!] CPU lacks AVX2; run './modchip setup --source' to compile scalar/AVX1 fallback from source.${RESET}"
         exit 1
     fi
     local srv_asset="llama-server-modchip-linux-x86_64-${isa_suffix}"
     local cli_asset="llama-cli-modchip-linux-x86_64-${isa_suffix}"
-    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v3.5.0"
+    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v4.0.0"
     local fallback_url="https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF/resolve/main"
     local tools_msg="${srv_asset} & ${cli_asset}"
     [[ "$all_tools" == "1" ]] && tools_msg="${srv_asset}, ${cli_asset}, llama-bench, llama-perplexity & llama-quantize"
-    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA — downloading portable v3.5.0 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
+    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA — downloading portable v4.0.0 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
     if ! (curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${base_url}/${srv_asset}" \
         || curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${fallback_url}/${srv_asset}"); then
         echo -e "${YELLOW}[!] Failed to download ${srv_asset} from both GitHub Release and Hugging Face mirror.${RESET}" >&2
@@ -773,7 +773,7 @@ cmd_download_bin() {
             exit 1
         fi
     done
-    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v3.5.0 SHA-256 + --version OK)${RESET}"
+    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v4.0.0 SHA-256 + --version OK)${RESET}"
     if [[ "$all_tools" == "1" ]]; then
         echo -e "${GREEN}[✓] Companion tools ready in ${dest_dir}: llama-cli, llama-bench, llama-perplexity, llama-quantize${RESET}"
     else
@@ -782,7 +782,7 @@ cmd_download_bin() {
 }
 
 cmd_checksums() {
-    echo -e "${BOLD}Pinned llama-modchip v3.5.0 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
+    echo -e "${BOLD}Pinned llama-modchip v4.0.0 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
     echo "# 32 GB & 64 GB Tiers — Qwen3.8-Flash-Next-MaxQ"
     printf '%s  %s\n' "$QWEN38_64GB_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb)"
     printf '%s  %s\n' "$QWEN38_64GB_ABLIT_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb-ablit)"
@@ -807,19 +807,19 @@ cmd_checksums() {
     printf '%s  %s\n' "$UNLIMITED_SVG_Q8_SHA256" "Synchopate-Unlimited-SVG-Q8_0.gguf (3,125,988,704 B · unlimited-svg-q8 · Q8_0)"
     printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_F16_SHA256" "mmproj-Unlimited-SVG-F16.gguf (825,245,792 B · Vision Projector F16)"
     printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_BF16_SHA256" "mmproj-Unlimited-SVG-BF16.gguf (826,425,440 B · Vision Projector BF16)"
-    echo "# Portable llama-modchip v3.5.0 Linux x86_64 Binaries, Tarball & Patch (GLIBC <= 2.30)"
-    printf '%s  %s\n' "beb8052d9c1c1caa80923a5082da4ff106ecbb42d067d762239af0e1dee749a6" "patches/llama-modchip-v3.5.patch"
-    printf '%s  %s\n' "8abcc044f38e33936d3dccae843b34a5089b5dca4299feb730809dc2cc652799" "llama-server-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "d0d7f8bf19cfa390453d7cb5cee32653253d5792821c31d449e26c8cf5b617bb" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
-    printf '%s  %s\n' "bca3991a1acdecc85a4049ac467bda89bb869c08bbd43d8423d25cbd6478eca7" "llama-cli-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "7f4b6817a32a9075bf6795f3efdf128e36db633d6a1f79e313c773ac9ee3eae2" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
-    printf '%s  %s\n' "dc07f931b07a37515c30d845a48ba33cf5becc4f150c58d70c54170c868b4ec6" "llama-bench-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "6518d45a5624ec9b38caa0db497e9e210f0521c8d0845253a788fc234ce3666e" "llama-bench-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "43cdf6204fbc13ab420ef4643fd6671108645fc30863bd4876ef3e114b5695c0" "llama-perplexity-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "755ffc20e5d91da2a61f9dc6344142ee28c65fb758b7dc56b3cc4b4e1402722b" "llama-perplexity-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "193fc73dd5a92d0e21dfc1793179da1af068a8df78a38a749d676f4c82afbcee" "llama-quantize-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "e3994c43e5d41201900d626acd0fe93f4e5e1758882558cd32cbdc5f3b2a5271" "llama-quantize-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "435743f8ff12db04c77e0ccae09f2eefece116a78455933e6722e10d36079cb2" "llama-modchip-v3.5.0-linux-x86_64.tar.gz"
+    echo "# Portable llama-modchip v4.0.0 Linux x86_64 Binaries, Tarball & Patch (GLIBC <= 2.30)"
+    printf '%s  %s\n' "5528fa764895418da35c6fad924f6362f0ddf98e5d45bcbf8eea993eee11e3f5" "patches/llama-modchip-v4.0.patch"
+    printf '%s  %s\n' "1e480b114c832d6f53d97e971731c6edea6514a1ea40284392b9a4e428d7226d" "llama-server-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "f256049d066ce29b3c53faa1f2e7e8d23a23e47f3b8569bf70d4e5017a8976a2" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
+    printf '%s  %s\n' "2381cd62fe35be6ae8cae728543c982adafb15b96dd6583cdb5161d8411fea70" "llama-cli-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "2e6079eeade289768d931451d0f4da8dd4ed2ce20ee33f37523382ac4e90276b" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
+    printf '%s  %s\n' "98cd99375ee9af008c414c35090ec9ccabec0541e44c29840c7fedd1f572002c" "llama-bench-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "eefe54c4ddaace48b682ffcf77a1de562e2c2cc1a988f2722f62cceefdc1a231" "llama-bench-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "f204c9675f0915f7127d3079d0c677455eb4744ba9f16d3f0f9bedd87ab0c50b" "llama-perplexity-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "fd7e5a7dd12f801a2bba6c14885466649be5258de1a7f47440f9e5c3a74bf55e" "llama-perplexity-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "cfb06675e7acd2d48f819cbb849750132a46b5818cf4de8a8dcf2d3aaf079878" "llama-quantize-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "b0dc95562ee318252be3caf10251951487e30e333ecb35e00310ee08d708c724" "llama-quantize-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "dcc8c96709ea0d1d54a892c1e690973ded886b8348de52ab7fe81ab3286f7836" "llama-modchip-v4.0.0-linux-x86_64.tar.gz"
 }
 
 cmd_tui() {

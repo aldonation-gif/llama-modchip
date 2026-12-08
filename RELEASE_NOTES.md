@@ -1,6 +1,103 @@
-# Release Notes - llama-modchip (v3.5.0)
+# Release Notes - llama-modchip (v4.0.0)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## v4.0.0 - Physical DDR5 Weight-Elimination Engine (`--sparse-relu2`, Smart-L3 `B==1` NTA Default & Hardened `--sf1bit-lmhead`)
+
+> **Verified Pure-CPU Breakthroughs (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Swap = 0 B`):**
+> - **`Nemotron-24B REAP96` (Original untouched 14 GB GGUF, zero re-quantization):** `17.45` -> **`25.47 tok/s`** (**`+46.0%`**, real wall-clock **`-29.8%`**: `22.89s -> 16.08s`, live `B=1` 131K-vocab `PPL +0.715%`, `0` NaN).
+> - **`Nemotron-24B REAP96` (`Slim-V4`, Mamba2+Attn `IQ4_NL`, `Up/Down ShExp Q8_0` & `NVFP4 Exps` untouched):** `17.45` -> **`33.73 tok/s`** (**`+93.3% / 1.93×`**, `pp=200.7 tok/s` `+49.3%`, real wall-clock **`-45.2%`**: `22.89s -> 12.55s`, `16.32 GB` RSS, `0 B` swap).
+> - **`Qwen4-35B-A3B Q8-Smart` (`36 GB` + `10.8 GB` Engram, 8-arm A-B-A, `56/56 PASS`, `0.08%` drift):** **`25.95 tok/s`** weighted decode and **`33.77 tok/s`** agentic coding/JSON (`+17.1%` vs `N=3`, peaking at **`35.12 tok/s`** JSON) with `v4.0.0`'s Smart-L3 `B==1` NTA default protecting the `64.56 MB` `SF1Bit` sign table inside Zen 5's `64 MiB` L3.
+> - **`GLM-5.3-Flash 194B` (`71 GB`, `9.75 GB/tok`, `35/35 PASS`, `0 B` swap):** **`9.41 tok/s`** weighted decode and **`11.43 tok/s`** coding/JSON (**`+10.0%`**, **`-10.0s`** real wall-clock `236.8s -> 226.8s`), beating both `v3.5.0`'s old aggressive NTA (`230.3s`) and NTA-off (`230.0s`).
+> - **Raw Certified Benchmark JSON:** [`benchmarks/results/v400_ddr5_weight_elimination.json`](benchmarks/results/v400_ddr5_weight_elimination.json)
+
+### What's New in v4.0.0
+
+1. **Live 2-Stage 1-Bit `W_up` Screening + Fused `ReLU`/`ReLU^2` Kernel (`--sparse-relu2 full`, `src/modchip-sparse-up.h`)**
+   - Eliminates **67.8%** of MoE `ffn_up_exps` rows and **61.2%** of shared-expert `ffn_up_shexp` rows **before** fetching quantized `W_up` from DDR5 — with zero training, zero calibration, and zero re-quantization of `W_up`.
+   - **Stage 1 (overflow-proof AVX-512BW / AVX2 1-bit sign scan):** Builds a compact 1-bit sign bitmask + exact residual ratio (`rho_1 / a_1`, `336 B/row` vs `1,512 B` `NVFP4` or `2,856 B` `Q8_0`) once lazily on first decode, then scans rows at 32 weights/instruction (`_mm512_mask_add_epi16` flushed every 64 words via `_mm512_madd_epi16` -> mathematically overflow-proof for any hidden dimension `D`, plus AVX2 `vpshufb` and portable scalar fallbacks).
+   - **Stage 2 (exact native `vec_dot` + fused activation):** Runs stock `ggml_get_type_traits_cpu(type)->vec_dot` strictly on surviving rows with 2-row-ahead smart prefetch (`NTA` for `B==1`, `T0` for `B>=2`), applies exact `NVFP4`/`FP8` weight scales, and fuses `ReLU`/`ReLU^2` directly into `dst` (eliminating two intermediate graph nodes and DDR5 round-trips).
+   - **Verified Live `B=1` 131K-Vocab Fidelity (`806` decode positions, `0` NaN):** At default `alpha=1.0`, `W_up` screening alone achieves **`PPL 3.6250 (-0.382%` better than stock `3.6389`!)**, `Med_KLD = 0.001483`, `95.29%` Top-1 match; at `alpha=1.5`, `PPL 3.6409 (+0.057%)`, `Med_KLD = 0.001105`, `95.78%` Top-1 match. Automatically restricts itself to decode batches (`1 <= B <= 4`, configurable via `MODCHIP_SPARSE_UP_MAX_B`), leaving prefill GEMMs untouched.
+2. **Zero-RAM-Bloat Exact-Zero `W_down^T` Column-Major Sparse AXPY (`--sparse-relu2 down|full`, `src/modchip-sparse-down.h`)**
+   - Exploits exact literal zeros (`a == 0.0f`) after `ReLU` / `ReLU^2` (**90.95%** of routed MoE neurons and **85.81%** of shared-expert neurons on `Nemotron-24B`), converting row-major `W_down` into column-major `Q4_32` (default, `0.5625 B/wt` matching `NVFP4`), `Q8_64`, or lossless `FP16` (`MODCHIP_SPARSE_DOWN_FMT`) and streaming ONLY the ~9% non-zero columns via AVX-512 / AVX2 AXPY.
+   - **Zero RAM Bloat (`madvise(MADV_DONTNEED)`):** Immediately releases strictly interior 4 KB mmap pages of the original row-major `down_w` tensors after building the transposed index (**`6.00 GiB` freed on 24B**, leaving only `+0.58 GiB` net RSS overhead!). Includes explicit `CPU_REPACK` buffer guards (preventing interleaved-block corruption) and model-scoped `llama_model::~llama_model()` cleanup (zero leak, zero stale pointer reuse).
+3. **Smart L3 Non-Temporal Streaming Default (`--nt-stream-max-b 1`, `ggml/src/ggml-cpu/ggml-cpu.c`)**
+   - Tightens the default `LLAMA_NT_STREAM_MAX_B` threshold from `4`/`8` (`v3.5.0`) to **`1`** (`v4.0.0`).
+   - Non-temporal streaming (`_MM_HINT_NTA`) now fires strictly on single-token (`B == 1`) decode and MTP drafts — keeping Zen 5's `64 MiB` L3 cache clean for `SF1Bit` sign tables (`64.56 MB` Qwen4 / `79.92 MB` GLM-5.3), KV cache, and recurrent SSM/GDN states — while unlocking L2/L3 shared-weight reuse across `B >= 2` speculative verification batches.
+   - Proven on both `GLM-5.3-Flash 194B` (`226.8s` vs `230.3s` old NTA vs `230.0s` NTA-off) and `Qwen4-35B-A3B Q8-Smart` (`89.1s` vs `89.5s` NTA-off, `5p 21.67` vs `21.46`). Override anytime via `--nt-stream-max-b N` or `LLAMA_NT_STREAM_MAX_B=N`.
+4. **Hardened `SF1Bit` LM-Head Concurrency & OOM Safety (`ggml/src/ggml-cpu/sf1bit_lmhead.h`)**
+   - Replaces in-place `thr_cands` and `src1_q` reallocations with atomic allocate-first swap (preserving prior buffers & capacities intact on OOM instead of leaving null pointers under `ready == 1`), and adds an explicit `src1->nb[0] == sizeof(float)` contiguity guard.
+5. **First-Class CLI Flags (`common/arg.cpp`)**
+   - `--sparse-relu2 off|down|full` (env `MODCHIP_SPARSE_RELU2`): default `off` (`0 B` RAM, zero overhead on non-ReLU models like Qwen4/GLM-5.3); `down` enables zero-RAM-bloat `W_down^T` sparse AXPY; `full` enables both 1-bit `W_up` screening and `W_down^T` sparse AXPY.
+   - `--nt-stream-max-b N` (env `LLAMA_NT_STREAM_MAX_B`, default `1`): controls the Smart-L3 non-temporal weight streaming batch ceiling.
+
+### Verified Benchmarks (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Swap = 0 B`)
+
+#### A. `Nemotron-24B REAP96` (`ReLU^2` MoE) — Live Speed, Real Wall-Clock & Exact `B=1` 131K-Vocab KLD
+
+| Configuration | Model | `tg tok/s` (`Δ`) | `pp tok/s` | Fixed Wall (`Δ`) | RSS | Live `B=1` PPL (`Δ`) | `Med_KLD` (`Top-1`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `O1_ORIG_STOCK` | Orig 14 GB | `17.45` (`+0.0%`) | `134.4` | `22.89s` (`+0.0%`) | `14.26 GB` | `3.6389` (`+0.000%`) | `0.000000` (`100.0%`) |
+| `O2_ORIG_DOWN_Q4` (`--sparse-relu2 down`) | Orig 14 GB | `20.76` (`+19.0%`) | `180.4` | `18.80s` (`-17.9%`) | `14.84 GB` | `3.6667` (`+0.765%`) | `0.003431` (`93.30%`) |
+| `O3_ORIG_UP_DOWN_10` (`--sparse-relu2 full`) | Orig 14 GB | `22.37` (`+28.2%`) | `180.6` | `17.70s` (`-22.7%`) | `16.22 GB` | `3.6649` (`+0.715%`) | `0.003756` (`93.18%`) |
+| **`O4_ORIG_V400_A10`** (`full + --sf1bit-lmhead both`) | **Orig 14 GB (zero requant!)** | **`25.47` (`+46.0%`)** | **`174.2`** | **`16.08s` (`-29.8%`)** | **`16.28 GB`** | **`3.6649` (`+0.715%`)** | **`0.003756` (`93.18%`)** |
+| `O5_ORIG_V400_A15` (`full alpha=1.5 + sf1bit`) | Orig 14 GB | `24.62` (`+41.1%`) | `177.6` | `16.45s` (`-28.1%`) | `16.24 GB` | `3.6409*` (`+0.057%` up) | `0.001105*` (`95.78%` up) |
+| `S1_SLIM_STOCK` | Slim-V4 (`Mamba2+Attn IQ4_NL`) | `20.75` (`+18.9%`) | `136.8` | `19.91s` (`-13.0%`) | `14.32 GB` | - | - |
+| `S2_SLIM_DOWN_SF1` (`down + sf1bit`) | Slim-V4 | `30.27` (`+73.5%`) | `202.3` | `13.60s` (`-40.6%`) | `14.88 GB` | - | - |
+| **`S3_SLIM_V400_A10`** (`full + sf1bit`) | **Slim-V4 + Full v4.0** | **`33.73` (`+93.3% / 1.93×`)** | **`200.7`** | **`12.55s` (`-45.2%`)** | **`16.32 GB`** | **`3.6885` (`+1.363%`)** | **`0.004974` (`92.06%`)** |
+
+#### B. `Qwen4-35B-A3B Q8-Smart` (`36 GB` + `10.8 GB` Engram, `56/56 PASS`, `0.08%` A-B-A Drift) & `GLM-5.3-Flash 194B` (`35/35 PASS`)
+
+| Model & Arm | `N_max` | NTA Policy | `5p` General | `2w` Coding/JSON | Weighted `TG` | Real Total Wall | Pass / Swap |
+|---|---:|---|---:|---:|---:|---:|---|
+| `Qwen4 Q8-Smart` (`Q0/Q7` A-B-A anchor) | `3` | `v4.0` Smart-L3 (`B==1`) | `22.59 t/s` | `28.84 t/s` | `25.21 t/s` | `88.95s` | `14/14`, `0 B` |
+| `Qwen4 Q8-Smart` (`Q2` balanced) | `5` | `v4.0` Smart-L3 (`B==1`) | `21.71 t/s` | `31.62 t/s` (`+9.6%`) | `25.54 t/s` | **`88.1s`** | `7/7`, `0 B` |
+| **`Qwen4 Q8-Smart`** (`Q4` coding peak) | **`8`** | **`v4.0` Smart-L3 (`B==1`)** | `21.67 t/s` | **`33.77 t/s` (`+17.1%`)** | **`25.95 t/s`** | `89.1s` (`35.12` JSON) | **`7/7`, `0 B`** |
+| `Qwen4 Q8-Smart` (`Q6` NTA disabled) | `8` | NTA off (`0`) | `21.46 t/s` | `33.84 t/s` | `25.84 t/s` | `89.5s` | `7/7`, `0 B` |
+| `GLM-5.3 194B` (`A1/A2` `v3.5` baseline) | `5` | `v3.5` old (`MAX_B=4/8`) | `8.45 t/s` | `10.39 t/s` | `9.22 t/s` | `236.8s` | `14/14`, `0 B` |
+| `GLM-5.3 194B` (`B1` old NTA) | `8` | `v3.5` old (`MAX_B=4/8`) | `8.02 t/s` | `11.33 t/s` | `9.33 t/s` | `230.3s` (`-6.5s`) | `7/7`, `0 B` |
+| `GLM-5.3 194B` (`B3` NTA off) | `8` | NTA off (`0`) | `7.97 t/s` | `11.36 t/s` | `9.31 t/s` | `230.0s` (`-6.8s`) | `7/7`, `0 B` |
+| **`GLM-5.3 194B`** (`B2` **`v4.0` default!**) | **`8`** | **`v4.0` Smart-L3 (`B==1`)** | **`8.26 t/s`** | **`11.43 t/s` (`+10.0%`)** | **`9.41 t/s`** | **`226.8s` (`-10.0s`!)** | **`7/7`, `0 B`** |
+
+### Quick Start (`v4.0.0` Physical DDR5 Elimination + `SF1Bit` + `RouteCrack 2.0`)
+
+```bash
+# ReLU^2 MoE (e.g. Nemotron-24B/30B — +46% on untouched GGUF, +93% on Slim-V4):
+MODCHIP_PIN_CORES=1 ./llama-server-modchip-linux-x86_64-avx512 \
+  -m nemotron-24b-reap96.gguf -c 16384 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  --sparse-relu2 full --sf1bit-lmhead both --jinja
+
+# Qwen4-35B-A3B Monza RS v3 Q8-Smart (Smart-L3 B==1 NTA is ON by default in v4.0.0!):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m Synchopate-Qwen4-35B-A3B-Monza-RS-v3-Q8-Smart-NoEngram.gguf \
+  --ple Qwen4-35B-A3B-engram-MXFP4.gguf \
+  -c 65536 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 \
+  --spec-type routecrack2 --spec-draft-n-max 5 --sf1bit-lmhead both --jinja
+
+# GLM-5.3-Flash 194B (Smart-L3 B==1 NTA default -> 9.41 wTG / 11.43 coding t/s, -10.0s wall-clock):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m GLM-5.3-Flash-Monza-RS.gguf -c 32768 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 \
+  --spec-type routecrack2 --spec-draft-n-max 8 --sf1bit-lmhead both --jinja
+```
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.0.0 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `4942/4942` `test-backend-ops` PASS):
+- 5528fa764895418da35c6fad924f6362f0ddf98e5d45bcbf8eea993eee11e3f5  llama-modchip-v4.0.patch
+- 1e480b114c832d6f53d97e971731c6edea6514a1ea40284392b9a4e428d7226d  llama-server-modchip-linux-x86_64-avx512
+- f256049d066ce29b3c53faa1f2e7e8d23a23e47f3b8569bf70d4e5017a8976a2  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 2381cd62fe35be6ae8cae728543c982adafb15b96dd6583cdb5161d8411fea70  llama-cli-modchip-linux-x86_64-avx512
+- 2e6079eeade289768d931451d0f4da8dd4ed2ce20ee33f37523382ac4e90276b  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 98cd99375ee9af008c414c35090ec9ccabec0541e44c29840c7fedd1f572002c  llama-bench-modchip-linux-x86_64-avx512
+- eefe54c4ddaace48b682ffcf77a1de562e2c2cc1a988f2722f62cceefdc1a231  llama-bench-modchip-linux-x86_64-avx2
+- f204c9675f0915f7127d3079d0c677455eb4744ba9f16d3f0f9bedd87ab0c50b  llama-perplexity-modchip-linux-x86_64-avx512
+- fd7e5a7dd12f801a2bba6c14885466649be5258de1a7f47440f9e5c3a74bf55e  llama-perplexity-modchip-linux-x86_64-avx2
+- cfb06675e7acd2d48f819cbb849750132a46b5818cf4de8a8dcf2d3aaf079878  llama-quantize-modchip-linux-x86_64-avx512
+- b0dc95562ee318252be3caf10251951487e30e333ecb35e00310ee08d708c724  llama-quantize-modchip-linux-x86_64-avx2
+- dcc8c96709ea0d1d54a892c1e690973ded886b8348de52ab7fe81ab3286f7836  llama-modchip-v4.0.0-linux-x86_64.tar.gz
 
 ---
 
