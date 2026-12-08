@@ -1035,9 +1035,7 @@ void llama_dsv4_comp_state::clear(llama_seq_id seq_id, bool data) {
         return;
     }
 
-    for (auto & [_, buf] : ctxs_bufs) {
-        ggml_backend_buffer_clear(buf.get(), 0);
-    }
+    ctxs_bufs.clear_data();
 }
 
 void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {

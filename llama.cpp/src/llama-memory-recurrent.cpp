@@ -191,9 +191,7 @@ void llama_memory_recurrent::clear(bool data) {
     used = 0;
 
     if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
-        }
+        ctxs_bufs.clear_data();
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);

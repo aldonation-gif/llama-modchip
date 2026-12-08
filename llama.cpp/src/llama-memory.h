@@ -31,6 +31,22 @@ struct llama_memory_params {
     bool no_alloc;
 };
 
+// MODCHIP_KV_LAZY: CPU memory taken directly from the OS (VirtualAlloc / anonymous mmap)
+// its pages read as zero and use no RAM until written, so a large context only costs RAM for the cells in use
+struct llama_memory_lazy_region {
+    explicit llama_memory_lazy_region(size_t size);
+    ~llama_memory_lazy_region();
+
+    llama_memory_lazy_region(const llama_memory_lazy_region &) = delete;
+    llama_memory_lazy_region & operator=(const llama_memory_lazy_region &) = delete;
+
+    // give the pages back to the OS: they read as zero again and use no RAM until written
+    void zero();
+
+    void * ptr = nullptr; // nullptr if the allocation failed
+    size_t size;
+};
+
 // the tensor contexts and backend buffers of a memory instance
 // with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured
 struct llama_memory_bufs {
@@ -39,6 +55,9 @@ struct llama_memory_bufs {
     // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+
+    // set the data of all buffers to zero (lazy buffers release their pages instead of a memset)
+    void clear_data();
 
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
@@ -52,6 +71,10 @@ struct llama_memory_bufs {
     auto end()         { return bufs.end();   }
     auto begin() const { return bufs.begin(); }
     auto end()   const { return bufs.end();   }
+
+    // OS memory of the lazy buffers in bufs
+    // declared before bufs, so that it is released after the buffers that point into it
+    std::vector<std::pair<ggml_backend_buffer_t, std::unique_ptr<llama_memory_lazy_region>>> lazy;
 
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
