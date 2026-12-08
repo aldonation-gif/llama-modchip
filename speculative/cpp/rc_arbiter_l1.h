@@ -127,6 +127,33 @@ static constexpr RC2L1ArbiterWeights kRC2HeavyMoEDraftlessArbiter = {
     /* .target_batch_cost = */ { 1.000000f, 1.395000f, 1.785000f, 2.170000f, 2.550000f, 2.925000f }
 };
 
+// Profile 4: Stockfish 1-Bit LM-Head Accelerated Light-MoE MTP (`Qwen4-35B-A3B` <= 60B params)
+// With SF1BIT cutting MTP LM-head latency by 3.3x (~2.5 ms/step) and dense/DeltaNet layers
+// amortizing verify batches up to d=7, the optimal horizon extends smoothly from 3 to 8 tokens.
+static constexpr RC2L1ArbiterWeights kRC2SF1BitLightMoEArbiter = {
+    /* .w1_col = */ {
+        { 1.334935f, 0.350000f, 0.850000f, 0.450000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, -0.250000f, 0.000000f, 0.000000f, 0.500000f, -0.950000f, -2.400000f },
+        { 0.250000f, 1.350000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.900000f, -2.200000f, 2.084636f, 1.550000f, 0.950000f, 1.850000f, -0.850000f, 0.000000f, -0.300000f, 0.000000f, 1.450000f, 0.500000f, -1.600000f, -2.800000f },
+        { 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.300000f, 0.350000f, 1.350000f, 0.300000f, -0.900000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.650000f, 0.000000f, -0.800000f, 0.000000f, 0.200000f, 0.000000f, 0.550000f, 0.350000f, 0.000000f, 0.000000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.850000f, -1.500000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, -0.800000f, 1.400000f, 0.000000f, 0.650000f, 0.000000f, 0.400000f, -1.200000f, -2.200000f },
+        { 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.950000f, -2.200000f, 0.450000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.000000f, 0.800000f, -0.100000f, -0.150000f, 0.000000f, 0.000000f, 0.650000f, 0.000000f, 0.000000f, 0.000000f, 0.750000f, 0.000000f, 0.000000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 1.350000f, -1.450000f, 0.000000f },
+        { 0.000000f, 0.000000f, 0.650000f, 0.000000f, 0.000000f, 0.000000f, 0.250000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.950000f, 0.350000f, 0.000000f, 0.000000f, -0.900000f }
+    },
+    /* .b1 = */ { -0.334935f, -0.180000f, -0.950000f, -0.420000f, -1.084636f, -1.020000f, -0.820000f, -0.880000f, -0.220000f, -0.620000f, -0.080000f, -0.850000f, -0.880000f, -1.100000f, 1.050000f, 0.920000f },
+    /* .w2 = */ { 1.830700f, 1.432600f, 0.911800f, -0.994800f, 3.147800f, 1.723600f, 1.213700f, 1.416600f, -0.666500f, 1.682000f, -3.600000f, 1.422600f, 1.928000f, 0.850000f, -1.621600f, -4.090400f },
+    /* .b2 = */ -0.733500f,
+    /* .cost_conservatism = */ 1.02000f,
+    /* .mtp_pass_cost     = */ 0.05500f,
+    /* .rollback_cost     = */ 0.01500f,
+    /* .fastpath_q0_min   = */ 0.89500f,
+    /* .stem_probe_q0_min = */ 0.62000f,
+    /* .target_batch_cost = */ { 1.000000f, 1.135000f, 1.270000f, 1.405000f, 1.540000f, 1.675000f }
+};
+
 static_assert(sizeof(RC2L1ArbiterWeights) == 832, "RouteCrack 2.0 L1 Micro-Arbiter must be 832 B (13 cache lines)");
 
 namespace rc2_l1 {
@@ -264,9 +291,12 @@ static inline float expected_cycle_cost(
     int n_mtp_passes,
     float p_all_accepted,
     const RC2L1ArbiterWeights & w = kRC2DefaultArbiter) noexcept {
-    const int kc = k < 0 ? 0 : (k > 5 ? 5 : k);
+    const int kc = k < 0 ? 0 : (k > 8 ? 8 : k);
+    const float batch_cost = (kc <= 5)
+        ? w.target_batch_cost[kc]
+        : (w.target_batch_cost[5] + (float)(kc - 5) * (w.target_batch_cost[5] - w.target_batch_cost[4]));
     const float rb = (kc > 0) ? w.rollback_cost * (1.0f - p_all_accepted) : 0.0f;
-    return (float)n_mtp_passes * w.mtp_pass_cost + w.target_batch_cost[kc] + rb;
+    return (float)n_mtp_passes * w.mtp_pass_cost + batch_cost + rb;
 }
 
 static inline bool should_append_token(
@@ -278,7 +308,7 @@ static inline bool should_append_token(
     int new_mtp_passes,
     const RC2L1ArbiterWeights & w = kRC2DefaultArbiter) noexcept {
 
-    if (d < 0 || d >= 5) return false;
+    if (d < 0 || d >= 8) return false;
     const float prev_cost = expected_cycle_cost(d, prev_mtp_passes, io_p_surv, w);
     const float next_surv = io_p_surv * q_d;
     const float next_tok  = io_e_tok + next_surv;

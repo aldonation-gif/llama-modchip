@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "model_label": "Qwen4-35B-A3B (MaxQ-16GB-AllInOne & Q8-Smart) + GLM-5.3-Flash Monza RS (194.2B)",
+  "model_path": "Synchopate/Qwen4-35B-A3B-MaxQ-GGUF + Synchopate/GLM-5.3-Flash-Monza-RS-GGUF",
+  "engine": "llama-modchip v3.5.0 (llama.cpp @ 017c3a785 / b12981, commit 58ad551)",
+  "hardware": "Single-tenant pure CPU, AMD Ryzen 9 9955HX (16c/32t Zen 5 AVX-512 & AVX2 builds), 0 GPU",
+  "configs": {
+    "qwen4_maxq16_avx512_3probe": {
+      "nospec_off_tg_tok_per_s": 19.89,
+      "nospec_both_tg_tok_per_s": 22.16,
+      "nospec_speedup_pct": 11.4,
+      "nospec_bit_exact_probes": "3/3",
+      "v34_rc2_off_tg_tok_per_s": 29.54,
+      "v34_rc2_off_ms_per_draft": 9.95,
+      "v35_rc2_mtp_n5_tg_tok_per_s": 40.20,
+      "v35_rc2_mtp_n5_ms_per_draft": 1.71,
+      "v35_rc2_both_n5_tg_tok_per_s": 44.02,
+      "v35_rc2_both_n5_py_tok_per_s": 52.40,
+      "v35_rc2_both_n5_ms_per_draft": 1.68,
+      "v35_rc2_both_speedup_vs_v34_pct": 49.0,
+      "v35_rc2_mtp_vs_both_bit_exact": "3/3",
+      "sf1bit_index_mb": 64.56,
+      "sf1bit_build_ms": 26.6
+    },
+    "qwen4_maxq16_avx512_5probe_sealkv_k4v2": {
+      "v35_rc2_both_n5_tg_tok_per_s": 46.74,
+      "v35_rc2_both_n5_lru_tok_per_s": 52.61,
+      "v35_rc2_both_n5_math_tok_per_s": 49.05,
+      "v35_rc2_both_n5_json_tok_per_s": 48.22,
+      "quality_pass": "5/5"
+    },
+    "qwen4_maxq16_avx2_3probe": {
+      "rc2_off_n5_tg_tok_per_s": 31.85,
+      "rc2_off_n5_ms_per_draft": 7.27,
+      "rc2_mtp_n5_tg_tok_per_s": 36.39,
+      "rc2_mtp_n5_ms_per_draft": 2.39,
+      "rc2_both_n5_tg_tok_per_s": 38.01,
+      "rc2_both_n5_ms_per_draft": 2.37,
+      "rc2_both_speedup_pct": 19.3,
+      "rc2_mtp_vs_both_bit_exact": "3/3",
+      "avx2_sf1bit_zmm_instructions": 0
+    },
+    "qwen4_q8smart_5probe_sealkv_k4v2": {
+      "v34_rc2_off_n3_tg_tok_per_s": 19.04,
+      "v34_rc2_off_n3_ms_per_draft": 10.38,
+      "v35_rc2_mtp_n5_tg_tok_per_s": 20.32,
+      "v35_rc2_mtp_n5_ms_per_draft": 2.29,
+      "v35_rc2_both_n5_tg_tok_per_s": 22.40,
+      "v35_rc2_both_n3_tg_tok_per_s": 23.29,
+      "v35_rc2_both_n3_py_tok_per_s": 24.22,
+      "v35_rc2_both_n3_ms_per_draft": 2.72,
+      "v35_rc2_both_n3_speedup_vs_v34_pct": 22.3,
+      "v35_rc2_mtp_vs_both_bit_exact": "5/5",
+      "quality_pass": "5/5"
+    },
+    "glm53_monza_rs_194b_3probe": {
+      "v34_rc2_off_tg_tok_per_s": 6.83,
+      "v34_rc2_off_ms_per_draft": 14.74,
+      "v35_rc2_mtp_tg_tok_per_s": 7.69,
+      "v35_rc2_mtp_ms_per_draft": 5.46,
+      "v35_rc2_both_tg_tok_per_s": 8.07,
+      "v35_rc2_both_ms_per_draft": 5.42,
+      "v35_rc2_both_speedup_vs_v34_pct": 18.2,
+      "v35_all_three_bit_exact": "3/3",
+      "sf1bit_index_mb": 79.92,
+      "swap_bytes": 0
+    },
+    "glm53_monza_rs_194b_5probe_warm_abba": {
+      "v34_rc2_off_tg_tok_per_s": 7.52,
+      "v34_rc2_off_ms_per_draft": 15.65,
+      "v35_rc2_both_a1_tg_tok_per_s": 8.15,
+      "v35_rc2_both_a2_tg_tok_per_s": 7.90,
+      "v35_rc2_both_mean_tg_tok_per_s": 8.03,
+      "v35_rc2_both_a1_ms_per_draft": 5.47,
+      "quality_pass": "5/5",
+      "swap_bytes": 0
+    },
+    "verification": {
+      "simd_parity_trials_passed": 1600,
+      "simd_parity_trials_total": 1600,
+      "simd_backends_bit_exact": ["scalar", "avx2", "avx512bw"]
+    }
+  }
+}
