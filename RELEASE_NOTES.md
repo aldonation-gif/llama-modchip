@@ -1,6 +1,45 @@
-# Release Notes - llama-modchip (v4.0.1)
+# Release Notes - llama-modchip (v4.1.0)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## v4.1.0 - L3-Resident `SF1Bit-OCB` (`M=1024`), Page-Cache Release, Fused `KDA` Replay, Opt-In Zero-Disk FFN Slimming (`MODCHIP_SLIM_TRUNK=1|2`) & EvoESAP Per-Layer `expert_count`
+
+> **Verified Pure-CPU Breakthroughs (`Ryzen 9 9955HX`, 16C Zen 5, `2x32 MiB` CCD L3, 74 GiB RAM, 0 GPU, `Swap = 0 B`, `GLM-5.3-Flash 194.2B` 70.38 GiB, [`JSON`](benchmarks/results/v410_l3_ocb_slim_trunk.json)):**
+> - **Pure Default Engine (`MODCHIP_SLIM_TRUNK=0`, zero weight changes, 6-arm A-B-A, `42/42 PASS`):** `5p` mixed reasoning/coding jumps from `8.21` to **`9.01 tok/s`** (**`+9.8%`**), weighted decode (`wTG`) climbs from `9.41` to **`9.88 tok/s`** (`+5.0%`), wall-clock drops `226.47s -> 219.80s` (`-6.67s`), and major disk page faults drop **`76,470 -> 23,815` (`-68.9%`)**.
+> - **Opt-In Speed Mode (`MODCHIP_SLIM_TRUNK=1`: on-load FFN `IQ4_NL` + `indexer.*` `Q8_0`, `-832 MB/tok`, `0 B` extra disk, `7/7 PASS`):** **`12.09 tok/s`** coding/JSON (`12.61` W2 JSON, `+8.6%`), **`9.96 wTG`**, and **`208.06 s`** total wall-clock (**`-9.1%` / `-20.80 s`** vs `v4.0.1`'s `228.86 s`).
+> - **Opt-In Ultra-Safe `Q5_K` Mode (`MODCHIP_SLIM_TRUNK=2`: on-load FFN `Q5_K`, `-566 MB/tok`, `0 B` extra disk, `7/7 PASS`):** **`9.98 wTG`** (`+6.3%`), **`12.83 tok/s`** W2 JSON (**`+10.5%`**), and **`77.6%`** `RouteCrack 2.0` MTP acceptance (beating `v4.0.1`'s `77.3%`).
+> - **Hostile Pre-Release Systems Audit (`GO`):** Fixed Windows MSVC C11 `<stdatomic.h>` & ARM64 prefetch portability, `SF1Bit-OCB` `int16_t` wide-`M` overflow guard, balanced thread-range tile partitioning, OOM cleanup & `NaN` score filtering, `MODCHIP_SLIM_TRUNK` RAII thread join & `CPU_REPACK`/GPU-offload isolation, and per-layer `n_expert_used(il)` semantics (`162/162` `test-llama-archs`, `5040/5040` `test-backend-ops` incl. `98/98` `GATED_DELTA_NET`, `ASan+UBSan` multi-ISA bit-exact parity).
+
+### What's New in v4.1.0
+
+1. **L3-Resident Outlier-Channel Bitplane `SF1Bit-OCB` (`M=1024`, `ggml/src/ggml-cpu/sf1bit_lmhead.h`):**
+   - Automatically activates when full 1-bit vocab bitmasks exceed `64 MiB` (`D >= 3072`, e.g. `GLM-5.3` `75.6 MiB` or `DeepSeek-V4` `139 MiB`; override via `MODCHIP_SF1BIT_OCB_M`). Transposes sign bits to channel-major layout and dynamically screens only the top-`1024` channels of `|h|` per token, cutting active working set **`4x` to `18.9 MiB` (`9.5 MiB/CCD`)** so it stays `100%` L3-resident (`0.432 ms` vs `2.259 ms` = `5.2x` faster Stage 1, `100.0%` Top-1/Top-5, `99.28%` retained probability mass vs `99.21%` legacy full-4096 `K=256`).
+   - Verified bit-exact across `AVX-512BW`, `AVX2`, and `Scalar` under `ASan+UBSan` (`HASH_B1=2d8fb1c54f4e4295 HASH_B5=062cce5398e79790`), with exact balanced range partitioning across threads, overflow-proof adaptive `int16_t` scaling, OOM slot cleanup, and `NaN` score filtering.
+2. **Linux Repack/Copy Page-Cache Release (`MODCHIP_REPACK_RELEASE_MMAP=1` default, `src/llama-model-loader.cpp`) & `MAP_SHARED` `'s'` Guard (`src/modchip-sparse-down.h`):**
+   - Calls `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` on dead pre-copy file-backed mmap pages (`>= 64 KiB`, skipped under `--no-mmap`, `--check-tensors`, and `--mlock`) so tight-RAM hosts do not evict cold mmap MoE experts — slashing `MAJFLT` by **`-68.9%`** (`76,470 -> 23,815`) on 70.38 GiB `GLM-5.3` in 74 GiB RAM. Set `MODCHIP_REPACK_RELEASE_MMAP=0` to keep pages warm in OS page cache for multi-instance hosts.
+3. **Fused AVX-512 `S_v=128` `src_pk` KDA Replay (`ggml/src/ggml-cpu/ops.cpp`):**
+   - Fuses recurrent KDA state decay, key-dot, delta update, and outer-product replay into a single 8-`zmm` pass for `head_size=128` (`98/98` `test-backend-ops -b CPU -o GATED_DELTA_NET` PASS).
+4. **Opt-In Zero-Disk On-Load FFN Trunk Slimming (`MODCHIP_SLIM_TRUNK=0|1|2`, default `0`, `src/llama-model-loader.cpp`):**
+   - Opt-in lossy on-load re-quantization strictly limited to host/CPU-repacked `blk.0..n_layer-1` shared experts (`ffn_*_shexp`) and MoE leading dense `L0-2` FFN weights (`mode=1`: `IQ4_NL` + `indexer.*` `Q8_0`; `mode=2`: `Q5_K`), strictly protecting `hc_*`, `ssm_*`, `attn_k_b/v_b`, `blk >= n_layer()` MTP, `token_embd`, `output.weight`, reshaped tensors, and all GPU-offloaded (`-ngl` / `-ot`) buffers.
+5. **Per-Layer `expert_count` Array Support for EvoESAP Non-Uniform MoE (`src/llama-hparams.{h,cpp}`, `src/llama-model.cpp`, `src/models/glm5-next.cpp`, `src/llama-model-saver.cpp`):**
+   - Supports optional GGUF `UINT32` array metadata for `*.expert_count` alongside full scalar backward compatibility, enabling EvoESAP non-uniform per-layer expert allocation in `glm5-next` (note: `--moe-random-routing` debug flag only randomizes layers matching `n_expert_max`).
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.1.0 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `5040/5040` `test-backend-ops` PASS):
+- 8a2850eb35f2bf5204d6fcf45929f4d489d52bfac35fed33234c16add2ff8e18  llama-modchip-v4.1.0.patch
+- 71e9a5fc868811feead5796a2385afed39d3f50485bbae258299f8e9dd8ca889  llama-server-modchip-linux-x86_64-avx512
+- 1fc7be19459d23e164ac3aa2f7b130d3230e75f462a5454ef21ccf9ee95e06ce  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 6f2be6cf97a70c59534d897f3a12f921f788af401ca67c3dde234b75fc2d1fd1  llama-cli-modchip-linux-x86_64-avx512
+- 96e377f49c2ce496dd072c2df23a8bec9799e16d0f1562f728a7f15928c8e237  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 4997f06245729851bbd2a3617dd943bd9616587adca853bf0e2a27cf972950af  llama-bench-modchip-linux-x86_64-avx512
+- 31fbc81a72a1820aad6fecd0b5e7cc0ffceb788ba443f11e5f151eba9419e40e  llama-bench-modchip-linux-x86_64-avx2
+- 0afafc35cb132eea0ca2a39770da97e9687ae135fc77d2afa101a486c8930970  llama-perplexity-modchip-linux-x86_64-avx512
+- 610579807fa0d0f4f46830bcb620a32ced3cf0d015cfaf09e7344104e274e099  llama-perplexity-modchip-linux-x86_64-avx2
+- c02e8cbdc9717abf9f7a8c0f7f12d582bb915bd26d80ce9c6121df0f22afe908  llama-quantize-modchip-linux-x86_64-avx512
+- d036405744354e541efa344ba682605043e205393399b9ff638e8bea64705833  llama-quantize-modchip-linux-x86_64-avx2
+- 514d7ae7e485c891b3298730aac9e3a9b2e43e094f75ea6293f325f7da78a216  llama-modchip-v4.1.0-linux-x86_64.tar.gz
 
 ---
 
