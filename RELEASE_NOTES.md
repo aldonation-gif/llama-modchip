@@ -1,6 +1,40 @@
-# Release Notes - llama-modchip (v4.0.0)
+# Release Notes - llama-modchip (v4.0.1)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## v4.0.1 - Adversarial Audit Safety & Portability Hotfix (`nth > 42` Alignment, `--no-mmap` Guard, Windows MSVC/MinGW & `GGML_BACKEND_DL`)
+
+> **Recommended drop-in upgrade over `v4.0.0`:** Fixes four edge-case hazards uncovered by our post-release adversarial code audit of `v4.0.0` (zero performance change on 16-core Linux mmap workstations; eliminates silent corruption on >42-thread EPYC/Threadripper CPUs and `--no-mmap` fallback paths, plus fixes Windows MSVC/MinGW source builds and dynamic-backend `GGML_BACKEND_DL=ON` linkage).
+
+### What's Fixed in v4.0.1
+
+1. **High-Thread-Count Tile Alignment Fix (`src/modchip-sparse-down.h`):**
+   - Previously, `sparse_down_op` and `sparse_dense_down_op` dropped the per-thread column tile from `64` to `16` whenever `nth > ceil(n_embd / 64)` (e.g. 64–128 core EPYC / Threadripper CPUs or small hidden sizes). Because `Q4_32` and `Q8_64` SIMD loops assume 64-element scale/nibble alignment (`c0 % 64 == 0`), a `16`-element slice start could misalign scale indices and nibble offsets.
+   - `v4.0.1` enforces `tile = 64` unconditionally, verified `0.0` max abs error (`max_err = 0.0`) across `nth ∈ {1, 2, 15, 16, 43, 64, 128}` on both `AVX2` and `AVX-512` with `ASan+UBSan` across `q4_32`, `q8_64`, and `fp16` (`n_embd = 2688` and non-64-multiple `n_embd = 300`).
+2. **Strict File-Backed Read-Only `mmap` Guard Before `madvise(MADV_DONTNEED)` (`src/modchip-sparse-down.h`):**
+   - On Linux, `madvise(MADV_DONTNEED)` safely drops clean page-cache pages on file-backed `MAP_PRIVATE` mappings, but **zeroes** anonymous memory (e.g. `--no-mmap`). If a later fallback (such as a LoRA hot-swap) read original `down_w` under `--no-mmap`, zeroed pages could silently corrupt outputs.
+   - `v4.0.1` verifies via `/proc/self/maps` that `[p0, p1)` lies strictly inside a read-only private file-backed mapping (`r--p`, `inode > 0`, path starting with `/`) before issuing `MADV_DONTNEED`; anonymous heap and `MAP_ANONYMOUS` buffers are never touched (`0 B` released, verified under `ASan+UBSan`).
+3. **Windows MSVC / MinGW Portability & `GGML_TYPE_F32` `W_down` Support (`src/modchip-sparse-down.h`, `src/modchip-sparse-up.h`):**
+   - Replaces raw `posix_memalign` / `std::free` in `modchip-sparse-down.h` with portable `_aligned_malloc` / `_aligned_free` on `_WIN32` (`posix_memalign` / `std::free` on POSIX), replaces GCC-only `__restrict__` with `GGML_RESTRICT` across both headers for MSVC compatibility, and adds direct `GGML_TYPE_F32` row copy support in `modchip-sparse-down.h`.
+4. **`GGML_BACKEND_DL=ON` Dynamic Linkage & Block-Size Divisibility Guard (`src/modchip-sparse-up.h`):**
+   - Uses `dlsym(RTLD_DEFAULT, "ggml_get_type_traits_cpu")` (`GetProcAddress` on Windows) when `GGML_BACKEND_DL` is defined so shared/dynamic-backend builds link cleanly, enforces explicit `(D % ggml_blck_size(type)) == 0 && (D % ggml_blck_size(vec_dot_type)) == 0` checks (safe for `Q8_K` / K-quants), and clarifies stderr telemetry (`kept | screened`) to reflect residual-calibrated statistical screening honestly.
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.0.1 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `4942/4942` `test-backend-ops` PASS):
+- 6379a3324382d40f6753ee3da216234c2cb5d4e5241392dbeff50f93d2829fa0  llama-modchip-v4.0.1.patch
+- 32191f113b2f875d46e4088c43563194e40fe75822a3f26b7f4b5c7c217568b6  llama-server-modchip-linux-x86_64-avx512
+- b75e6202ab1395d9acb99f71e51bf8840fa6c63409dea17c692ff399d7b86f8f  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- f4b2f5feba4ca80b9d3fd45949d90c0e51d5a53eb189ca8b029c44e36a1f3968  llama-cli-modchip-linux-x86_64-avx512
+- ec9a5d34fe0e9308a1e6c2d748360a848e21bf0d00286058c5ded031d22e49bf  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- ad63287f5bb781c8a4f0db3a43d506db946532322b3e3bb4057989d5c297ba7b  llama-bench-modchip-linux-x86_64-avx512
+- 8f372c7921650dd99a6c70b493f87b0995757a0bf9eaecdf490f26fea5e2eb3a  llama-bench-modchip-linux-x86_64-avx2
+- 0ca78e483d1a696dfcc470a790a9f3f490e8bc7b52e536cce98852f73477d725  llama-perplexity-modchip-linux-x86_64-avx512
+- bdc1735d823dda008d7a44866caeff39434137ff09f42e3017a682be22d07744  llama-perplexity-modchip-linux-x86_64-avx2
+- ef35063daa01aa06dcf28fda848842622f82db7c4826e239e64d12a9be931795  llama-quantize-modchip-linux-x86_64-avx512
+- c26b43621db1e151a5acfdac4a90b2be9065eeabe43b11999a38ba348ad3bbce  llama-quantize-modchip-linux-x86_64-avx2
+- 6395e1b7c865e0d984eb7aa8fb5c49aa7cbba31e4640fb1f361948e34a9c705f  llama-modchip-v4.0.1-linux-x86_64.tar.gz
 
 ---
 
