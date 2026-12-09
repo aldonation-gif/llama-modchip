@@ -113,7 +113,7 @@ MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_
 
 # GLM-5.3-Flash 194B (Smart-L3 B==1 NTA default -> 9.41 wTG / 11.43 coding t/s, -10.0s wall-clock):
 MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
-  -m GLM-5.3-Flash-Monza-RS.gguf -c 32768 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  -m GLM-5.3-Flash.gguf -c 32768 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
   -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 \
   --spec-type routecrack2 --spec-draft-n-max 8 --sf1bit-lmhead both --jinja
 ```
@@ -137,7 +137,7 @@ Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `l
 
 ## v3.5.0 - Universal Stockfish 2-Stage 1-Bit Sign-Screen LM Head (`--sf1bit-lmhead`) & Adaptive `RouteCrack 2.0` + Stockfish-PVS Stem
 
-> **Verified Pure-CPU Peak Throughput (`Ryzen 9 9955HX`, 0 GPU):** `Qwen4-35B-A3B-MaxQ-16GB` **`44.02 tok/s`** (`+49.0%` vs `v3.4.0` `29.54`, `52.40` Python) and **`46.74 tok/s`** (`52.61` LRU, `5/5 PASS`) with `--sealkv k4v2`; `AVX2` build **`38.01 tok/s`** (`+19.3%`, `0` `%zmm`); `Qwen4-35B-A3B-Q8-Smart` **`23.29 tok/s`** (`+22.3%` vs `19.04`, `5/5 PASS`); `GLM-5.3-Flash Monza RS` (`194.2B`, `0 B` swap) **`8.07 tok/s`** (`+18.2%` vs `6.83`, `8.03` warm 5-probe A-B-A mean, `8.15` peak, `5/5 PASS`).
+> **Verified Pure-CPU Peak Throughput (`Ryzen 9 9955HX`, 0 GPU):** `Qwen4-35B-A3B-MaxQ-16GB` **`44.02 tok/s`** (`+49.0%` vs `v3.4.0` `29.54`, `52.40` Python) and **`46.74 tok/s`** (`52.61` LRU, `5/5 PASS`) with `--sealkv k4v2`; `AVX2` build **`38.01 tok/s`** (`+19.3%`, `0` `%zmm`); `Qwen4-35B-A3B-Q8-Smart` **`23.29 tok/s`** (`+22.3%` vs `19.04`, `5/5 PASS`); `GLM-5.3-Flash` (`194.2B` GGUF, `0 B` swap) **`8.07 tok/s`** (`+18.2%` vs `6.83`, `8.03` warm 5-probe A-B-A mean, `8.15` peak, `5/5 PASS`).
 > **Raw Certified Benchmark JSON:** [`benchmarks/results/qwen4_glm53_sf1bit_v35.json`](benchmarks/results/qwen4_glm53_sf1bit_v35.json)
 
 ### What's New in v3.5.0
@@ -165,8 +165,8 @@ Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `l
 | **`Qwen4-35B-A3B MaxQ-16GB`** (AVX-512, 5-probe `rc2 + SealKV k4v2`) | - | - | **`46.74 t/s`** (`52.61` LRU, `49.05` Math) | `5/5 PASS` | `5/5` functional PASS |
 | **`Qwen4-35B-A3B MaxQ-16GB`** (AVX2 build, `0 %zmm`, 3-probe `rc2 n5`) | `31.85 t/s` (`7.27 ms/d`) | `36.39 t/s` (`2.39 ms/d`) | **`38.01 t/s`** (`2.37 ms/d`) | **`+19.3%`** | `3/3` bit-identical |
 | **`Qwen4-35B-A3B Q8-Smart`** (5-probe `rc2 + SealKV k4v2`, `n3`) | `19.04 t/s` (`10.38 ms/d`) | `20.32 t/s` (`n5`, `2.29 ms/d`) | **`23.29 t/s`** (`24.22` Py, `2.72 ms/d`) | **`+22.3%`** | `5/5` bit-identical, `5/5 PASS` |
-| **`GLM-5.3-Flash Monza RS` (`194.2B`)** (3-probe `rc2`, `0 B` swap) | `6.83 t/s` (`14.74 ms/d`) | `7.69 t/s` (`5.46 ms/d`) | **`8.07 t/s`** (`5.42 ms/d`) | **`+18.2%`** | `3/3` bit-identical across all 3 |
-| **`GLM-5.3-Flash Monza RS` (`194.2B`)** (5-probe warm A-B-A `SealKV k4v2`) | `7.52 t/s` (`15.65 ms/d`) | - | **`8.03 t/s`** mean (`8.15` peak, `5.47 ms/d`) | **`+6.8%` warm** | `5/5 PASS`, `0 B` swap |
+| **`GLM-5.3-Flash` (`194.2B` GGUF)** (3-probe `rc2`, `0 B` swap) | `6.83 t/s` (`14.74 ms/d`) | `7.69 t/s` (`5.46 ms/d`) | **`8.07 t/s`** (`5.42 ms/d`) | **`+18.2%`** | `3/3` bit-identical across all 3 |
+| **`GLM-5.3-Flash` (`194.2B` GGUF)** (5-probe warm A-B-A `SealKV k4v2`) | `7.52 t/s` (`15.65 ms/d`) | - | **`8.03 t/s`** mean (`8.15` peak, `5.47 ms/d`) | **`+6.8%` warm** | `5/5 PASS`, `0 B` swap |
 
 ### Quick Start (`v3.5.0` `--sf1bit-lmhead` + `RouteCrack 2.0` + `SealKV`)
 

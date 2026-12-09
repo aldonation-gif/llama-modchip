@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "model_label": "Qwen4-35B-A3B (MaxQ-16GB-AllInOne & Q8-Smart) + GLM-5.3-Flash Monza RS (194.2B)",
-  "model_path": "Synchopate/Qwen4-35B-A3B-MaxQ-GGUF + Synchopate/GLM-5.3-Flash-Monza-RS-GGUF",
+  "model_label": "Qwen4-35B-A3B (MaxQ-16GB-AllInOne & Q8-Smart) + GLM-5.3-Flash (194.2B custom GGUF)",
+  "model_path": "Synchopate/Qwen4-35B-A3B-MaxQ-GGUF + local GLM-5.3-Flash 194.2B GGUF (internal test checkpoint)",
   "engine": "llama-modchip v3.5.0 (llama.cpp @ 017c3a785 / b12981, commit 58ad551)",
   "hardware": "Single-tenant pure CPU, AMD Ryzen 9 9955HX (16c/32t Zen 5 AVX-512 & AVX2 builds), 0 GPU",
   "configs": {
@@ -53,7 +53,7 @@
       "v35_rc2_mtp_vs_both_bit_exact": "5/5",
       "quality_pass": "5/5"
     },
-    "glm53_monza_rs_194b_3probe": {
+    "glm53_194b_3probe": {
       "v34_rc2_off_tg_tok_per_s": 6.83,
       "v34_rc2_off_ms_per_draft": 14.74,
       "v35_rc2_mtp_tg_tok_per_s": 7.69,
@@ -65,7 +65,7 @@
       "sf1bit_index_mb": 79.92,
       "swap_bytes": 0
     },
-    "glm53_monza_rs_194b_5probe_warm_abba": {
+    "glm53_194b_5probe_warm_abba": {
       "v34_rc2_off_tg_tok_per_s": 7.52,
       "v34_rc2_off_ms_per_draft": 15.65,
       "v35_rc2_both_a1_tg_tok_per_s": 8.15,

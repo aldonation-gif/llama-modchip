@@ -196,7 +196,7 @@
         "configs.qwen4_maxq16_avx512_5probe_sealkv_k4v2.v35_rc2_both_n5_tg_tok_per_s": 46.74,
         "configs.qwen4_maxq16_avx2_3probe.rc2_both_n5_tg_tok_per_s": 38.01,
         "configs.qwen4_q8smart_5probe_sealkv_k4v2.v35_rc2_both_n3_tg_tok_per_s": 23.29,
-        "configs.glm53_monza_rs_194b_3probe.v35_rc2_both_tg_tok_per_s": 8.07
+        "configs.glm53_194b_3probe.v35_rc2_both_tg_tok_per_s": 8.07
       }
     },
     {
