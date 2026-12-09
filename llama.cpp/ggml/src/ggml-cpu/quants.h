@@ -184,6 +184,22 @@ void ggml_vec_dot_iq4_xs_q8_K_1x8(int n, float * GGML_RESTRICT s, const void * G
 void ggml_vec_dot_iq4_xs_q8_K_1x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
 void ggml_vec_dot_iq4_xs_q8_K_1x3(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
 void ggml_vec_dot_iq4_xs_q8_K_1x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_s_q8_K_1x8(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_s_q8_K_1x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_s_q8_K_1x3(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_s_q8_K_1x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_xxs_q8_K_1x8(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_xxs_q8_K_1x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_xxs_q8_K_1x3(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq3_xxs_q8_K_1x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_xs_q8_K_1x8(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_xs_q8_K_1x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_xs_q8_K_1x3(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_xs_q8_K_1x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_s_q8_K_1x8(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_s_q8_K_1x4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_s_q8_K_1x3(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
+void ggml_vec_dot_iq2_s_q8_K_1x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * GGML_RESTRICT vy);
 #if (defined(__x86_64__) || defined(_M_X64)) && ((defined(__AVX512VNNI__) && defined(__AVX512BW__)) || (defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)))
 void ggml_gemm_panel_iq4_nl_q8_0(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
 void ggml_gemm_panel_mxfp4_q8_0(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
@@ -203,6 +219,12 @@ void ggml_gemm_panel_q4_K_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const 
 void ggml_gemm_panel_q5_K_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
 void ggml_gemm_panel_iq4_xs_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
 void ggml_gemm_panel_q6_K_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq3_s_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq3_xxs_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq2_xxs_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq2_xs_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq2_s_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
+void ggml_gemm_panel_iq1_m_q8_K(int n, int64_t ir0_start, int64_t ir0_end, const char * GGML_RESTRICT src0_base, size_t nb01, const void * const * GGML_RESTRICT vy, float * const * GGML_RESTRICT dst_cols, int n_cols);
 #endif
 #endif
 

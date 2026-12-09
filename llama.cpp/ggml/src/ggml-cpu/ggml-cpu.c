@@ -1409,6 +1409,20 @@ static inline bool modchip_mmid_flat_enabled(void) {
     }
     return v != 0;
 }
+
+// modchip: iq3_s / iq3_xxs multi-column kernels (1xN, bit-identical to the vec_dot) and, through them, the flat
+// MUL_MAT_ID path and the AVX-VNNI panels. MODCHIP_IQ3_MULTI: unset/1 on, 0 off (vec_dot per column and the tiled
+// path, as before).
+static inline bool modchip_iq3_multi_enabled(void) {
+    static atomic_int s_en = -1;
+    int v = atomic_load_explicit(&s_en, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_IQ3_MULTI");
+        v = (e && e[0] != '\0' && atoi(e) == 0) ? 0 : 1;
+        atomic_store_explicit(&s_en, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
 #endif
 
 static inline void ggml_get_vec_dot_multi(
@@ -1532,6 +1546,42 @@ static inline void ggml_get_vec_dot_multi(
             *out_1x2 = ggml_vec_dot_iq4_xs_q8_K_1x2;
 #endif
             break;
+        case GGML_TYPE_IQ3_S:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            if (modchip_iq3_multi_enabled()) {
+                *out_1x4 = ggml_vec_dot_iq3_s_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_iq3_s_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_iq3_s_q8_K_1x2;
+            }
+#endif
+            break;
+        case GGML_TYPE_IQ3_XXS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            if (modchip_iq3_multi_enabled()) {
+                *out_1x4 = ggml_vec_dot_iq3_xxs_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_iq3_xxs_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_iq3_xxs_q8_K_1x2;
+            }
+#endif
+            break;
+        case GGML_TYPE_IQ2_XS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            if (modchip_iq3_multi_enabled()) {
+                *out_1x4 = ggml_vec_dot_iq2_xs_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_iq2_xs_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_iq2_xs_q8_K_1x2;
+            }
+#endif
+            break;
+        case GGML_TYPE_IQ2_S:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            if (modchip_iq3_multi_enabled()) {
+                *out_1x4 = ggml_vec_dot_iq2_s_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_iq2_s_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_iq2_s_q8_K_1x2;
+            }
+#endif
+            break;
 #endif
         default:
             break;
@@ -1569,6 +1619,41 @@ static inline bool modchip_kquant_panel_enabled(void) {
     }
     return v != 0;
 }
+// modchip: AVX-VNNI panels for the i-quants with grids (iq3_s, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, iq1_m; same kernel
+// as the K-quant panels, the grid entries are unpacked to biased int8 once per 8 rows and 256 values).
+// MODCHIP_IQ_PANEL: unset/1 on unless the CPU reports AVX-512, 0 off (1xN kernels / vec_dot), 2 forced.
+// MODCHIP_IQ_PANEL_MIN: fewest columns that take the panel, all types (default per type below; measured with the
+// expert shapes of qwen4exp, 10 threads: below these the 1xN kernels are as fast or faster).
+#define MC_IQ3S_PANEL_MIN_DEFAULT   3
+#define MC_IQ3XXS_PANEL_MIN_DEFAULT 5
+#define MC_IQ2_PANEL_MIN_DEFAULT    2
+static inline bool modchip_iq3_panel_enabled(void) {
+    static atomic_int s_en = -1;
+    int v = atomic_load_explicit(&s_en, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_IQ_PANEL");
+        const int ev = (e && e[0] != '\0') ? atoi(e) : 1;
+        v = (ev == 2 || (ev == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+        atomic_store_explicit(&s_en, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+static inline int modchip_iq3_panel_min(enum ggml_type type) {
+    static atomic_int s_v = -1;   // 0 = not set
+    int v = atomic_load_explicit(&s_v, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_IQ_PANEL_MIN");
+        v = (e && e[0] != '\0') ? atoi(e) : 0;
+        if (v != 0 && v < 2) v = 2;
+        if (v > 64) v = 64;
+        atomic_store_explicit(&s_v, v, memory_order_relaxed);
+    }
+    if (v != 0) {
+        return v;
+    }
+    return type == GGML_TYPE_IQ3_S ? MC_IQ3S_PANEL_MIN_DEFAULT : type == GGML_TYPE_IQ3_XXS ? MC_IQ3XXS_PANEL_MIN_DEFAULT
+                                                                                           : MC_IQ2_PANEL_MIN_DEFAULT;
+}
 #else
 #define MC_KQUANT_PANEL_BUILT 0
 #endif
@@ -1590,6 +1675,12 @@ static inline ggml_gemm_panel_t ggml_get_gemm_panel(enum ggml_type type) {
         case GGML_TYPE_Q5_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q5_K_q8_K   : NULL;
         case GGML_TYPE_IQ4_XS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_xs_q8_K : NULL;
         case GGML_TYPE_Q6_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q6_K_q8_K   : NULL;
+        case GGML_TYPE_IQ3_S:   return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq3_s_q8_K   : NULL;
+        case GGML_TYPE_IQ3_XXS: return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq3_xxs_q8_K : NULL;
+        case GGML_TYPE_IQ2_XXS: return modchip_iq3_panel_enabled() ? ggml_gemm_panel_iq2_xxs_q8_K : NULL;
+        case GGML_TYPE_IQ2_XS:  return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq2_xs_q8_K : NULL;
+        case GGML_TYPE_IQ2_S:   return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq2_s_q8_K  : NULL;
+        case GGML_TYPE_IQ1_M:   return modchip_iq3_panel_enabled() ? ggml_gemm_panel_iq1_m_q8_K : NULL;
 #endif
         default: return NULL;
     }
@@ -1645,6 +1736,14 @@ static inline int modchip_panel_min_cols(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_XS: return 5;
+#if MC_KQUANT_PANEL_BUILT
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_M:   return modchip_iq3_panel_min(type);
+#endif
         default:               return 4;
     }
 }
@@ -1729,7 +1828,9 @@ static inline bool modchip_mul_mat_prefer_kq_panel(const struct ggml_tensor * ds
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
-        src0->type != GGML_TYPE_IQ4_XS) {
+        src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ3_XXS &&
+        src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S &&
+        src0->type != GGML_TYPE_IQ1_M) {
         return false;
     }
     return src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] >= modchip_panel_min_cols(src0->type) &&
@@ -2496,6 +2597,80 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+// modchip: iq grid kernels pick vpgatherdd on the P-cores of a hybrid CPU and lane extracts on the E-cores
+// (arch/x86/quants.c, mc_iq3_gmode). The flag is per thread and is set at the start of each MUL_MAT_ID task, from
+// the processor the thread runs on; a stale value only costs speed, every mode gives the same results.
+// MODCHIP_IQ_PGATHER: unset = on for hybrid CPUs on Windows, 0 = off, 1 = on.
+MC_TLS int ggml_mc_tls_iq_gather = 0;
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+static uint64_t mc_pcore_mask = 0;   // logical processors of group 0 with the highest efficiency class
+static int mc_pgather_state = -1;
+static int modchip_iq_pgather_init(void) {
+    const char * e = getenv("MODCHIP_IQ_PGATHER");
+    if (e && e[0] != '\0' && atoi(e) == 0) {
+        return 0;
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (len == 0) {
+        return 0;
+    }
+    char * buf = (char *) malloc(len);
+    if (buf == NULL) {
+        return 0;
+    }
+    int on = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf, &len)) {
+        int cls_min = 255, cls_max = -1;
+        for (DWORD off = 0; off < len; ) {
+            const PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf + off);
+            const int cls = p->Processor.EfficiencyClass;
+            cls_min = cls < cls_min ? cls : cls_min;
+            cls_max = cls > cls_max ? cls : cls_max;
+            off += p->Size;
+        }
+        uint64_t mask = 0;
+        for (DWORD off = 0; off < len; ) {
+            const PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf + off);
+            if (p->Processor.EfficiencyClass == cls_max) {
+                for (WORD g = 0; g < p->Processor.GroupCount; ++g) {
+                    if (p->Processor.GroupMask[g].Group == 0) {
+                        mask |= (uint64_t) p->Processor.GroupMask[g].Mask;
+                    }
+                }
+            }
+            off += p->Size;
+        }
+        if (cls_max > cls_min && mask != 0) {
+            mc_pcore_mask = mask;
+            on = 1;
+        }
+    }
+    free(buf);
+    return on;
+}
+static inline void modchip_iq_pgather_set(const enum ggml_type type) {
+    if (type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS && type != GGML_TYPE_IQ2_XXS &&
+        type != GGML_TYPE_IQ2_XS && type != GGML_TYPE_IQ2_S && type != GGML_TYPE_IQ1_M) {
+        return;
+    }
+    int st = mc_pgather_state;
+    if (st < 0) {
+        st = modchip_iq_pgather_init();
+        mc_pgather_state = st;
+    }
+    if (st) {
+        PROCESSOR_NUMBER pn;
+        GetCurrentProcessorNumberEx(&pn);
+        ggml_mc_tls_iq_gather = pn.Group == 0 && pn.Number < 64 && ((mc_pcore_mask >> pn.Number) & 1);
+    }
+}
+#else
+static inline void modchip_iq_pgather_set(const enum ggml_type type) {
+    (void) type;
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -2515,6 +2690,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const enum ggml_type type = src0->type;
+    modchip_iq_pgather_set(type);
 
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
