@@ -1918,6 +1918,52 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+// --sf1bit-lmhead (LLAMA_MODCHIP_SF1BIT = off|mtp|both|Km:Kt, or MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT): the
+// shortlist size of the 1-bit screened LM head for the MTP draft graph and for the target graph, 0 = exact head
+static void llama_sf1bit_k(int & mtp_k, int & tgt_k) {
+    struct cfg_t { int mtp_k = 0; int tgt_k = 0; };
+    static const cfg_t cfg = []() {
+        cfg_t c;
+        const char * mode = std::getenv("LLAMA_MODCHIP_SF1BIT");
+        if (mode && mode[0]) {
+            if (std::strcmp(mode, "mtp") == 0) {
+                c.mtp_k = 128;
+            } else if (std::strcmp(mode, "both") == 0 || std::strcmp(mode, "on") == 0 || std::strcmp(mode, "1") == 0) {
+                c.mtp_k = 128;
+                c.tgt_k = 256;
+            } else if (std::strcmp(mode, "off") != 0 && std::strcmp(mode, "0") != 0) {
+                int km = 0, kt = 0;
+                if (std::sscanf(mode, "%d:%d", &km, &kt) == 2) {
+                    c.mtp_k = km > 0 ? km : 0;
+                    c.tgt_k = kt > 0 ? kt : 0;
+                } else if (std::sscanf(mode, "%d", &km) == 1 && km > 0) {
+                    c.mtp_k = km;
+                }
+            }
+        }
+        if (const char * em = std::getenv("MODCHIP_SF1BIT_MTP"); em && em[0]) {
+            c.mtp_k = std::atoi(em);
+        }
+        if (const char * et = std::getenv("MODCHIP_SF1BIT_TGT"); et && et[0]) {
+            c.tgt_k = std::atoi(et);
+        }
+        return c;
+    }();
+    mtp_k = cfg.mtp_k;
+    tgt_k = cfg.tgt_k;
+}
+
+void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph) {
+    int mtp_k = 0;
+    int tgt_k = 0;
+    llama_sf1bit_k(mtp_k, tgt_k);
+    const int k_top = is_mtp_graph ? mtp_k : tgt_k;
+    if (k_top > 0 && mm->op == GGML_OP_MUL_MAT) {
+        mm->op_params[14] = k_top;
+        mm->op_params[15] = 0x5F1B1701;
+    }
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
@@ -1930,6 +1976,17 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+
+    // Universal Stockfish 2-stage 1-bit sign-screen LM head for giant-vocab models (V >= 65536).
+    // Controlled via `--sf1bit-lmhead off|mtp|both|Km:Kt` (env: LLAMA_MODCHIP_SF1BIT) or
+    // MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT. Zero effect on LoRA, prefill (B > 16), or small vocabs.
+    if ((!loras || loras->empty()) &&
+        res->op == GGML_OP_MUL_MAT &&
+        w->ne[1] >= 65536 &&
+        cur_mm->ne[1] <= 16 &&
+        (w == model.output || std::strcmp(w->name, "output.weight") == 0 || std::strstr(w->name, "shared_head.head") != nullptr)) {
+        llama_sf1bit_mark(res, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

@@ -5069,6 +5069,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+    // When Stockfish 1-bit LM-head pre-screening is enabled, keep 2D output.weight in standard
+    // row-major mmap layout so Stage 2 can randomly index ONLY top-K exact rows (0.18-0.5 MB vs 350-674 MB)
+    // AND saves 350-540 MB of RssAnon repack memory.
+    if (ggml_n_dims(cur) == 2 && cur->ne[1] >= 65536 &&
+        (std::strcmp(cur->name, "output.weight") == 0 || std::strstr(cur->name, "shared_head.head") != nullptr)) {
+        const char * env_mode = std::getenv("LLAMA_MODCHIP_SF1BIT");
+        const char * env_mtp  = std::getenv("MODCHIP_SF1BIT_MTP");
+        const char * env_tgt  = std::getenv("MODCHIP_SF1BIT_TGT");
+        const bool mode_on = env_mode && env_mode[0] &&
+                             std::strcmp(env_mode, "off") != 0 && std::strcmp(env_mode, "0") != 0;
+        if (mode_on || (env_mtp && std::atoi(env_mtp) > 0) || (env_tgt && std::atoi(env_tgt) > 0)) {
+            return nullptr;
+        }
+    }
     // Skip CPU_REPACK by default on high-sparsity 3D MoE expert tensors (ne[2] >= 64) so
     // cold experts remain zero-copy mmap-backed (avoiding multi-GiB RssAnon copies) and
     // execute via the AVX-512 VNNI + NTA + dynamic work-stealing MUL_MAT_ID engine.

@@ -2726,12 +2726,45 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
     std::vector<float>              seq_e_tok;
     std::vector<float>              seq_p_surv;
     std::vector<uint8_t>            seq_want_stem;
-    bool                            is_heavy_moe = false;
+    bool                            is_heavy_moe     = false;
+    bool                            sf1bit_fast_stem = false;
+
+    static bool is_sf1bit_mtp_enabled() {
+        if (const char * em = std::getenv("MODCHIP_SF1BIT_MTP"); em && em[0]) {
+            return std::atoi(em) > 0;
+        }
+        const char * mode = std::getenv("LLAMA_MODCHIP_SF1BIT");
+        if (!mode || !mode[0] || std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0) {
+            return false;
+        }
+        if (std::strcmp(mode, "mtp") == 0 || std::strcmp(mode, "both") == 0 ||
+            std::strcmp(mode, "on") == 0  || std::strcmp(mode, "1") == 0) {
+            return true;
+        }
+        int km = 0;
+        return (std::sscanf(mode, "%d", &km) == 1 && km > 0);
+    }
+
+    static bool model_is_heavy_moe(const llama_context * ctx_tgt) {
+        if (!ctx_tgt) return false;
+        const llama_model * m_tgt = llama_get_model(ctx_tgt);
+        if (!m_tgt) return false;
+        const int32_t  n_expert = llama_model_n_expert(m_tgt);
+        const uint64_t n_params = llama_model_n_params(m_tgt);
+        return (n_expert > 0) && (n_params > 70ULL * 1000ULL * 1000ULL * 1000ULL);
+    }
+
+    static bool model_has_giant_vocab(const llama_context * ctx_tgt) {
+        if (!ctx_tgt) return false;
+        const llama_model * m_tgt = llama_get_model(ctx_tgt);
+        if (!m_tgt) return false;
+        const llama_vocab * voc = llama_model_get_vocab(m_tgt);
+        return voc && llama_vocab_n_tokens(voc) >= 65536;
+    }
 
     static int32_t resolve_rc2_n_max(const common_params_speculative & spec_params) {
-        const int32_t req = (!spec_params.draft.n_max_explicit && spec_params.draft.n_max == 3)
-            ? RC2SeqEngine::MAX_DRAFT_CAP
-            : spec_params.draft.n_max;
+        const bool default_req = (!spec_params.draft.n_max_explicit && spec_params.draft.n_max == 3);
+        const int32_t req = default_req ? 5 : spec_params.draft.n_max;
         return std::min<int32_t>(std::max<int32_t>(0, req), RC2SeqEngine::MAX_DRAFT_CAP);
     }
 
@@ -2753,9 +2786,14 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
         if (this->params.ctx_dft != nullptr && this->params.ctx_tgt != nullptr) {
             mtp = std::make_unique<common_speculative_impl_draft_mtp>(spec_params, n_seq);
             mtp->defer_catchup = false; // routecrack2 builds its own draft batches
-            this->n_max = resolve_rc2_n_max(spec_params);
+            this->is_heavy_moe     = model_is_heavy_moe(this->params.ctx_tgt);
+            this->sf1bit_fast_stem = is_sf1bit_mtp_enabled() && model_has_giant_vocab(this->params.ctx_tgt) && !this->is_heavy_moe;
+            this->n_max            = resolve_rc2_n_max(spec_params);
             mtp_h0.assign(n_seq, std::vector<float>(mtp->n_embd, 0.0f));
-            SPC_INF("adding speculative implementation 'routecrack2' (MTP + Two-Zone Suffix + Stockfish-PVS + RouteCrack 2.0 L1 Micro-Arbiter, n_max=%d, sizeof(Arbiter)=%zu B)\n",
+            SPC_INF("adding speculative implementation 'routecrack2' (MTP + Two-Zone Suffix + Stockfish-PVS + %s, sf1bit_fast_stem=%d, heavy_moe=%d, n_max=%d, sizeof(Arbiter)=%zu B)\n",
+                    this->sf1bit_fast_stem ? "kRC2SF1BitLightMoEArbiter" : "kRC2DefaultArbiter",
+                    this->sf1bit_fast_stem ? 1 : 0,
+                    this->is_heavy_moe ? 1 : 0,
                     this->n_max, sizeof(RC2L1ArbiterWeights));
         } else {
             int32_t  n_vocab     = -1;
@@ -2888,6 +2926,9 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
         }
 
         auto * ctx_dft = mtp->params.ctx_dft;
+        const RC2L1ArbiterWeights & mtp_weights = this->sf1bit_fast_stem
+            ? kRC2SF1BitLightMoEArbiter
+            : kRC2DefaultArbiter;
         mtp->batch.clear();
 
         // Phase A: Sync O(1) Two-Zone 3-gram index + Stockfish TT, and check Fast-Path Suffix Bypass (< 200 ns)
@@ -2908,7 +2949,7 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
                 continue;
             }
 
-            if (rc2[seq_id].try_fastpath_draft(cap, *dp.result, seq_e_tok[seq_id], seq_p_surv[seq_id])) {
+            if (rc2[seq_id].try_fastpath_draft(cap, *dp.result, seq_e_tok[seq_id], seq_p_surv[seq_id], mtp_weights)) {
                 continue;
             }
 
@@ -2948,9 +2989,10 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
 
                 bool want_stem = false;
                 rc2[seq_id].fuse_mtp_and_extend(
-                    mtp0, cap, *dp.result, seq_e_tok[seq_id], seq_p_surv[seq_id], want_stem);
+                    mtp0, cap, *dp.result, seq_e_tok[seq_id], seq_p_surv[seq_id], want_stem,
+                    mtp_weights, this->sf1bit_fast_stem);
 
-                // Phase D Queue: Only when Suffix+Stockfish had 0 continuation AND d=0 MTP confidence is ultra-high!
+                // Phase D Queue: Only when Suffix+Stockfish had 0 continuation AND d=0 MTP confidence warrants probing!
                 if (want_stem && !mtp->chain_heads && h_row != nullptr && dp.result->size() == 1) {
                     std::memcpy(mtp_h0[seq_id].data(), h_row, (size_t) mtp->n_embd * sizeof(float));
                     const llama_token t0 = (*dp.result)[0];
@@ -2963,67 +3005,55 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
                 }
             }
 
-            // Phase D Execution: Optional gated neural stem steps (d=1, and d=2 when ultra-certain) + re-anchored Suffix/Stockfish
-            if (mtp->batch.size() > 0) {
-                const int ret1 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, mtp->batch.get());
-                if (ret1 == 0) {
-                    std::vector<uint8_t> seq_want_stem2(n_seq, 0);
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (!seq_want_stem[seq_id]) continue;
-                        auto & dp = dparams[seq_id];
-                        const int cap = (dp.n_max >= 0) ? std::min<int>(this->n_max, dp.n_max) : this->n_max;
-                        auto * smpl = mtp->smpls[seq_id].get();
-                        const int b_idx1 = mtp->i_last[seq_id];
-                        const RC2MTPAnchorInfo mtp1 = extract_mtp_anchor_info(smpl, ctx_dft, b_idx1);
-                        const float * h_row1 = llama_get_embeddings_nextn_ith(ctx_dft, b_idx1);
-                        bool want_stem2 = false;
-                        rc2[seq_id].finalize_stem_probe(
-                            mtp1, cap, seq_e_tok[seq_id], seq_p_surv[seq_id], *dp.result, &want_stem2);
-                        if (want_stem2 && !mtp->chain_heads && h_row1 != nullptr && dp.result->size() == 2) {
-                            std::memcpy(mtp_h0[seq_id].data(), h_row1, (size_t) mtp->n_embd * sizeof(float));
-                            seq_want_stem2[seq_id] = 1;
-                        }
-                    }
-
-                    mtp->batch.clear();
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (!seq_want_stem2[seq_id]) continue;
-                        auto & dp = dparams[seq_id];
-                        auto * smpl = mtp->smpls[seq_id].get();
-                        const llama_token t1 = (*dp.result)[1];
-                        common_sampler_accept(smpl, t1, true);
-                        const llama_pos p2 = mtp->is_mem_shared ? dp.pos0 : (dp.pos0 + 2);
-                        const int32_t idx2 = mtp->batch.add(t1, p2, seq_id, true);
-                        mtp->batch.set_embd_state(idx2, { mtp_h0[seq_id].data(), 1, (size_t) mtp->n_embd });
-                        mtp->i_last[seq_id] = idx2;
-                    }
-
-                    if (mtp->batch.size() > 0) {
-                        const int ret2 = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, mtp->batch.get());
-                        if (ret2 == 0) {
-                            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                                if (!seq_want_stem2[seq_id]) continue;
-                                auto & dp = dparams[seq_id];
-                                const int cap = (dp.n_max >= 0) ? std::min<int>(this->n_max, dp.n_max) : this->n_max;
-                                auto * smpl = mtp->smpls[seq_id].get();
-                                const RC2MTPAnchorInfo mtp2 = extract_mtp_anchor_info(smpl, ctx_dft, mtp->i_last[seq_id]);
-                                rc2[seq_id].finalize_stem_probe(
-                                    mtp2, cap, seq_e_tok[seq_id], seq_p_surv[seq_id], *dp.result, nullptr);
-                            }
-                        } else {
-                            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                                if (seq_want_stem2[seq_id]) {
-                                    rc2[seq_id].record_last_draft(*dparams[seq_id].result);
-                                }
-                            }
-                        }
-                    }
-                } else {
+            // Phase D Execution: Adaptive multi-step neural stem loop (d=1..2 default, or d=1..7 with SF1BIT on light MoE)
+            // fused with Stockfish-PVS refutation/top-4 promotion and re-anchored Two-Zone Suffix Copy at every depth!
+            const int max_stem_steps = this->sf1bit_fast_stem ? this->n_max : std::min<int>(this->n_max, 3);
+            for (int stem_d = 1; stem_d < max_stem_steps && mtp->batch.size() > 0; ++stem_d) {
+                const int ret_s = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, mtp->batch.get());
+                if (ret_s != 0) {
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         if (seq_want_stem[seq_id]) {
                             rc2[seq_id].record_last_draft(*dparams[seq_id].result);
                         }
                     }
+                    break;
+                }
+
+                std::vector<uint8_t> next_want_stem(n_seq, 0);
+                const bool can_continue = (stem_d + 1 < max_stem_steps);
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (!seq_want_stem[seq_id]) continue;
+                    auto & dp = dparams[seq_id];
+                    const int cap = (dp.n_max >= 0) ? std::min<int>(this->n_max, dp.n_max) : this->n_max;
+                    auto * smpl = mtp->smpls[seq_id].get();
+                    const int b_idx_s = mtp->i_last[seq_id];
+                    const RC2MTPAnchorInfo mtp_s = extract_mtp_anchor_info(smpl, ctx_dft, b_idx_s);
+                    const float * h_row_s = llama_get_embeddings_nextn_ith(ctx_dft, b_idx_s);
+                    bool want_next = false;
+                    rc2[seq_id].finalize_stem_probe(
+                        mtp_s, cap, seq_e_tok[seq_id], seq_p_surv[seq_id], *dp.result,
+                        can_continue ? &want_next : nullptr,
+                        mtp_weights, this->sf1bit_fast_stem);
+                    if (can_continue && want_next && !mtp->chain_heads && h_row_s != nullptr && (int) dp.result->size() == stem_d + 1) {
+                        std::memcpy(mtp_h0[seq_id].data(), h_row_s, (size_t) mtp->n_embd * sizeof(float));
+                        next_want_stem[seq_id] = 1;
+                    } else if (want_next) {
+                        rc2[seq_id].record_last_draft(*dp.result);
+                    }
+                }
+
+                seq_want_stem.swap(next_want_stem);
+                mtp->batch.clear();
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (!seq_want_stem[seq_id]) continue;
+                    auto & dp = dparams[seq_id];
+                    auto * smpl = mtp->smpls[seq_id].get();
+                    const llama_token t_prev = (*dp.result)[stem_d];
+                    common_sampler_accept(smpl, t_prev, true);
+                    const llama_pos p_next = mtp->is_mem_shared ? dp.pos0 : (dp.pos0 + stem_d + 1);
+                    const int32_t idx_next = mtp->batch.add(t_prev, p_next, seq_id, true);
+                    mtp->batch.set_embd_state(idx_next, { mtp_h0[seq_id].data(), 1, (size_t) mtp->n_embd });
+                    mtp->i_last[seq_id] = idx_next;
                 }
             }
         }

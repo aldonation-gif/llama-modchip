@@ -42,6 +42,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "sf1bit_lmhead.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -2090,6 +2091,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // Stockfish 2-stage 1-bit sign-screen LM head (zero-loss MTP draft & optional target head)
+    if (ggml_sf1bit_try_mul_mat(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     // (modchip: not for the K-quants that have an AVX-VNNI panel, see modchip_kquant_panel_enabled)
     if (!modchip_mul_mat_prefer_1xN(dst) && !modchip_mul_mat_prefer_kq_panel(dst) && ggml_compute_forward_mul_mat_tiled(params, dst)) {
@@ -2904,6 +2911,16 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
         active_info[0] = n_act;
+    } else if (g_tls_mmid_ids_valid && ith == 0) {
+        // Ensure skipped expert slots (i02 == -1) are zeroed on subsequent cached-id ops (gate/down)
+        for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+            for (int id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                if (i02 == -1) {
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                }
+            }
+        }
     }
 
     const bool use_flat_mmid_n1 = modchip_dynamic_mmid_n1_enabled() &&

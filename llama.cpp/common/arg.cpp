@@ -2482,6 +2482,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MODCHIP_SEALKV_SINK"));
     add_opt(common_arg(
+        {"--sf1bit-lmhead"}, "MODE",
+        "Stockfish 2-stage 1-bit sign-screen LM head for giant-vocab models V>=65536 (off, mtp, both, or Km:Kt; default: off)",
+        [](common_params & /*params*/, const std::string & value) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_MODCHIP_SF1BIT", value.c_str());
+#else
+            setenv("LLAMA_MODCHIP_SF1BIT", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_MODCHIP_SF1BIT"));
+    add_opt(common_arg(
         {"--sealkv-window"}, "N",
         "number of protected FP16 recent window tokens for SealKV (default: 256)",
         [](common_params & /*params*/, int value) {

@@ -911,6 +911,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                     model.output->nb[1], 0);
             ggml_tensor * lo   = ggml_mul_mat(ctx0, w_lo, cur);
             prec_policy.apply(lo, model.output);
+            llama_sf1bit_mark(lo, true);
             ggml_tensor * mid  = ggml_fill_inplace(ctx0,
                     ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, spec0 - draft_vocab, n_tok), -INFINITY);
             cur = ggml_concat(ctx0, lo, mid, 0);

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -15,6 +17,23 @@
 //
 // llama_memory_hybrid_idx
 //
+
+// MODCHIP_IDX_TYPE=<ggml type name> (f16, q8_0, f8_e4m3, ...): type of the indexer key cache, default = the K cache type
+static ggml_type llama_idx_cache_type(ggml_type type_k) {
+    const char * e = getenv("MODCHIP_IDX_TYPE");
+    if (e == nullptr || e[0] == '\0') {
+        return type_k;
+    }
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name != nullptr && strcmp(name, e) == 0) {
+            LLAMA_LOG_INFO("%s: MODCHIP_IDX_TYPE: indexer cache type %s (K cache %s)\n", __func__, name, ggml_type_name(type_k));
+            return (ggml_type) t;
+        }
+    }
+    LLAMA_LOG_WARN("%s: MODCHIP_IDX_TYPE: unknown type '%s', using %s\n", __func__, e, ggml_type_name(type_k));
+    return type_k;
+}
 
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
@@ -69,7 +88,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, llama_idx_cache_type(type_k), type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {

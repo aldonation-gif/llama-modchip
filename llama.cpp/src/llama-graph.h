@@ -1125,6 +1125,9 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// marks an LM-head MUL_MAT for the 1-bit screened head of --sf1bit-lmhead (no-op when it is off for this graph type)
+void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph);
+
 struct llm_graph_context {
     const llama_model & model;
 
