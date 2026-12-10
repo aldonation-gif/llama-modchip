@@ -15,6 +15,23 @@
 #include <thread>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+// modchip: true when the tensor (or the tensor it views) lives in a host buffer of the CPU device (the plain CPU
+// buffer type has no device)
+static bool mc_buffer_on_cpu(const ggml_tensor * t) {
+    while (t != nullptr && t->buffer == nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t == nullptr || t->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    if (!ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
         throw std::runtime_error(format("%s must be greater than zero, got %u", ml.llm_kv(kid).c_str(), value));
@@ -1173,6 +1190,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    // modchip: only the indexer reads the gathered keys; on the CPU it reads them from the KV storage (MODCHIP_LI_LAZY)
+    if (mc_buffer_on_cpu(pooled->src[0]) && mc_buffer_on_cpu(model.layers[il].index_q_proj)) {
+        ((int32_t *) pooled->op_params)[15] = 0x4D434C47;
+    }
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 

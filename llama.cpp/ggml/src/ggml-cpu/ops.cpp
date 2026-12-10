@@ -5888,6 +5888,53 @@ void ggml_compute_forward_cont(
 
 // ggml_compute_forward_get_rows
 
+// modchip: the qwen4exp QSA indexer gathered the pooled keys of all n_pool pools with GET_ROWS from the KV storage
+// (q8_0) into an F32 tensor that only the lightning indexer reads: at 98K tokens of context 24.6K rows, 12.6 MB written
+// and read again per layer and decoded token. The graph marks that GET_ROWS (op_params[15] = MC_LI_LAZY_MAGIC) when it
+// and the indexer run on the CPU; it is then not computed, and the indexer converts the rows it reads straight from the
+// source with the same to_float as GET_ROWS, so the scores are bit-identical. MODCHIP_LI_LAZY=0: off; unset or 1: on
+// for hosts without AVX-512; 2: on everywhere.
+#define MC_LI_LAZY_MAGIC 0x4D434C47
+static bool mc_li_lazy_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_LI_LAZY");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v >= 1;
+#endif
+    }();
+    return en;
+}
+
+static bool mc_li_lazy_marked(const ggml_tensor * g) {
+    return g != nullptr && g->op == GGML_OP_GET_ROWS && ((const int32_t *) g->op_params)[15] == MC_LI_LAZY_MAGIC &&
+           mc_li_lazy_enabled();
+}
+
+// the marked GET_ROWS behind the K of a lightning indexer (K itself or the GET_ROWS it views), or null
+static const ggml_tensor * mc_li_lazy_rows(const ggml_tensor * k) {
+    const ggml_tensor * g = k->op == GGML_OP_GET_ROWS ? k : k->view_src;
+    if (!mc_li_lazy_marked(g)) {
+        return nullptr;
+    }
+    const ggml_tensor * src = g->src[0];
+    const ggml_tensor * idx = g->src[1];
+    GGML_ASSERT(idx->type == GGML_TYPE_I32 && idx->nb[0] == sizeof(int32_t) && ggml_nelements(idx) == idx->ne[0]);
+    GGML_ASSERT(idx->ne[0] == k->ne[2] && k->ne[1] == 1 && k->ne[3] == 1 && k->type == GGML_TYPE_F32);
+    GGML_ASSERT(src->ne[0] == k->ne[0] && src->ne[2] == 1 && src->ne[3] == 1);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 || ggml_get_type_traits(src->type)->to_float != nullptr);
+    return g;
+}
+
+// the source row of key ik of a lazy gather
+static inline const char * mc_li_lazy_row(const ggml_tensor * g, int64_t ik) {
+    const int32_t i01 = ((const int32_t *) g->src[1]->data)[ik];
+    GGML_ASSERT(i01 >= 0 && i01 < g->src[0]->ne[1]);
+    return (const char *) g->src[0]->data + i01*g->src[0]->nb[1];
+}
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -6080,6 +6127,11 @@ static void ggml_compute_forward_get_rows_f32(
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+
+    // modchip: a pooled-key gather that the lightning indexer reads from its source (see mc_li_lazy_rows)
+    if (mc_li_lazy_marked(dst)) {
+        return;
+    }
 
     const ggml_tensor * src0 = dst->src[0];
 
@@ -16708,6 +16760,89 @@ bool ggml_top_k_mask_fusable(const ggml_tensor * tk, const ggml_tensor * tkm) {
     return !overlap(tkm, score) && !overlap(tkm, mask) && !overlap(tkm, tkm->src[3]) && !overlap(tkm, tkm->src[4]);
 }
 
+#if GGML_HC_USE_AVX2
+// modchip: MODCHIP_TOPK_SEL=0 finds the threshold of the fused top-k mask with std::nth_element over the whole row;
+// unset or 1: through a sample on hosts without AVX-512; 2: on every AVX2 host. The k-th largest value of a row is
+// unique, so the threshold, the mode and the mask are the same.
+static bool mc_top_k_sel_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_TOPK_SEL");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v >= 1;
+#endif
+    }();
+    return en;
+}
+
+// the k-th largest value of x (4k <= n) in *t: b is the (k/4)-th largest of every 8th value, so about 2k values are
+// >= b; when at least k are, the k largest of x are among them and the k-th largest of those is the k-th largest of
+// x. Returns 1 with *t set, 0 when the caller must use the whole row (fewer than k values >= b, or b == -inf), -1 when
+// x holds a NaN. buf holds n floats.
+static int mc_top_k_threshold(const float * x, int64_t n, int k, float * buf, float * t) {
+    const int64_t ns = n/8;
+    const int64_t r  = MAX(1, k/4);
+    bool nan = false;
+    for (int64_t i = 0; i < ns; ++i) {
+        const float v = x[8*i];
+        nan |= v != v;
+        buf[i] = v;
+    }
+    if (nan) {
+        return -1;
+    }
+    std::nth_element(buf, buf + (r - 1), buf + ns, [](float u, float v) { return u > v; });
+    const float b = buf[r - 1];
+    if (b == -INFINITY) {
+        return 0;
+    }
+    const __m256 bv = _mm256_set1_ps(b);
+    __m256 unord = _mm256_setzero_ps();
+    int64_t c = 0;
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256 v = _mm256_loadu_ps(x + j);
+        unord = _mm256_or_ps(unord, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(v, bv, _CMP_GE_OQ));
+        while (m) {
+            buf[c++] = x[j + __builtin_ctz(m)];
+            m &= m - 1;
+        }
+    }
+    for (; j < n; ++j) {
+        nan |= x[j] != x[j];
+        if (x[j] >= b) {
+            buf[c++] = x[j];
+        }
+    }
+    if (nan || _mm256_movemask_ps(unord) != 0) {
+        return -1;
+    }
+    if (c < k) {
+        return 0;
+    }
+    std::nth_element(buf, buf + (k - 1), buf + c, [](float u, float v) { return u > v; });
+    *t = buf[k - 1];
+    return 1;
+}
+
+// how many values of x are >= t (no NaN in x)
+static int64_t mc_count_ge(const float * x, int64_t n, float t) {
+    const __m256 tv = _mm256_set1_ps(t);
+    int64_t ge = 0;
+    int64_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        ge += __builtin_popcount(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + j), tv, _CMP_GE_OQ)));
+    }
+    for (; j < n; ++j) {
+        ge += x[j] >= t;
+    }
+    return ge;
+}
+#endif
+
 void ggml_compute_forward_top_k_mask_fused(
         const ggml_compute_params * params,
         const ggml_tensor * tk,
@@ -16736,6 +16871,7 @@ void ggml_compute_forward_top_k_mask_fused(
     int32_t * tmp = (int32_t *) params->wdata + (n + CACHE_LINE_SIZE_F32) * ith;
 #if GGML_HC_USE_AVX2
     const bool use_fast = k < 32 && n >= 4096 && ggml_top_k_fast_is_active();
+    const bool use_sel  = k >= 32 && n >= 4096 && 4*(int64_t) k <= n && mc_top_k_sel_enabled();
 #endif
 
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
@@ -16783,22 +16919,38 @@ void ggml_compute_forward_top_k_mask_fused(
         float t    = -INFINITY;
         if (k < n) {
             float * buf = (float *) tmp;
-            bool nan = false;
-            for (int64_t j = 0; j < n; ++j) {
-                buf[j] = x[j];
-                nan |= x[j] != x[j];
+            bool nan   = false;
+            bool have  = false;
+#if GGML_HC_USE_AVX2
+            if (use_sel) {
+                const int rc = mc_top_k_threshold(x, n, k, buf, &t);
+                nan  = rc < 0;
+                have = rc > 0;
+            }
+#endif
+            if (!have && !nan) {
+                for (int64_t j = 0; j < n; ++j) {
+                    buf[j] = x[j];
+                    nan |= x[j] != x[j];
+                }
+                if (!nan) {
+                    std::nth_element(buf, buf + (k - 1), buf + n, [](float a, float b) { return a > b; });
+                    t = buf[k - 1];
+                }
             }
             mode = 2;
             if (!nan) {
-                std::nth_element(buf, buf + (k - 1), buf + n, [](float a, float b) { return a > b; });
-                t = buf[k - 1];
                 if (t == -INFINITY) {
                     mode = 0;
                 } else {
                     int64_t ge = 0;
+#if GGML_HC_USE_AVX2
+                    ge = mc_count_ge(x, n, t);
+#else
                     for (int64_t j = 0; j < n; ++j) {
                         ge += x[j] >= t;
                     }
+#endif
                     mode = ge == k ? 1 : 2;
                 }
             }
@@ -16811,7 +16963,20 @@ void ggml_compute_forward_top_k_mask_fused(
                 }
             }
         } else if (mode == 1) {
-            for (int64_t p = 0; p < n_scan; ++p) {
+            int64_t p = 0;
+#if GGML_HC_USE_AVX2
+            if (use_sel) {
+                const __m256 tv = _mm256_set1_ps(t);
+                for (; p + 8 <= n_scan; p += 8) {
+                    int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + p), tv, _CMP_GE_OQ));
+                    while (m) {
+                        keep_pick(p + __builtin_ctz(m));
+                        m &= m - 1;
+                    }
+                }
+            }
+#endif
+            for (; p < n_scan; ++p) {
                 if (x[p] >= t) {
                     keep_pick(p);
                 }
@@ -17794,7 +17959,102 @@ static inline void mc_li_dot2_f32(int n, const float * x, const float * y0, cons
     *r1 = mc_li_reduce(b0, b1, b2, b3);
 }
 
-static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int nth) {
+// dequantize_row_q8_0 with AVX2: each value is (float) q * d, one rounded product as in the reference loop
+static inline void mc_li_q8_0_to_f32(const block_q8_0 * x, float * y, int n) {
+    for (int ib = 0; ib < n/QK8_0; ++ib) {
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
+        for (int j = 0; j < QK8_0; j += 8) {
+            const __m128i q8 = _mm_loadl_epi64((const __m128i *) (x[ib].qs + j));
+            _mm256_storeu_ps(y + ib*QK8_0 + j, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8)), d));
+        }
+    }
+}
+
+// modchip: MODCHIP_LI_TILE=0 scores one token at a time, two keys at a time; unset or 1: two tokens and four keys at a
+// time on hosts without AVX-512; 2: on every AVX2 host. Each dot still runs its four 8-lane FMA chains over the same
+// elements (chain c: lanes 8c..8c+7 of every 32) and ends in mc_li_reduce, so the scores are bit-identical. A chain
+// step loads 2 q and 4 key vectors for 8 FMAs instead of 12 loads for 8 FMAs; the E-cores load one ymm per cycle.
+static bool mc_li_tile_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_LI_TILE");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v >= 1;
+#endif
+    }();
+    return en;
+}
+
+// the head-summed scores of a tile (tokens t0, t1 x keys y[0..3]), lanes [t0 k0..k3 | t1 k0..k3], with the arithmetic
+// of the per-key code: each dot as mc_li_dot_f32 ((s0+s2)+(s1+s3), then lanes i + i+4, then (x0+x1)+(x2+x3)), the
+// 128-bit fold and the two hadd steps of 8 dots done together, and score = fma(max(dot, 0), w[h], score) per lane
+static inline __m256 mc_li_tile_scores(int n, int n_head, const char * q0, const char * q1, size_t nbq1,
+                                       const float * const * y, const float * w0, const float * w1) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int h = 0; h < n_head; ++h) {
+        const float * x0 = (const float *) (q0 + h*nbq1);
+        const float * x1 = (const float *) (q1 + h*nbq1);
+        __m256 ch[4][2][4];
+        for (int c = 0; c < 4; ++c) {
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+            for (int i = 8*c; i < n; i += 32) {
+                const __m256 v0 = _mm256_loadu_ps(x0 + i);
+                const __m256 v1 = _mm256_loadu_ps(x1 + i);
+                __m256 kv = _mm256_loadu_ps(y[0] + i);
+                a00 = _mm256_fmadd_ps(v0, kv, a00);
+                a10 = _mm256_fmadd_ps(v1, kv, a10);
+                kv  = _mm256_loadu_ps(y[1] + i);
+                a01 = _mm256_fmadd_ps(v0, kv, a01);
+                a11 = _mm256_fmadd_ps(v1, kv, a11);
+                kv  = _mm256_loadu_ps(y[2] + i);
+                a02 = _mm256_fmadd_ps(v0, kv, a02);
+                a12 = _mm256_fmadd_ps(v1, kv, a12);
+                kv  = _mm256_loadu_ps(y[3] + i);
+                a03 = _mm256_fmadd_ps(v0, kv, a03);
+                a13 = _mm256_fmadd_ps(v1, kv, a13);
+            }
+            ch[c][0][0] = a00; ch[c][0][1] = a01; ch[c][0][2] = a02; ch[c][0][3] = a03;
+            ch[c][1][0] = a10; ch[c][1][1] = a11; ch[c][1][2] = a12; ch[c][1][3] = a13;
+        }
+        // (s0+s2)+(s1+s3) of every dot, then the halves of the dots of key j for t0 and t1 side by side
+        __m256 u[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m256 d0 = _mm256_add_ps(_mm256_add_ps(ch[0][0][j], ch[2][0][j]), _mm256_add_ps(ch[1][0][j], ch[3][0][j]));
+            const __m256 d1 = _mm256_add_ps(_mm256_add_ps(ch[0][1][j], ch[2][1][j]), _mm256_add_ps(ch[1][1][j], ch[3][1][j]));
+            // [d0 lanes 0..3 + d0 lanes 4..7 | d1 lanes 0..3 + d1 lanes 4..7]
+            u[j] = _mm256_add_ps(_mm256_permute2f128_ps(d0, d1, 0x20), _mm256_permute2f128_ps(d0, d1, 0x31));
+        }
+        // hadd(u0, u1) = [k0 t0: x0+x1, x2+x3 | k1 t0 | ... ] per 128-bit half; the second hadd ends each dot
+        const __m256 h01 = _mm256_hadd_ps(u[0], u[1]);
+        const __m256 h23 = _mm256_hadd_ps(u[2], u[3]);
+        const __m256 dots = _mm256_hadd_ps(h01, h23); // [t0 k0, t0 k1, t0 k2, t0 k3 | t1 k0, t1 k1, t1 k2, t1 k3]
+        const __m256 wv = _mm256_setr_m128(_mm_set1_ps(w0[h]), _mm_set1_ps(w1[h]));
+        acc = _mm256_fmadd_ps(_mm256_max_ps(dots, _mm256_setzero_ps()), wv, acc);
+    }
+    return acc;
+}
+
+// modchip: MODCHIP_LI_DYN=0 gives each thread every nth key block; unset or 1: the threads take the blocks from a
+// shared counter on hosts without AVX-512 (a P-core does more of them than an E-core); 2: on every AVX2 host. Each
+// score is still computed by one thread with the same arithmetic.
+static bool mc_li_dyn_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_LI_DYN");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v >= 1;
+#endif
+    }();
+    return en;
+}
+
+static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int nth, const ggml_tensor * lz,
+                                         struct ggml_threadpool * tp) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
@@ -17809,20 +18069,65 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
     const int kbs  = MAX(1, MIN(MC_LI_KB, nr/(4*nth)));
     const int n_kb = (nr + kbs - 1)/kbs;
 
-    for (int s = 0; s < n_stream; ++s) {
-        for (int ib = ith; ib < n_kb; ib += nth) {
+    // lazy gather: the rows of a block are converted from the source once, when a token first needs them
+    thread_local std::vector<float> tl_rows;
+    ggml_to_float_t lz_to_float = nullptr;
+    if (lz != nullptr && lz->src[0]->type != GGML_TYPE_F32) {
+        lz_to_float = ggml_get_type_traits(lz->src[0]->type)->to_float;
+        if (tl_rows.size() < (size_t) MC_LI_KB*n_embd) {
+            tl_rows.resize((size_t) MC_LI_KB*n_embd);
+        }
+    }
+
+    // blocks of every stream, from the shared counter when tp is set
+    for (int ix = ith; ix < n_stream*n_kb; ix = tp != nullptr ? ggml_threadpool_chunk_add(tp, 1) : ix + nth) {
+        const int s  = ix / n_kb;
+        const int ib = ix % n_kb;
+        {
             const int kb = ib*kbs;
             const int nk = MIN(kbs, nr - kb);
-            for (int t = 0; t < n_tokens; ++t) {
-                const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + t*m->nb[1] + (s % m->ne[3])*m->nb[3]);
-                float * dst_row = (float *) ((char *) dst->data + t*dst->nb[1] + s*dst->nb[3]);
-                const float * w_row = (const float *) ((const char *) w->data + t*w->nb[1] + s*w->nb[3]);
+            const float * k_rows[MC_LI_KB] = {};
+            auto key = [&](int ik) -> const float * {
+                if (lz == nullptr) {
+                    return (const float *) ((const char *) k->data + ik*k->nb[2] + s*k->nb[3]);
+                }
+                const float *& r = k_rows[ik - kb];
+                if (r == nullptr) {
+                    const char * src = mc_li_lazy_row(lz, ik);
+                    if (lz_to_float != nullptr) {
+                        float * out = tl_rows.data() + (size_t) (ik - kb)*n_embd;
+                        if (lz->src[0]->type == GGML_TYPE_Q8_0) {
+                            mc_li_q8_0_to_f32((const block_q8_0 *) src, out, n_embd);
+                        } else {
+                            lz_to_float(src, out, n_embd);
+                        }
+                        r = out;
+                    } else {
+                        r = (const float *) src;
+                    }
+                }
+                return r;
+            };
+            auto m_row_of = [&](int t) {
+                return (const ggml_fp16_t *) ((const char *) m->data + t*m->nb[1] + (s % m->ne[3])*m->nb[3]);
+            };
+            auto dst_row_of = [&](int t) {
+                return (float *) ((char *) dst->data + t*dst->nb[1] + s*dst->nb[3]);
+            };
+            auto w_row_of = [&](int t) {
+                return (const float *) ((const char *) w->data + t*w->nb[1] + s*w->nb[3]);
+            };
+            // keys j0.. of the block for token t
+            auto token_keys = [&](int t, int j0) {
+                const ggml_fp16_t * m_row = m_row_of(t);
+                float * dst_row = dst_row_of(t);
+                const float * w_row = w_row_of(t);
                 const char * q_tok = (const char *) q->data + t*q->nb[2] + s*q->nb[3];
                 // the keys this token sees, then two at a time
                 int   live[MC_LI_KB];
                 float lmv[MC_LI_KB];
                 int   nl = 0;
-                for (int j = 0; j < nk; ++j) {
+                for (int j = j0; j < nk; ++j) {
                     const int ik = kb + j;
                     const float mv = GGML_CPU_FP16_TO_FP32(m_row[ik]);
                     if (mv == -INFINITY) {
@@ -17835,8 +18140,8 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
                 }
                 int j = 0;
                 for (; j + 1 < nl; j += 2) {
-                    const float * ka = (const float *) ((const char *) k->data + live[j]*k->nb[2]     + s*k->nb[3]);
-                    const float * kc = (const float *) ((const char *) k->data + live[j + 1]*k->nb[2] + s*k->nb[3]);
+                    const float * ka = key(live[j]);
+                    const float * kc = key(live[j + 1]);
                     __m128 sa = _mm_setzero_ps();
                     __m128 sc = _mm_setzero_ps();
                     for (int h = 0; h < n_head; ++h) {
@@ -17849,7 +18154,7 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
                     dst_row[live[j + 1]] = _mm_cvtss_f32(sc) + lmv[j + 1];
                 }
                 if (j < nl) {
-                    const float * ka = (const float *) ((const char *) k->data + live[j]*k->nb[2] + s*k->nb[3]);
+                    const float * ka = key(live[j]);
                     __m128 sa = _mm_setzero_ps();
                     for (int h = 0; h < n_head; ++h) {
                         const float qa = mc_li_dot_f32(n_embd, (const float *) (q_tok + h*q->nb[1]), ka);
@@ -17857,6 +18162,52 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
                     }
                     dst_row[live[j]] = _mm_cvtss_f32(sa) + lmv[j];
                 }
+            };
+            int t = 0;
+            if (mc_li_tile_enabled()) {
+                const int nk4 = nk & ~3;
+                for (; t + 1 < n_tokens; t += 2) {
+                    const ggml_fp16_t * m_row[2] = { m_row_of(t), m_row_of(t + 1) };
+                    float * dst_row[2] = { dst_row_of(t), dst_row_of(t + 1) };
+                    const float * w_row[2] = { w_row_of(t), w_row_of(t + 1) };
+                    const char * q_tok[2] = { (const char *) q->data + t*q->nb[2] + s*q->nb[3],
+                                              (const char *) q->data + (t + 1)*q->nb[2] + s*q->nb[3] };
+                    for (int j = 0; j < nk4; j += 4) {
+                        const int ik = kb + j;
+                        float mv[2][4];
+                        bool any = false;
+                        for (int tt = 0; tt < 2; ++tt) {
+                            for (int jj = 0; jj < 4; ++jj) {
+                                mv[tt][jj] = GGML_CPU_FP16_TO_FP32(m_row[tt][ik + jj]);
+                                any |= mv[tt][jj] != -INFINITY;
+                            }
+                        }
+                        if (!any) {
+                            for (int tt = 0; tt < 2; ++tt) {
+                                for (int jj = 0; jj < 4; ++jj) {
+                                    dst_row[tt][ik + jj] = -INFINITY;
+                                }
+                            }
+                            continue;
+                        }
+                        const float * kr[4] = { key(ik), key(ik + 1), key(ik + 2), key(ik + 3) };
+                        const __m256 sc = mc_li_tile_scores(n_embd, n_head, q_tok[0], q_tok[1], q->nb[1], kr, w_row[0], w_row[1]);
+                        float sv[8];
+                        _mm256_storeu_ps(sv, sc);
+                        for (int tt = 0; tt < 2; ++tt) {
+                            for (int jj = 0; jj < 4; ++jj) {
+                                dst_row[tt][ik + jj] = mv[tt][jj] == -INFINITY ? -INFINITY : sv[4*tt + jj] + mv[tt][jj];
+                            }
+                        }
+                    }
+                    if (nk4 < nk) {
+                        token_keys(t, nk4);
+                        token_keys(t + 1, nk4);
+                    }
+                }
+            }
+            for (; t < n_tokens; ++t) {
+                token_keys(t, 0);
             }
         }
     }
@@ -17917,12 +18268,37 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    const ggml_tensor * lz = mc_li_lazy_rows(k);
 #if GGML_HC_USE_AVX2
     if (k->type == GGML_TYPE_F32 && n_embd % 32 == 0 && mc_li_block_enabled()) {
-        mc_lightning_indexer_blocked(dst, ith, nth);
+        struct ggml_threadpool * tp = nullptr;
+        if (nth > 1 && mc_li_dyn_enabled()) {
+            tp = params->threadpool;
+            if (ith == 0) {
+                ggml_threadpool_chunk_set(tp, nth);
+            }
+            ggml_barrier(tp);
+        }
+        mc_lightning_indexer_blocked(dst, ith, nth, lz, tp);
         return;
     }
 #endif
+    if (lz != nullptr) {
+        // the other paths read the gathered rows: write them as GET_ROWS would have
+        ggml_to_float_t const tf = lz->src[0]->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(lz->src[0]->type)->to_float;
+        const int64_t n_rows = lz->src[1]->ne[0];
+        const int64_t dr_g   = (n_rows + nth - 1)/nth;
+        for (int64_t i = dr_g*ith; i < MIN(n_rows, dr_g*(ith + 1)); ++i) {
+            const char * src = mc_li_lazy_row(lz, i);
+            float * out = (float *) ((char *) lz->data + i*lz->nb[1]);
+            if (tf != nullptr) {
+                tf(src, out, n_embd);
+            } else {
+                memcpy(out, src, n_embd*sizeof(float));
+            }
+        }
+        ggml_barrier(params->threadpool);
+    }
 
     static const bool use_fast_idx = []() {
         const char * e = std::getenv("MODCHIP_FAST_IDX");
