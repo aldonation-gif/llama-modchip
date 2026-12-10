@@ -18053,6 +18053,26 @@ static bool mc_li_dyn_enabled(void) {
     return en;
 }
 
+// modchip: MODCHIP_LI_DEC_BLOCK=0 keeps blocks of 16 keys for every batch; unset or 1: blocks of up to 64 keys for
+// batches of at most 8 tokens on hosts without AVX-512; 2: on every AVX2 host. A decode batch has little work per key,
+// so with 16-key blocks the threads take the shared counter ~1500 times per layer at 98K tokens of context. Only the
+// split of the keys changes: each score is computed by one thread with the same arithmetic.
+#define MC_LI_KB_DEC     64
+#define MC_LI_KB_MAX     64
+#define MC_LI_DEC_TOKENS 8
+static bool mc_li_dec_block_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_LI_DEC_BLOCK");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__AVX512F__)
+        return v == 2;
+#else
+        return v >= 1;
+#endif
+    }();
+    return en;
+}
+
 static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int nth, const ggml_tensor * lz,
                                          struct ggml_threadpool * tp) {
     const ggml_tensor * q = dst->src[0];
@@ -18066,7 +18086,7 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
     const int n_stream = q->ne[3];
     const int nr       = k->ne[2];
 
-    const int kbs  = MAX(1, MIN(MC_LI_KB, nr/(4*nth)));
+    const int kbs  = MAX(1, MIN(mc_li_dec_block_enabled() && n_tokens <= MC_LI_DEC_TOKENS ? MC_LI_KB_DEC : MC_LI_KB, nr/(4*nth)));
     const int n_kb = (nr + kbs - 1)/kbs;
 
     // lazy gather: the rows of a block are converted from the source once, when a token first needs them
@@ -18074,8 +18094,8 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
     ggml_to_float_t lz_to_float = nullptr;
     if (lz != nullptr && lz->src[0]->type != GGML_TYPE_F32) {
         lz_to_float = ggml_get_type_traits(lz->src[0]->type)->to_float;
-        if (tl_rows.size() < (size_t) MC_LI_KB*n_embd) {
-            tl_rows.resize((size_t) MC_LI_KB*n_embd);
+        if (tl_rows.size() < (size_t) MC_LI_KB_MAX*n_embd) {
+            tl_rows.resize((size_t) MC_LI_KB_MAX*n_embd);
         }
     }
 
@@ -18086,7 +18106,7 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
         {
             const int kb = ib*kbs;
             const int nk = MIN(kbs, nr - kb);
-            const float * k_rows[MC_LI_KB] = {};
+            const float * k_rows[MC_LI_KB_MAX] = {};
             auto key = [&](int ik) -> const float * {
                 if (lz == nullptr) {
                     return (const float *) ((const char *) k->data + ik*k->nb[2] + s*k->nb[3]);
@@ -18124,8 +18144,8 @@ static void mc_lightning_indexer_blocked(const ggml_tensor * dst, int ith, int n
                 const float * w_row = w_row_of(t);
                 const char * q_tok = (const char *) q->data + t*q->nb[2] + s*q->nb[3];
                 // the keys this token sees, then two at a time
-                int   live[MC_LI_KB];
-                float lmv[MC_LI_KB];
+                int   live[MC_LI_KB_MAX];
+                float lmv[MC_LI_KB_MAX];
                 int   nl = 0;
                 for (int j = j0; j < nk; ++j) {
                     const int ik = kb + j;
