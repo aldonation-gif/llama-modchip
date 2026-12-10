@@ -1252,6 +1252,8 @@ static inline void ggml_deinterleave_f32(
 // ggml_compute_forward_mul_mat
 
 static MC_TLS void * g_tls_q8_wdata = NULL;
+// modchip: set while MODCHIP_F32W_BF16=3 runs the stock F32 matmul for its comparison
+static MC_TLS bool g_tls_mc_f32w_stock = false;
 static MC_TLS bool   g_tls_q8_valid = false;
 
 // modchip: MODCHIP_MM_Q8_LARGE=0 quantizes the F32 src1 of every MUL_MAT larger than a q8 cache slot (the prefill
@@ -2235,6 +2237,35 @@ void ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#if defined(__AVX2__) && defined(__FMA__)
+    // modchip: F32 weights with bf16 values read as bf16 by 1-8 column matmuls (MODCHIP_F32W_BF16, see ops.cpp)
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && ne11 <= 8 && !params->use_ref && !g_tls_mc_f32w_stock) {
+        const int mc_f32w_mode = ggml_mc_f32w_bf16_mode();
+        if (mc_f32w_mode != 0) {
+#if GGML_USE_LLAMAFILE
+            // the stock path: tinyBLAS for 2+ contiguous columns and rows % 4 == 0, else ggml_vec_dot_f32
+            const bool mc_tiny = ne11 >= 2 && ggml_is_contiguous(src1) && (ne01 % 4) == 0;
+#else
+            const bool mc_tiny = false;
+#endif
+            if (mc_f32w_mode == 3) {
+                if (ggml_mc_f32w_bf16_eligible(dst)) {
+                    g_tls_mc_f32w_stock = true;
+                    ggml_compute_forward_mul_mat(params, dst);
+                    g_tls_mc_f32w_stock = false;
+                    ggml_barrier(params->threadpool);
+                    if (ith == 0) {
+                        ggml_mc_f32w_bf16_check(dst, mc_tiny);
+                    }
+                    return;
+                }
+            } else if (ggml_mc_mul_mat_f32w_bf16(params, dst, mc_tiny)) {
+                return;
+            }
+        }
+    }
+#endif
 
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE

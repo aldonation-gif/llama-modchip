@@ -12,6 +12,9 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -18392,3 +18395,262 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// modchip: MODCHIP_F32W_BF16. An F32 weight whose values are all bf16 (the low 16 bits of every float are zero, as in
+// the qwen4exp MoE router ffn_gate_inp) is also kept as bf16, and matmuls with 1-8 columns read that copy: half the
+// bytes. Each bf16 widens back to the same float and the dots keep the order of the path they replace (the 4 chains
+// and GGML_F32x8_REDUCE of ggml_vec_dot_f32, or one chain and hsum per output in the tinyBLAS f32 tiles), so the
+// output is bit-identical. Unset or 1: on for AVX2 hosts without AVX-512; 0: off; 2: on every AVX2 host; 3: the stock
+// path runs and every value is compared with the bf16 path (mismatches to stderr).
+#if defined(__AVX2__) && defined(__FMA__)
+int ggml_mc_f32w_bf16_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("MODCHIP_F32W_BF16");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        if (v == 3) {
+            return 3;
+        }
+#if defined(__AVX512F__)
+        return v == 2 ? 1 : 0;
+#else
+        return v >= 1 ? 1 : 0;
+#endif
+    }();
+    return mode;
+}
+
+namespace {
+struct mc_bf16_shadow {
+    const void *          data;
+    ggml_backend_buffer_t buf;
+    size_t                buf_size;
+    int64_t               ne0;
+    int64_t               ne1;
+    float                 head[16];
+    std::vector<uint16_t> bf; // empty: some value is not a bf16
+};
+// the copies are published in slots that the threads read without a lock (one lock per call and thread cost more
+// than the bytes saved) and are never freed: an entry whose tensor is gone is replaced by a newer slot
+constexpr int                        MC_BF16_SLOTS = 1024;
+std::atomic<mc_bf16_shadow *>        mc_bf16_slots[MC_BF16_SLOTS];
+std::atomic<int>                     mc_bf16_nslots{0};
+std::mutex                           mc_bf16_shadow_mtx;
+}
+
+// the newest slot of w->data: 1 it matches w, 0 it is stale, -1 none
+static int mc_bf16_shadow_find(const ggml_tensor * w, const float * head, size_t buf_size, const uint16_t ** out) {
+    for (int i = mc_bf16_nslots.load(std::memory_order_acquire) - 1; i >= 0; --i) {
+        const mc_bf16_shadow * e = mc_bf16_slots[i].load(std::memory_order_acquire);
+        if (e == nullptr || e->data != w->data) {
+            continue;
+        }
+        if (e->buf == w->buffer && e->buf_size == buf_size && e->ne0 == w->ne[0] && e->ne1 == w->ne[1] &&
+                memcmp(e->head, head, 16*sizeof(float)) == 0) {
+            *out = e->bf.empty() ? nullptr : e->bf.data();
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+// the bf16 copy of w, made on first use; nullptr if a value of w is not a bf16
+static const uint16_t * mc_bf16_shadow_get(const ggml_tensor * w) {
+    float head[16];
+    memcpy(head, w->data, sizeof(head));
+    const size_t buf_size = ggml_backend_buffer_get_size(w->buffer);
+    const uint16_t * r = nullptr;
+    if (mc_bf16_shadow_find(w, head, buf_size, &r) == 1) {
+        return r;
+    }
+    std::lock_guard<std::mutex> lock(mc_bf16_shadow_mtx);
+    if (mc_bf16_shadow_find(w, head, buf_size, &r) == 1) {
+        return r;
+    }
+    const int n_slots = mc_bf16_nslots.load(std::memory_order_relaxed);
+    if (n_slots >= MC_BF16_SLOTS) {
+        return nullptr;
+    }
+    auto * e = new mc_bf16_shadow();
+    e->data     = w->data;
+    e->buf      = w->buffer;
+    e->buf_size = buf_size;
+    e->ne0      = w->ne[0];
+    e->ne1      = w->ne[1];
+    memcpy(e->head, head, sizeof(head));
+    const int64_t    n = w->ne[0]*w->ne[1];
+    const uint32_t * u = (const uint32_t *) w->data;
+    bool ok = true;
+    for (int64_t i = 0; i < n && ok; ++i) {
+        ok = (u[i] & 0xFFFFu) == 0;
+    }
+    if (ok) {
+        e->bf.resize((size_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            e->bf[(size_t) i] = (uint16_t) (u[i] >> 16);
+        }
+    }
+    mc_bf16_slots[n_slots].store(e, std::memory_order_release);
+    mc_bf16_nslots.store(n_slots + 1, std::memory_order_release);
+    return ok ? e->bf.data() : nullptr;
+}
+
+static inline __m256 mc_bf16x8_to_f32(const uint16_t * p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) p)), 16));
+}
+
+// ggml_vec_dot_f32 (AVX: 4 accumulators of 8 lanes over steps of 32, GGML_F32x8_REDUCE) of a bf16 row with y
+static inline float mc_dot_bf16w_vec(int64_t n, const uint16_t * w, const float * y) {
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    for (int64_t i = 0; i < n; i += 32) {
+        s0 = _mm256_fmadd_ps(mc_bf16x8_to_f32(w + i),      _mm256_loadu_ps(y + i),      s0);
+        s1 = _mm256_fmadd_ps(mc_bf16x8_to_f32(w + i + 8),  _mm256_loadu_ps(y + i + 8),  s1);
+        s2 = _mm256_fmadd_ps(mc_bf16x8_to_f32(w + i + 16), _mm256_loadu_ps(y + i + 16), s2);
+        s3 = _mm256_fmadd_ps(mc_bf16x8_to_f32(w + i + 24), _mm256_loadu_ps(y + i + 24), s3);
+    }
+    s0 = _mm256_add_ps(s0, s2);
+    s1 = _mm256_add_ps(s1, s3);
+    s0 = _mm256_add_ps(s0, s1);
+    const __m128 t0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+    const __m128 t1 = _mm_hadd_ps(t0, t0);
+    return _mm_cvtss_f32(_mm_hadd_ps(t1, t1));
+}
+
+// the tinyBLAS f32 hsum
+static inline float mc_hsum_tinyblas(__m256 v) {
+    __m128 x = _mm_add_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+    x = _mm_add_ss(x, _mm_movehdup_ps(x));
+    return _mm_cvtss_f32(x);
+}
+
+// rows [r0, r1) x N columns as the tinyBLAS f32 tiles: per output one 8-lane FMA chain over k in steps of 8, then hsum
+template <int N>
+static void mc_rows_bf16w_tiny(int64_t r0, int64_t r1, int64_t k, const uint16_t * wb, const float * y, int64_t ldy,
+                               float * c, int64_t ldc) {
+    for (int64_t r = r0; r < r1; ++r) {
+        const uint16_t * w = wb + r*k;
+        __m256 acc[N];
+        for (int j = 0; j < N; ++j) {
+            acc[j] = _mm256_setzero_ps();
+        }
+        for (int64_t l = 0; l < k; l += 8) {
+            const __m256 a = mc_bf16x8_to_f32(w + l);
+            for (int j = 0; j < N; ++j) {
+                acc[j] = _mm256_fmadd_ps(a, _mm256_loadu_ps(y + j*ldy + l), acc[j]);
+            }
+        }
+        for (int j = 0; j < N; ++j) {
+            c[j*ldc + r] = mc_hsum_tinyblas(acc[j]);
+        }
+    }
+}
+
+static void mc_rows_bf16w(int64_t r0, int64_t r1, const ggml_tensor * dst, const uint16_t * wb, bool tiny) {
+    const ggml_tensor * src1 = dst->src[1];
+    const int64_t k   = src1->ne[0];
+    const int64_t n   = src1->ne[1];
+    const int64_t ldy = (int64_t) (src1->nb[1]/sizeof(float));
+    const int64_t ldc = (int64_t) (dst->nb[1]/sizeof(float));
+    const float * y   = (const float *) src1->data;
+    float       * c   = (float *) dst->data;
+    if (!tiny) {
+        for (int64_t j = 0; j < n; ++j) {
+            for (int64_t r = r0; r < r1; ++r) {
+                c[j*ldc + r] = mc_dot_bf16w_vec(k, wb + r*k, y + j*ldy);
+            }
+        }
+        return;
+    }
+    switch (n) {
+        case 2: mc_rows_bf16w_tiny<2>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 3: mc_rows_bf16w_tiny<3>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 4: mc_rows_bf16w_tiny<4>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 5: mc_rows_bf16w_tiny<5>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 6: mc_rows_bf16w_tiny<6>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 7: mc_rows_bf16w_tiny<7>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        case 8: mc_rows_bf16w_tiny<8>(r0, r1, k, wb, y, ldy, c, ldc); break;
+        default: GGML_ABORT("mc_rows_bf16w: bad column count");
+    }
+}
+
+// the matmul shape the bf16 path takes (the weight values are checked in mc_bf16_shadow_get)
+static bool mc_f32w_bf16_shape_ok(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        dst->src[2] == nullptr && src0->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src0->ne[0] % 32 == 0 && src0->ne[0]*src0->ne[1] >= 65536 && src1->ne[0] == src0->ne[0] &&
+        src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && dst->ne[0] == src0->ne[1];
+}
+
+bool ggml_mc_f32w_bf16_eligible(const struct ggml_tensor * dst) {
+    return mc_f32w_bf16_shape_ok(dst) && mc_bf16_shadow_get(dst->src[0]) != nullptr;
+}
+
+bool ggml_mc_mul_mat_f32w_bf16(const struct ggml_compute_params * params, struct ggml_tensor * dst, bool tiny) {
+    if (!mc_f32w_bf16_shape_ok(dst)) {
+        return false;
+    }
+    const uint16_t * wb = mc_bf16_shadow_get(dst->src[0]);
+    if (wb == nullptr) {
+        return false;
+    }
+    const int ith = params->ith;
+    const int nth = params->nth;
+    struct ggml_threadpool * tp = params->threadpool;
+    if (nth > 1) {
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(tp, nth);
+        }
+        ggml_barrier(tp);
+    }
+    const int64_t m  = dst->src[0]->ne[1];
+    const int64_t rb = 8;
+    const int64_t nchunk = (m + rb - 1)/rb;
+    for (int64_t ch = ith; ch < nchunk; ch = nth > 1 ? ggml_threadpool_chunk_add(tp, 1) : ch + 1) {
+        mc_rows_bf16w(ch*rb, std::min(m, ch*rb + rb), dst, wb, tiny);
+    }
+    return true;
+}
+
+void ggml_mc_f32w_bf16_check(const struct ggml_tensor * dst, bool tiny) {
+    static std::atomic<int64_t> n_calls{0};
+    static std::atomic<int64_t> n_bad_calls{0};
+    static std::atomic<int64_t> n_values{0};
+    const uint16_t * wb = mc_bf16_shadow_get(dst->src[0]);
+    if (wb == nullptr) {
+        return;
+    }
+    const int64_t m   = dst->src[0]->ne[1];
+    const int64_t n   = dst->src[1]->ne[1];
+    const int64_t ldc = (int64_t) (dst->nb[1]/sizeof(float));
+    std::vector<float> ref((size_t) (n*ldc));
+    ggml_tensor tmp = *dst;
+    tmp.data = ref.data();
+    mc_rows_bf16w(0, m, &tmp, wb, tiny);
+    int64_t bad = 0;
+    for (int64_t j = 0; j < n; ++j) {
+        bad += memcmp(ref.data() + j*ldc, (const float *) dst->data + j*ldc, (size_t) m*sizeof(float)) != 0 ? 1 : 0;
+    }
+    const int64_t calls = ++n_calls;
+    n_values += m*n;
+    if (bad != 0) {
+        const int64_t nb = ++n_bad_calls;
+        if (nb <= 20) {
+            fprintf(stderr, "[MODCHIP_F32W_BF16 check] %s: %lld x %lld (%s): %lld columns differ\n", dst->name,
+                    (long long) m, (long long) n, tiny ? "tinyBLAS order" : "vec_dot order", (long long) bad);
+        }
+    }
+    if (calls % 1000 == 0) {
+        fprintf(stderr, "[MODCHIP_F32W_BF16 check] %lld calls, %lld values, %lld calls with differences\n",
+                (long long) calls, (long long) n_values.load(), (long long) n_bad_calls.load());
+    }
+}
+#endif
