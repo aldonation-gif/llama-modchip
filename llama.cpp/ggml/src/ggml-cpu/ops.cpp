@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <vector>
@@ -12131,6 +12132,329 @@ static bool mc_fa_tail_split_enabled(void) {
     return en;
 }
 
+#if GGML_FA_USE_AVX2
+// modchip: MODCHIP_FA_QSA_ROWS. With the QSA selection of qwen4exp (the kq_mask_qsa masks) every query row sees its own
+// ~2k cells, in pools of 4 spread over the whole context. The tiled FA went over every 64-cell KV tile for each tile of
+// query rows and computed on the columns any of its rows sees, so its time grew with the context even though the cells
+// per row do not (at 34K: 7.6 s of a 15.6 s prefill ubatch; smaller query tiles did not help, the per-tile work grows
+// instead). Here each query row goes alone over the KV tiles where it has visible cells, on those cells only, with the 8
+// query heads of a KV head in the 8 lanes. Per row and head these are the operations of the sparse tiles of the tiled FA,
+// in the same order: QK as the FMA chain over DK from 0, the scale product then the mask add, the tile max, the rescale
+// by the same exp when the max grows, ggml_v_expf against the running max, the tile sum with the adds of
+// ggml_vec_soft_max_f32 for each 8 columns (zeros for the hidden ones) in double, PV as the FMA chain over the visible
+// cells in cell order, then 1/S. A row's result does not depend on the other rows of its tile in the tiled FA, so the
+// output is bit-identical. Unset or 1: on for the kq_mask_qsa masks that reach the tiled FA (>= 64 query rows, no sinks,
+// bias, softcap, ALiBi or kv_rows; K and V f32, f16 or q8_0; query heads per KV head a multiple of 8) once the last row
+// of the ubatch sees at most 60% of the cells; 0: off; 2: the tiled FA runs, then every row is computed here too and
+// compared bit for bit (the mismatches go to stderr). Qwen4-35B-A3B, i7-1255U, prefill of 18K tokens: FA per ubatch
+// at the end 6.0 -> 1.3 s, 42.8 -> 53.4 t/s; 4K unchanged.
+static int mc_fa_qsa_rows_mode(void) {
+    static const int mode = [] {
+        const char * e = getenv("MODCHIP_FA_QSA_ROWS");
+        const int v = (e && e[0] != '\0') ? atoi(e) : 1;
+        return v < 0 ? 0 : (v > 2 ? 2 : v);
+    }();
+    return mode;
+}
+
+static bool mc_fa_qsa_rows_ok(const ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || strncmp(mask->name, "kq_mask_qsa", 11) != 0) {
+        return false;
+    }
+    if (dst->src[4] != nullptr || dst->src[5] != nullptr || dst->src[6] != nullptr) {
+        return false;
+    }
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+    auto type_ok = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0; };
+    const int64_t DK = k->ne[0];
+    const int64_t DV = v->ne[0];
+    return q->type == GGML_TYPE_F32 && type_ok(k->type) && type_ok(v->type) &&
+           DK % 32 == 0 && DV % 64 == 0 && DK <= 512 && DV <= 512 &&
+           k->ne[2] == v->ne[2] && q->ne[2] % k->ne[2] == 0 && (q->ne[2] / k->ne[2]) % 8 == 0 &&
+           mask->ne[0] >= k->ne[1] && q->ne[3] % k->ne[3] == 0 && q->ne[3] % v->ne[3] == 0;
+}
+
+// the cells of mask row i1 (stream iq3) that are not -inf
+static int64_t mc_fa_qsa_n_visible(const ggml_tensor * mask, int64_t i1, int64_t iq3, int64_t n_kv) {
+    const ggml_fp16_t * mrow = (const ggml_fp16_t *) ((const char *) mask->data + i1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
+    const __m256i ninf = _mm256_set1_epi16((short) 0xFC00);
+    int64_t n = 0;
+    int64_t c = 0;
+    for (; c + 16 <= n_kv; c += 16) {
+        const __m256i mv = _mm256_loadu_si256((const __m256i *) (mrow + c));
+        n += 16 - __builtin_popcount((uint32_t) _mm256_movemask_epi8(_mm256_cmpeq_epi16(mv, ninf)))/2;
+    }
+    for (; c < n_kv; ++c) {
+        n += GGML_CPU_FP16_TO_FP32(mrow[c]) != -INFINITY;
+    }
+    return n;
+}
+
+// a K or V row as f32, with the conversions of the tiled FA (exact for these types)
+static inline void mc_fa_qsa_load_row(ggml_type t, const char * src, float * dst, int64_t n) {
+    if (t == GGML_TYPE_F32) {
+        memcpy(dst, src, n*sizeof(float));
+    } else if (t == GGML_TYPE_F16) {
+        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src, dst, n);
+    } else {
+        const bool ok = fa_avx2_dequant_row(t, src, dst, n);
+        GGML_ASSERT(ok);
+    }
+}
+
+// NC columns: X[j] (8 heads) = the FMA chain over DK of Qt (DK x 8 heads) with the K row Kf[j]
+template <int NC>
+static inline void mc_fa_qsa_qk(const float * Qt, const float * Kf, int64_t DK, int64_t ks, float * X) {
+    __m256 acc[NC];
+    for (int j = 0; j < NC; ++j) {
+        acc[j] = _mm256_setzero_ps();
+    }
+    for (int64_t dk = 0; dk < DK; ++dk) {
+        const __m256 qv = _mm256_loadu_ps(Qt + dk*8);
+        for (int j = 0; j < NC; ++j) {
+            acc[j] = _mm256_fmadd_ps(qv, _mm256_broadcast_ss(Kf + j*ks + dk), acc[j]);
+        }
+    }
+    for (int j = 0; j < NC; ++j) {
+        _mm256_storeu_ps(X + j*8, acc[j]);
+    }
+}
+
+// query row i1 of stream iq3, every head; out == nullptr: into dst, else into out ([n_head][DV], for the check)
+static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, float * out) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
+    static_assert(KV_TILE_SZ % 8 == 0, "the tile sum goes by 8 columns");
+
+    const int64_t DK        = k->ne[0];
+    const int64_t DV        = v->ne[0];
+    const int64_t n_kv      = k->ne[1];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t rk2       = q->ne[2] / n_head_kv;
+    const int64_t ik3       = iq3 / (q->ne[3] / k->ne[3]);
+    const int64_t iv3       = iq3 / (q->ne[3] / v->ne[3]);
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    static thread_local std::vector<int32_t> tl_vis;
+    static thread_local std::vector<float>   tl_vism;
+    static thread_local std::vector<float>   tl_buf;
+    if ((int64_t) tl_vis.size() < n_kv) {
+        tl_vis.resize(n_kv);
+        tl_vism.resize(n_kv);
+    }
+    // the K rows go 8 at a time and the V rows 16 at a time, so that they stay in L1 with Qt and VKQt; the rows are
+    // 16 floats longer than DK and DV, so that the 1 KB rows do not fall on the same L1 sets
+    static constexpr int KB = 8;
+    static constexpr int VB = 16;
+    const int64_t ks = DK + 16;
+    const int64_t vs = DV + 16;
+    const size_t n_buf = (size_t) DK*8 + DV*8 + KB*ks + VB*vs + KV_TILE_SZ*8;
+    if (tl_buf.size() < n_buf) {
+        tl_buf.resize(n_buf);
+    }
+    float * Qt   = tl_buf.data();
+    float * VKQt = Qt   + DK*8;
+    float * Kf   = VKQt + DV*8;
+    float * Vf   = Kf   + KB*ks;
+    float * X    = Vf   + VB*vs;
+
+    // the visible columns of the row (not -inf), in cell order, with their mask values
+    const ggml_fp16_t * mrow = (const ggml_fp16_t *) ((const char *) mask->data + i1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
+    int32_t * vis  = tl_vis.data();
+    float   * vism = tl_vism.data();
+    int64_t n_vis = 0;
+    {
+        const __m256i ninf = _mm256_set1_epi16((short) 0xFC00);
+        int64_t c = 0;
+        for (; c + 16 <= n_kv; c += 16) {
+            const __m256i mv = _mm256_loadu_si256((const __m256i *) (mrow + c));
+            uint32_t bits = ~(uint32_t) _mm256_movemask_epi8(_mm256_cmpeq_epi16(mv, ninf));
+            while (bits) {
+                const int b = __builtin_ctz(bits);
+                vis[n_vis]  = (int32_t) (c + b/2);
+                vism[n_vis] = GGML_CPU_FP16_TO_FP32(mrow[c + b/2]);
+                n_vis++;
+                bits &= ~(3u << (b & ~1));
+            }
+        }
+        for (; c < n_kv; ++c) {
+            const float m = GGML_CPU_FP16_TO_FP32(mrow[c]);
+            if (m != -INFINITY) {
+                vis[n_vis]  = (int32_t) c;
+                vism[n_vis] = m;
+                n_vis++;
+            }
+        }
+    }
+
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const bool   exact  = mc_fa_exact_exp_enabled();
+
+    for (int64_t ih = 0; ih < n_head_kv; ++ih) {
+        const char * k_base = (const char *) k->data + ih*k->nb[2] + ik3*k->nb[3];
+        const char * v_base = (const char *) v->data + ih*v->nb[2] + iv3*v->nb[3];
+        for (int64_t h0 = ih*rk2; h0 < (ih + 1)*rk2; h0 += 8) {
+            for (int l = 0; l < 8; ++l) {
+                const float * pq = (const float *) ((const char *) q->data + i1*q->nb[1] + (h0 + l)*q->nb[2] + iq3*q->nb[3]);
+                for (int64_t dk = 0; dk < DK; ++dk) {
+                    Qt[dk*8 + l] = pq[dk];
+                }
+            }
+            memset(VKQt, 0, DV*8*sizeof(float));
+            __m256 Mv = _mm256_set1_ps(-INFINITY);
+            __m256 Sv = _mm256_setzero_ps();
+
+            for (int64_t a = 0; a < n_vis; ) {
+                const int32_t tile = vis[a] / KV_TILE_SZ;
+                int64_t e = a + 1;
+                while (e < n_vis && vis[e] / KV_TILE_SZ == tile) {
+                    e++;
+                }
+                const int m = (int) (e - a);
+
+                // QK on the visible cells of the tile
+                int j = 0;
+                while (j < m) {
+                    const int nc = m - j >= 8 ? 8 : (m - j >= 4 ? 4 : 1);
+                    for (int i = 0; i < nc; ++i) {
+                        mc_fa_qsa_load_row(k->type, k_base + vis[a + j + i]*k->nb[1], Kf + i*ks, DK);
+                    }
+                    if (nc == 8) {
+                        mc_fa_qsa_qk<8>(Qt, Kf, DK, ks, X + j*8);
+                    } else if (nc == 4) {
+                        mc_fa_qsa_qk<4>(Qt, Kf, DK, ks, X + j*8);
+                    } else {
+                        mc_fa_qsa_qk<1>(Qt, Kf, DK, ks, X + j*8);
+                    }
+                    j += nc;
+                }
+
+                // scale, mask, tile max
+                __m256 tmax = _mm256_set1_ps(-INFINITY);
+                for (j = 0; j < m; ++j) {
+                    __m256 x = _mm256_mul_ps(_mm256_loadu_ps(X + j*8), vscale);
+                    __asm__("" : "+x"(x));
+                    x = _mm256_add_ps(x, _mm256_set1_ps(vism[a + j]));
+                    _mm256_storeu_ps(X + j*8, x);
+                    tmax = _mm256_max_ps(tmax, x);
+                }
+
+                // rescale the heads whose max grows
+                const __m256 Mnew = _mm256_max_ps(Mv, tmax);
+                const int grow = _mm256_movemask_ps(_mm256_cmp_ps(Mnew, Mv, _CMP_GT_OQ));
+                if (grow) {
+                    float mo[8], mn[8], arg[8], ms[8];
+                    _mm256_storeu_ps(mo, Mv);
+                    _mm256_storeu_ps(mn, Mnew);
+                    int n_arg = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        if ((grow >> l) & 1) {
+                            arg[n_arg++] = mo[l] - mn[l];
+                        }
+                    }
+                    float ex[8];
+                    if (exact) {
+                        mc_fa_expf_exact(arg, ex, n_arg);
+                    } else {
+                        for (int i = 0; i < n_arg; ++i) {
+                            ex[i] = expf(arg[i]);
+                        }
+                    }
+                    for (int l = 0, i = 0; l < 8; ++l) {
+                        ms[l] = ((grow >> l) & 1) ? ex[i++] : 1.0f;
+                    }
+                    const __m256 msv = _mm256_loadu_ps(ms);
+                    for (int64_t d = 0; d < DV; ++d) {
+                        _mm256_storeu_ps(VKQt + d*8, _mm256_mul_ps(_mm256_loadu_ps(VKQt + d*8), msv));
+                    }
+                    Sv = _mm256_mul_ps(Sv, msv);
+                }
+                Mv = Mnew;
+
+                // the probabilities, and the tile sum by 8 columns as ggml_vec_soft_max_f32 adds them
+                for (j = 0; j < m; ++j) {
+                    _mm256_storeu_ps(X + j*8, ggml_v_expf(_mm256_sub_ps(_mm256_loadu_ps(X + j*8), Mnew)));
+                }
+                __m256d s_lo = _mm256_setzero_pd();
+                __m256d s_hi = _mm256_setzero_pd();
+                for (j = 0; j < m; ) {
+                    const int32_t chunk = vis[a + j] / 8;
+                    __m256 E[8];
+                    for (int i = 0; i < 8; ++i) {
+                        E[i] = _mm256_setzero_ps();
+                    }
+                    for (; j < m && vis[a + j] / 8 == chunk; ++j) {
+                        E[vis[a + j] & 7] = _mm256_loadu_ps(X + j*8);
+                    }
+                    const __m256 t = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(E[0], E[4]), _mm256_add_ps(E[2], E[6])),
+                                                   _mm256_add_ps(_mm256_add_ps(E[1], E[5]), _mm256_add_ps(E[3], E[7])));
+                    s_lo = _mm256_add_pd(s_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(t)));
+                    s_hi = _mm256_add_pd(s_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(t, 1)));
+                }
+                s_lo = _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(Sv)), s_lo);
+                s_hi = _mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(Sv, 1)), s_hi);
+                Sv = _mm256_set_m128(_mm256_cvtpd_ps(s_hi), _mm256_cvtpd_ps(s_lo));
+
+                // PV on the visible cells, in cell order (VB rows at a time, each element's chain goes on in VKQt)
+                for (int j0 = 0; j0 < m; j0 += VB) {
+                    const int nr = std::min(VB, m - j0);
+                    for (int i = 0; i < nr; ++i) {
+                        mc_fa_qsa_load_row(v->type, v_base + vis[a + j0 + i]*v->nb[1], Vf + i*vs, DV);
+                    }
+                    for (int64_t d0 = 0; d0 < DV; d0 += 8) {
+                        __m256 acc[8];
+                        for (int i = 0; i < 8; ++i) {
+                            acc[i] = _mm256_loadu_ps(VKQt + (d0 + i)*8);
+                        }
+                        for (int jj = 0; jj < nr; ++jj) {
+                            const __m256 p = _mm256_loadu_ps(X + (j0 + jj)*8);
+                            const float * vr = Vf + jj*vs + d0;
+                            for (int i = 0; i < 8; ++i) {
+                                acc[i] = _mm256_fmadd_ps(p, _mm256_broadcast_ss(vr + i), acc[i]);
+                            }
+                        }
+                        for (int i = 0; i < 8; ++i) {
+                            _mm256_storeu_ps(VKQt + (d0 + i)*8, acc[i]);
+                        }
+                    }
+                }
+
+                a = e;
+            }
+
+            // 1/S and the output rows
+            float S[8];
+            _mm256_storeu_ps(S, Sv);
+            for (int l = 0; l < 8; ++l) {
+                const float S_inv = S[l] == 0.0f ? 0.0f : 1.0f / S[l];
+                const int64_t iq2 = h0 + l;
+                float * row = out ? out + iq2*DV
+                                  : (float *) ((char *) dst->data + (iq3*dst->ne[2]*dst->ne[1] + iq2 + i1*dst->ne[1])*dst->nb[1]);
+                for (int64_t d = 0; d < DV; ++d) {
+                    row[d] = VKQt[d*8 + l] * S_inv;
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12367,6 +12691,29 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #endif
 
     if (use_tiled && gqa_fa_active) {
+#if GGML_FA_USE_AVX2
+        // modchip: the kq_mask_qsa masks one query row at a time on its visible cells (see mc_fa_qsa_rows_mode)
+        const int qsa_rows = mc_fa_qsa_rows_mode() > 0 && mc_fa_qsa_rows_ok(dst) ? mc_fa_qsa_rows_mode() : 0;
+        // while the last row sees more than 60% of the cells (the first 2-3k of a prompt, before the selection is a
+        // small part of the context) the tiled FA is faster: its K/V conversion serves 64 rows and 4 heads
+        if (qsa_rows == 1 && mc_fa_qsa_n_visible(dst->src[3], neq1 - 1, 0, nek1)*10 <= nek1*6) {
+            const int64_t n_rows = neq1*neq3;
+            if (disable_chunking_numa || n_rows <= nth) {
+                for (int64_t r = ith; r < n_rows; r += nth) {
+                    mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
+                }
+            } else {
+                if (ith == 0) {
+                    ggml_threadpool_chunk_set(params->threadpool, nth);
+                }
+                ggml_barrier(params->threadpool);
+                for (int64_t r = ith; r < n_rows; r = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
+                }
+            }
+            return;
+        }
+#endif
         const int64_t gqa_blk_alloc = ggml_fa_gqa_blk(neq1, neq2, nek2, nev2, neq3, nek3, nev3);
         int64_t       gqa_blk       = gqa_blk_alloc;
         const int64_t n_q_tiles     = (neq1 + Q_TILE_SZ - 1) / Q_TILE_SZ;
@@ -12437,6 +12784,40 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                 current_tile = ggml_threadpool_chunk_add(params->threadpool, 1);
             }
         }
+#if GGML_FA_USE_AVX2
+        if (qsa_rows == 2) {
+            // the rows of this path against the output of the tiled FA, bit for bit
+            static std::atomic<int64_t> n_bad_rows{0};
+            static std::atomic<int64_t> n_bad_vals{0};
+            ggml_barrier(params->threadpool);
+            static thread_local std::vector<float> tl_out;
+            tl_out.resize((size_t) neq2*DV);
+            for (int64_t r = ith; r < neq1*neq3; r += nth) {
+                const int64_t i1 = r % neq1;
+                const int64_t i3 = r / neq1;
+                mc_fa_qsa_row(dst, i1, i3, tl_out.data());
+                for (int64_t h = 0; h < neq2; ++h) {
+                    const float * ref = (const float *) ((const char *) dst->data + (i3*ne2*ne1 + h + i1*ne1)*nb1);
+                    if (memcmp(ref, tl_out.data() + h*DV, DV*sizeof(float)) != 0) {
+                        int64_t nv = 0;
+                        for (int64_t d = 0; d < DV; ++d) {
+                            nv += memcmp(ref + d, tl_out.data() + h*DV + d, sizeof(float)) != 0;
+                        }
+                        n_bad_rows.fetch_add(1);
+                        n_bad_vals.fetch_add(nv);
+                    }
+                }
+            }
+            ggml_barrier(params->threadpool);
+            if (ith == 0) {
+                fprintf(stderr, "[MODCHIP_FA_QSA_ROWS check] %s: q %lld rows x %lld heads, n_kv %lld: %lld head rows differ (%lld values)\n",
+                        dst->name, (long long) neq1, (long long) neq2, (long long) nek1,
+                        (long long) n_bad_rows.load(), (long long) n_bad_vals.load());
+                n_bad_rows.store(0);
+                n_bad_vals.store(0);
+            }
+        }
+#endif
         return;
     }
 
