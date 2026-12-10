@@ -1,5 +1,7 @@
 #include "llama-graph.h"
 #include "llama-inkling2-fused.h"
+#include "modchip-sparse-down.h"
+#include "modchip-sparse-up.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -2272,8 +2274,40 @@ ggml_tensor * llm_graph_context::build_ffn(
                  int   il) const {
     const llm_arch arch = model.arch;
 
-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
-    cb(tmp, "ffn_up", il);
+    bool up_act_fused = false;
+    ggml_tensor * tmp = nullptr;
+    if (up && !gate && !up_b &&
+        (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+        modchip_sparse_up::is_dense_enabled() &&
+        cur->ne[1] >= 1 && cur->ne[1] <= modchip_sparse_up::max_batch() &&
+        cur->ne[2] == 1 && cur->ne[3] == 1 &&
+        cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+        loras->empty() &&
+        get_input_scale(up) == nullptr &&
+        model.hdmd.rot.find(up) == model.hdmd.rot.end() &&
+        up->extra == nullptr &&
+        !(up->buffer && ggml_backend_buffer_name(up->buffer) && std::strstr(ggml_backend_buffer_name(up->buffer), "REPACK")) &&
+        modchip_ink2::tensor_on_cpu(up)) {
+        ggml_tensor * w_s = get_weight_scale(up);
+        const auto * su = modchip_sparse_up::get_or_build(&model, up, w_s, false);
+        if (su != nullptr) {
+            ggml_tensor * sargs[1] = { cur };
+            tmp = ggml_custom_4d(
+                    ctx0, GGML_TYPE_F32,
+                    up->ne[1], cur->ne[1], 1, 1,
+                    sargs, 1,
+                    type_op == LLM_FFN_RELU_SQR
+                        ? modchip_sparse_up::sparse_up_dense_op<true>
+                        : modchip_sparse_up::sparse_up_dense_op<false>,
+                    GGML_N_TASKS_MAX,
+                    const_cast<modchip_sparse_up::ScreenUp *>(su));
+            up_act_fused = true;
+        }
+    }
+    if (!up_act_fused) {
+        tmp = up ? build_lora_mm(up, cur) : cur;
+        cb(tmp, "ffn_up", il);
+    }
 
     if (up_b) {
         tmp = ggml_add(ctx0, tmp, up_b);
@@ -2366,15 +2400,19 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cb(cur, "ffn_reglu", il);
                 type_gate = LLM_FFN_SEQ;
             } else {
-                cur = ggml_relu(ctx0, cur);
+                if (!up_act_fused) {
+                    cur = ggml_relu(ctx0, cur);
+                }
                 cb(cur, "ffn_relu", il);
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
-                cb(cur, "ffn_relu", il);
+                if (!up_act_fused) {
+                    cur = ggml_relu(ctx0, cur);
+                    cb(cur, "ffn_relu", il);
 
-                cur = ggml_sqr(ctx0, cur);
+                    cur = ggml_sqr(ctx0, cur);
+                }
                 cb(cur, "ffn_sqr(relu)", il);
             } break;
         case LLM_FFN_SWIGLU:
@@ -2420,7 +2458,31 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
-        cur = build_lora_mm(down, cur);
+        ggml_tensor * dense_out = nullptr;
+        if (modchip_sparse_down::is_dense_enabled() &&
+            (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+            !gate && loras->empty() &&
+            get_input_scale(down) == nullptr &&
+            model.hdmd.rot.find(down) == model.hdmd.rot.end() &&
+            cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+            cur->ne[2] == 1 && cur->ne[3] == 1 &&
+            down->extra == nullptr &&
+            !(down->buffer && ggml_backend_buffer_name(down->buffer) && std::strstr(ggml_backend_buffer_name(down->buffer), "REPACK")) &&
+            modchip_ink2::tensor_on_cpu(down)) {
+            ggml_tensor * w_s = get_weight_scale(down);
+            const auto * td = modchip_sparse_down::get_or_build(&model, down, w_s, false);
+            if (td != nullptr) {
+                ggml_tensor * sargs[1] = { cur };
+                dense_out = ggml_custom_4d(
+                        ctx0, GGML_TYPE_F32,
+                        down->ne[1], cur->ne[1], 1, 1,
+                        sargs, 1,
+                        modchip_sparse_down::sparse_dense_down_op,
+                        GGML_N_TASKS_MAX,
+                        const_cast<modchip_sparse_down::TransposedDown *>(td));
+            }
+        }
+        cur = dense_out ? dense_out : build_lora_mm(down, cur);
     }
 
     if (down_b) {
@@ -2639,9 +2701,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selected_experts, "ffn_moe_topk", il);
 
         if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-            // TODO: Use scalar div instead when/if implemented
-            ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-            selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
             probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
         } else {
             probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
@@ -2649,6 +2708,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
         cb(weights, "ffn_moe_weights", il);
+
+        if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+            // the weights are indexed by the experts, the ids below select the adjugate experts
+            // TODO: Use scalar div instead when/if implemented
+            ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+        }
 
 
         if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
@@ -2708,7 +2774,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2723,6 +2789,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
+        const bool has_gate = gate_exps || gate_up_exps;
+        bool moe_up_act_fused = false;
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
@@ -2741,28 +2809,58 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
-            cb(up, "ffn_moe_up", il);
-
-            if (up_exps_b) {
-                up = ggml_add_id(ctx0, up, up_exps_b, ids);
-                cb(up, "ffn_moe_up_biased", il);
+            if (!has_gate && up_exps && !up_exps_b && mm_ids == nullptr &&
+                (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+                modchip_sparse_up::is_enabled() &&
+                cur->ne[1] == 1 &&
+                ids->ne[1] >= 1 && ids->ne[1] <= modchip_sparse_up::max_batch() &&
+                loras->empty() &&
+                get_input_scale(up_exps) == nullptr &&
+                model.hdmd.rot.find(up_exps) == model.hdmd.rot.end() &&
+                cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+                ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+                up_exps->extra == nullptr &&
+                !(up_exps->buffer && ggml_backend_buffer_name(up_exps->buffer) && std::strstr(ggml_backend_buffer_name(up_exps->buffer), "REPACK")) &&
+                modchip_ink2::tensor_on_cpu(up_exps)) {
+                ggml_tensor * w_s = get_weight_scale(up_exps);
+                const auto * su = modchip_sparse_up::get_or_build(&model, up_exps, w_s, true);
+                if (su != nullptr) {
+                    ggml_tensor * sargs[2] = { cur, ids };
+                    up = ggml_custom_4d(
+                            ctx0, GGML_TYPE_F32,
+                            up_exps->ne[1], ids->ne[0], ids->ne[1], 1,
+                            sargs, 2,
+                            type_op == LLM_FFN_RELU_SQR
+                                ? modchip_sparse_up::sparse_up_moe_op<true>
+                                : modchip_sparse_up::sparse_up_moe_op<false>,
+                            GGML_N_TASKS_MAX,
+                            const_cast<modchip_sparse_up::ScreenUp *>(su));
+                    cur = up;
+                    moe_up_act_fused = true;
+                }
             }
+            if (!moe_up_act_fused) {
+                up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                cb(up, "ffn_moe_up", il);
 
-            if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
-                cb(cur, "ffn_moe_gate", il);
-            } else {
-                cur = up;
-            }
+                if (up_exps_b) {
+                    up = ggml_add_id(ctx0, up, up_exps_b, ids);
+                    cb(up, "ffn_moe_up_biased", il);
+                }
 
-            if (gate_exps_b) {
-                cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
-                cb(cur, "ffn_moe_gate_biased", il);
+                if (gate_exps) {
+                    cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
+                    cb(cur, "ffn_moe_gate", il);
+                } else {
+                    cur = up;
+                }
+
+                if (gate_exps_b) {
+                    cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
+                    cb(cur, "ffn_moe_gate_biased", il);
+                }
             }
         }
-
-        const bool has_gate = gate_exps || gate_up_exps;
 
         switch (type_op) {
             case LLM_FFN_SILU:
@@ -2849,7 +2947,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     cur = ggml_reglu_split(ctx0, cur, up);
                     cb(cur, "ffn_moe_reglu", il);
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    if (!moe_up_act_fused) {
+                        cur = ggml_relu(ctx0, cur);
+                    }
                     cb(cur, "ffn_moe_relu", il);
                 } break;
             case LLM_FFN_RELU_SQR:
@@ -2857,8 +2957,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
-                    cur = ggml_sqr(ctx0, cur);
+                    if (!moe_up_act_fused) {
+                        cur = ggml_relu(ctx0, cur);
+                        cur = ggml_sqr(ctx0, cur);
+                    }
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
             default:
@@ -2878,7 +2980,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = nullptr;
+        if (modchip_sparse_down::is_enabled() &&
+            (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+            !has_gate && !use_amax && mm_ids == nullptr &&
+            loras->empty() &&
+            get_input_scale(down_exps) == nullptr &&
+            model.hdmd.rot.find(down_exps) == model.hdmd.rot.end() &&
+            cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+            ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+            down_exps->extra == nullptr &&
+            !(down_exps->buffer && ggml_backend_buffer_name(down_exps->buffer) && std::strstr(ggml_backend_buffer_name(down_exps->buffer), "REPACK")) &&
+            modchip_ink2::tensor_on_cpu(down_exps)) {
+            ggml_tensor * w_s = get_weight_scale(down_exps);
+            const auto * td = modchip_sparse_down::get_or_build(&model, down_exps, w_s, true);
+            if (td != nullptr) {
+                ggml_tensor * sargs[2] = { cur, ids };
+                experts = ggml_custom_4d(
+                        ctx0, GGML_TYPE_F32,
+                        down_exps->ne[1], ids->ne[0], ids->ne[1], 1,
+                        sargs, 2,
+                        modchip_sparse_down::sparse_down_op,
+                        GGML_N_TASKS_MAX,
+                        const_cast<modchip_sparse_down::TransposedDown *>(td));
+            }
+        }
+        if (experts == nullptr) {
+            experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        }
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {

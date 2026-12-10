@@ -15,7 +15,7 @@
       nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
     # TODO:keep in sync with LLAMA_BUILD_NUM in scripts/build_zen5_llama.sh.
-    buildNumber = "13041";
+    buildNumber = "13148";
 
     bf16Variants = ["cooperlake" "zen4" "sapphirerapids"];
 
@@ -39,9 +39,9 @@
       assert lib.assertOneOf "isa" isa ["dispatch" "avx2" "avx512"];
         stdenv.mkDerivation {
           pname = "llama-modchip" + lib.optionalString (!dispatch) "-${isa}";
-          version = "3.4.0";
+          version = "4.1.0";
 
-          # in-repo llama.cpp source tree (llama.cpp b13041 + llama-modchip v3.4.0)
+          # in-repo llama.cpp source tree (llama.cpp b13148 + llama-modchip v4.1.0)
           src = ./llama.cpp;
 
           nativeBuildInputs = [cmake pkg-config];

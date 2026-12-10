@@ -2493,6 +2493,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_MODCHIP_SF1BIT"));
     add_opt(common_arg(
+        {"--sparse-relu2"}, "MODE",
+        "ReLU/ReLU^2 sparse FFN DDR5 elimination on CPU: off, down (Q4_32 W_down^T zero-RAM-bloat), full/on (1-bit W_up screen + W_down^T; default: off)",
+        [](common_params & /*params*/, const std::string & value) {
+            const bool is_full = (value == "full" || value == "on" || value == "1");
+            const bool is_down = (value == "down");
+#ifdef _WIN32
+            _putenv_s("MODCHIP_SPARSE_DOWN", (is_full || is_down) ? "1" : "0");
+            _putenv_s("MODCHIP_SPARSE_UP",   is_full ? "1" : "0");
+#else
+            setenv("MODCHIP_SPARSE_DOWN", (is_full || is_down) ? "1" : "0", 1);
+            setenv("MODCHIP_SPARSE_UP",   is_full ? "1" : "0", 1);
+#endif
+        }
+    ).set_env("MODCHIP_SPARSE_RELU2"));
+    add_opt(common_arg(
+        {"--nt-stream-max-b"}, "N",
+        "max batch size B for non-temporal weight streaming on CPU (default: 1 = Smart L3 protection on single-token decode while preserving B>=2 verify reuse)",
+        [](common_params & /*params*/, int value) {
+            std::string s = std::to_string(value);
+#ifdef _WIN32
+            _putenv_s("LLAMA_NT_STREAM_MAX_B", s.c_str());
+#else
+            setenv("LLAMA_NT_STREAM_MAX_B", s.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_NT_STREAM_MAX_B"));
+    add_opt(common_arg(
         {"--sealkv-window"}, "N",
         "number of protected FP16 recent window tokens for SealKV (default: 256)",
         [](common_params & /*params*/, int value) {
@@ -3625,10 +3652,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(
         {"--ui-agent"},
-        "enable agent mode in Llama Chat with nothing enabled on the server: the tools that run in the browser and MCP servers the browser reaches itself, no server tools and no MCP proxy (default: disabled)\n"
-        "note: not needed with --agent, --tools or --ui-mcp-proxy, they enable agent mode in Llama Chat too",
-        [](common_params & params) {
-            params.ui_agent = true;
+        "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server",
+        [](common_params &) {
+            LOG_WRN("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n");
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_AGENT"));
     add_opt(common_arg(

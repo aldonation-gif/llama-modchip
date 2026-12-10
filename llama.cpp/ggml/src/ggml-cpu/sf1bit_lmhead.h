@@ -15,7 +15,9 @@
 // CPU threads on first use. Works universally across any giant-vocab GGUF (V >= 65536).
 
 #include <math.h>
+#if !(defined(_MSC_VER) && !defined(__clang__))
 #include <stdatomic.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,12 +41,22 @@ static inline int sf1bit_ctz32(uint32_t x) {
     _BitScanForward(&idx, x);
     return (int) idx;
 }
+#if defined(_M_IX86) || defined(_M_X64)
 #define SF1BIT_PREFETCH(ptr) _mm_prefetch((const char *) (ptr), _MM_HINT_T0)
+#elif defined(_M_ARM64)
+#define SF1BIT_PREFETCH(ptr) __prefetch((const void *) (ptr))
+#else
+#define SF1BIT_PREFETCH(ptr) ((void) (ptr))
+#endif
 #else
 static inline int sf1bit_ctz32(uint32_t x) {
     return __builtin_ctz(x);
 }
+#if defined(__GNUC__) || defined(__clang__)
 #define SF1BIT_PREFETCH(ptr) __builtin_prefetch((ptr), 0, 1)
+#else
+#define SF1BIT_PREFETCH(ptr) ((void) (ptr))
+#endif
 #endif
 
 #define GGML_SF1BIT_MAGIC 0x5F1B1701
@@ -63,14 +75,20 @@ typedef struct {
     uint64_t         content_hash;
     int64_t          D;          // ne00 (e.g. 2048 or 4096)
     int64_t          V;          // ne01 (e.g. 248320 or 154880)
-    int64_t          n_words;    // D / 32
+    int64_t          n_words;    // D / 32 (legacy row-major)
+    int64_t          n_v32;      // (V + 31) / 32 (OCB bitplane)
+    int32_t          ocb_m;      // >0: Outlier-Channel Bitplane active (dynamic top-M |h| channels -> fits L3!)
+    int32_t          ocb_m_cur;  // active M_eff for current call
     enum ggml_type   type;
-    uint32_t       * sign_bits;  // [V * n_words], 64-byte aligned
+    uint32_t       * sign_bits;  // legacy: [V * n_words]; OCB: [D * n_v32], 64-byte aligned
     float          * row_norm;   // [V], 64-byte aligned
     int              ready;
     atomic_int       build_failed;
     // Per-call shared scratch (serialized by g_sf1bit_mtx across contexts & ggml_barrier inside threadpool)
     int16_t        * h_i16;      // [GGML_SF1BIT_MAX_BATCH * D], 64-byte aligned
+    int32_t        * ocb_cols;   // [D], selected outlier channel indices
+    float          * ocb_keys;   // [D], scratch channel scores for quickselect
+    int16_t        * ocb_hq;     // [GGML_SF1BIT_MAX_BATCH * D], quantized selected channels
     int64_t          sum_h[GGML_SF1BIT_MAX_BATCH];
     uint8_t        * src1_q;     // [GGML_SF1BIT_MAX_BATCH * max_qrow_bytes], 64-byte aligned
     size_t           src1_q_cap;
@@ -137,6 +155,9 @@ static inline void sf1bit_heap_sift_down(sf1bit_cand_t * h, int n, int idx) {
 }
 
 static inline void sf1bit_heap_push(sf1bit_cand_t * h, int * sz, int cap, float score, int32_t id) {
+    if (!isfinite(score)) {
+        return;
+    }
     if (*sz < cap) {
         int i = (*sz)++;
         h[i].score = score;
@@ -182,6 +203,75 @@ static void sf1bit_free_aligned(void * p) {
 #endif
 }
 
+static int32_t sf1bit_resolve_ocb_m(int64_t D, int64_t V) {
+    const char * env_m = getenv("MODCHIP_SF1BIT_OCB_M");
+    int32_t m = -1;
+    if (env_m && env_m[0] != '\0') {
+        m = atoi(env_m);
+    } else {
+        // Auto-activate Outlier-Channel Bitplane when full 1-bit table exceeds 64 MiB (e.g. GLM-5.3 79.3 MB,
+        // DeepSeek-V4 139 MB) so per-CCD working set drops to ~9.5-18 MiB (100% L3-resident, 5x faster!).
+        const uint64_t full_bytes = ((uint64_t) V * (uint64_t) D) / 8u;
+        if (D >= 3072 && full_bytes > (uint64_t) (64u * 1024u * 1024u)) {
+            m = 1024;
+        } else {
+            m = 0;
+        }
+    }
+    if (m <= 0) return 0;
+    if (m > (int32_t) D) m = (int32_t) D;
+    return m;
+}
+
+// Exact O(D) 3-way quickselect placing the top-M indices (largest keys[idx]) into cols[0..M-1].
+static void sf1bit_select_top_m(int32_t * cols, const float * keys, int32_t D, int32_t M) {
+    for (int32_t i = 0; i < D; ++i) {
+        cols[i] = i;
+    }
+    if (M <= 0 || M >= D) return;
+    int32_t lo = 0;
+    int32_t hi = D - 1;
+    while (lo < hi) {
+        const float pivot = keys[cols[lo + ((hi - lo) >> 1)]];
+        int32_t lt = lo;
+        int32_t i  = lo;
+        int32_t gt = hi;
+        while (i <= gt) {
+            const float ki = keys[cols[i]];
+            if (ki > pivot) {
+                const int32_t tmp = cols[lt]; cols[lt] = cols[i]; cols[i] = tmp;
+                lt++; i++;
+            } else if (ki < pivot) {
+                const int32_t tmp = cols[i]; cols[i] = cols[gt]; cols[gt] = tmp;
+                gt--;
+            } else {
+                i++;
+            }
+        }
+        if (M < lt) {
+            hi = lt - 1;
+        } else if (M > gt + 1) {
+            lo = gt + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+static void sf1bit_free_slot(sf1bit_cache_t * c) {
+    sf1bit_free_aligned(c->sign_bits);  c->sign_bits  = NULL;
+    sf1bit_free_aligned(c->row_norm);   c->row_norm   = NULL;
+    sf1bit_free_aligned(c->h_i16);      c->h_i16      = NULL;
+    sf1bit_free_aligned(c->ocb_cols);   c->ocb_cols   = NULL;
+    sf1bit_free_aligned(c->ocb_keys);   c->ocb_keys   = NULL;
+    sf1bit_free_aligned(c->ocb_hq);     c->ocb_hq     = NULL;
+    sf1bit_free_aligned(c->src1_q);     c->src1_q     = NULL;
+    sf1bit_free_aligned(c->thr_cands);  c->thr_cands  = NULL;
+    c->src1_q_cap = 0;
+    c->thr_cap    = 0;
+    c->ready      = 0;
+}
+
 // Called with g_sf1bit_mtx held by ith == 0 and synchronized via ggml_barrier.
 static sf1bit_cache_t * sf1bit_ensure_built_locked(
         const struct ggml_compute_params * params,
@@ -211,15 +301,24 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
                 c->V == V &&
                 c->type == src0->type) {
                 if (nth > c->thr_cap) {
+                    sf1bit_cand_t * new_cands = (sf1bit_cand_t *) sf1bit_alloc_aligned(
+                            (size_t) GGML_SF1BIT_MAX_BATCH * (size_t) nth * GGML_SF1BIT_MAX_K * sizeof(sf1bit_cand_t));
+                    if (!new_cands) {
+                        break;
+                    }
                     sf1bit_free_aligned(c->thr_cands);
+                    c->thr_cands = new_cands;
                     c->thr_cap = nth;
-                    c->thr_cands = (sf1bit_cand_t *) sf1bit_alloc_aligned(
-                            (size_t) GGML_SF1BIT_MAX_BATCH * (size_t) c->thr_cap * GGML_SF1BIT_MAX_K * sizeof(sf1bit_cand_t));
                 }
                 if (qrow_bytes * GGML_SF1BIT_MAX_BATCH > c->src1_q_cap) {
+                    const size_t new_cap = qrow_bytes * GGML_SF1BIT_MAX_BATCH;
+                    uint8_t * new_q = (uint8_t *) sf1bit_alloc_aligned(new_cap);
+                    if (!new_q) {
+                        break;
+                    }
                     sf1bit_free_aligned(c->src1_q);
-                    c->src1_q_cap = qrow_bytes * GGML_SF1BIT_MAX_BATCH;
-                    c->src1_q = (uint8_t *) sf1bit_alloc_aligned(c->src1_q_cap);
+                    c->src1_q = new_q;
+                    c->src1_q_cap = new_cap;
                 }
                 if (c->thr_cands && c->src1_q) {
                     active_slot = s;
@@ -245,21 +344,29 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
                 }
 
                 sf1bit_cache_t * c = &g_sf1bit_slots[slot];
-                sf1bit_free_aligned(c->sign_bits);
-                sf1bit_free_aligned(c->row_norm);
-                sf1bit_free_aligned(c->h_i16);
-                sf1bit_free_aligned(c->src1_q);
-                sf1bit_free_aligned(c->thr_cands);
+                sf1bit_free_slot(c);
+
+                const int32_t ocb_m = sf1bit_resolve_ocb_m(D, V);
+                const int64_t n_v32 = (V + 31) / 32;
+                const size_t  bits_words = (ocb_m > 0)
+                    ? ((size_t) D * (size_t) n_v32)
+                    : ((size_t) V * (size_t) (D / 32));
 
                 c->src0_data    = src0->data;
                 c->content_hash = fp;
                 c->D            = D;
                 c->V            = V;
                 c->n_words      = D / 32;
+                c->n_v32        = n_v32;
+                c->ocb_m        = ocb_m;
+                c->ocb_m_cur    = ocb_m;
                 c->type         = src0->type;
-                c->sign_bits    = (uint32_t *) sf1bit_alloc_aligned((size_t) V * (size_t) c->n_words * sizeof(uint32_t));
+                c->sign_bits    = (uint32_t *) sf1bit_alloc_aligned(bits_words * sizeof(uint32_t));
                 c->row_norm     = (float *) sf1bit_alloc_aligned((size_t) V * sizeof(float));
                 c->h_i16        = (int16_t *) sf1bit_alloc_aligned((size_t) GGML_SF1BIT_MAX_BATCH * (size_t) D * sizeof(int16_t));
+                c->ocb_cols     = (int32_t *) sf1bit_alloc_aligned((size_t) D * sizeof(int32_t));
+                c->ocb_keys     = (float *) sf1bit_alloc_aligned((size_t) D * sizeof(float));
+                c->ocb_hq       = (int16_t *) sf1bit_alloc_aligned((size_t) GGML_SF1BIT_MAX_BATCH * (size_t) D * sizeof(int16_t));
                 const size_t row_cap = qrow_bytes > (size_t) D * 4u ? qrow_bytes : (size_t) D * 4u;
                 c->src1_q_cap   = row_cap * GGML_SF1BIT_MAX_BATCH;
                 c->src1_q       = (uint8_t *) sf1bit_alloc_aligned(c->src1_q_cap);
@@ -269,9 +376,11 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
                 c->ready        = 0;
                 atomic_store_explicit(&c->build_failed, 0, memory_order_relaxed);
 
-                if (c->sign_bits && c->row_norm && c->h_i16 && c->src1_q && c->thr_cands) {
+                if (c->sign_bits && c->row_norm && c->h_i16 && c->ocb_cols && c->ocb_keys && c->ocb_hq && c->src1_q && c->thr_cands) {
                     active_slot = slot;
                     need_build  = 1;
+                } else {
+                    sf1bit_free_slot(c);
                 }
             }
         }
@@ -289,15 +398,63 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
     }
 
     const struct ggml_type_traits * tt = ggml_get_type_traits(src0->type);
-    const int64_t rows_per_thr = (V + nth - 1) / nth;
-    const int64_t v_beg = (int64_t) ith * rows_per_thr;
-    const int64_t v_end = v_beg + rows_per_thr < V ? v_beg + rows_per_thr : V;
     const int64_t n_words = c->n_words;
 
     float * tmp_row = (src0->type == GGML_TYPE_F32) ? NULL : (float *) malloc((size_t) D * sizeof(float));
     if (src0->type != GGML_TYPE_F32 && !tmp_row) {
         atomic_store_explicit(&c->build_failed, 1, memory_order_relaxed);
+    } else if (c->ocb_m > 0) {
+        // Build OCB channel-major bitplane [D * n_v32] in 16-word (512-row) cache-line tiles!
+        const int64_t n_v32 = c->n_v32;
+        const int64_t n_blk16 = (n_v32 + 15) / 16;
+        const int64_t b16_beg = ((int64_t) ith * n_blk16) / nth;
+        const int64_t b16_end = ((int64_t) (ith + 1) * n_blk16) / nth;
+        uint32_t * tile_buf = (uint32_t *) malloc((size_t) D * 16u * sizeof(uint32_t));
+        if (!tile_buf) {
+            atomic_store_explicit(&c->build_failed, 1, memory_order_relaxed);
+        } else {
+            for (int64_t b16 = b16_beg; b16 < b16_end; ++b16) {
+                const int64_t vb0 = b16 * 16;
+                const int64_t vb1 = vb0 + 16 < n_v32 ? vb0 + 16 : n_v32;
+                const int64_t nvb = vb1 - vb0;
+                memset(tile_buf, 0, (size_t) D * 16u * sizeof(uint32_t));
+                for (int64_t k = 0; k < nvb; ++k) {
+                    const int64_t v0 = (vb0 + k) * 32;
+                    const int64_t v1 = v0 + 32 < V ? v0 + 32 : V;
+                    for (int64_t v = v0; v < v1; ++v) {
+                        const void * src_row = (const char *) src0->data + (size_t) v * src0->nb[1];
+                        const float * wf = NULL;
+                        if (src0->type == GGML_TYPE_F32) {
+                            wf = (const float *) src_row;
+                        } else {
+                            tt->to_float(src_row, tmp_row, D);
+                            wf = tmp_row;
+                        }
+                        double sum_abs = 0.0;
+                        const uint32_t bit = 1u << (int) (v - v0);
+                        for (int64_t j = 0; j < D; ++j) {
+                            const float x = wf[j];
+                            sum_abs += (double) fabsf(x);
+                            if (x >= 0.0f) {
+                                tile_buf[(size_t) j * 16u + (size_t) k] |= bit;
+                            }
+                        }
+                        c->row_norm[v] = (float) (sum_abs / (double) D);
+                    }
+                }
+                for (int64_t j = 0; j < D; ++j) {
+                    memcpy(c->sign_bits + (size_t) j * (size_t) n_v32 + (size_t) vb0,
+                           tile_buf + (size_t) j * 16u,
+                           (size_t) nvb * sizeof(uint32_t));
+                }
+            }
+            free(tile_buf);
+        }
+        free(tmp_row);
     } else {
+        const int64_t rows_per_thr = (V + nth - 1) / nth;
+        const int64_t v_beg = (int64_t) ith * rows_per_thr;
+        const int64_t v_end = v_beg + rows_per_thr < V ? v_beg + rows_per_thr : V;
         for (int64_t v = v_beg; v < v_end; ++v) {
             const void * src_row = (const char *) src0->data + (size_t) v * src0->nb[1];
             const float * wf = NULL;
@@ -329,13 +486,18 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
     ggml_barrier(params->threadpool);
 
     if (atomic_load_explicit(&c->build_failed, memory_order_relaxed) != 0) {
+        if (ith == 0) {
+            sf1bit_free_slot(c);
+        }
         return NULL;
     }
 
     if (ith == 0) {
         c->ready = 1;
         const double ms = (double) (ggml_time_us() - t0_us) * 1e-3;
-        const double mb = ((double) V * (double) n_words * 4.0 + (double) V * 4.0) / 1e6;
+        const double mb = (c->ocb_m > 0)
+            ? (((double) D * (double) c->n_v32 * 4.0 + (double) V * 4.0) / 1e6)
+            : (((double) V * (double) n_words * 4.0 + (double) V * 4.0) / 1e6);
 #if defined(__AVX512BW__)
         const char * simd_str = "avx512bw";
 #elif defined(__AVX2__)
@@ -343,8 +505,14 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
 #else
         const char * simd_str = "scalar";
 #endif
-        fprintf(stderr, "[MODCHIP-SF1BIT] Built 1-bit sign LM-head index [%lld x %lld] (%.2f MB, type=%d, simd=%s, slot=%d) in %.1f ms\n",
-                (long long) V, (long long) D, mb, (int) src0->type, simd_str, active_slot, ms);
+        if (c->ocb_m > 0) {
+            const double active_mb = ((double) c->ocb_m * (double) c->n_v32 * 4.0) / (1024.0 * 1024.0);
+            fprintf(stderr, "[MODCHIP-SF1BIT] Built L3-OCB 1-bit LM-head bitplane [%lld x %lld] (M=%d -> %.1f MiB/tok active, total=%.2f MB, type=%d, simd=%s, slot=%d) in %.1f ms\n",
+                    (long long) V, (long long) D, (int) c->ocb_m, active_mb, mb, (int) src0->type, simd_str, active_slot, ms);
+        } else {
+            fprintf(stderr, "[MODCHIP-SF1BIT] Built 1-bit sign LM-head index [%lld x %lld] (%.2f MB, type=%d, simd=%s, slot=%d) in %.1f ms\n",
+                    (long long) V, (long long) D, mb, (int) src0->type, simd_str, active_slot, ms);
+        }
     }
 
     ggml_barrier(params->threadpool);
@@ -460,7 +628,7 @@ static bool ggml_sf1bit_try_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
-    if (src0->extra != NULL || src1->type != GGML_TYPE_F32) {
+    if (src0->extra != NULL || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
         return false;
     }
     const int64_t D = src0->ne[0];
@@ -487,7 +655,7 @@ static bool ggml_sf1bit_try_mul_mat(
     const enum ggml_type    vec_dot_type = ctt->vec_dot_type;
     const ggml_vec_dot_t    vec_dot      = ctt->vec_dot;
     const ggml_from_float_t from_float   = ggml_get_type_traits_cpu(vec_dot_type)->from_float;
-    if (vec_dot == NULL) {
+    if (vec_dot == NULL || (src1->type != vec_dot_type && from_float == NULL)) {
         return false;
     }
     const size_t qrow_bytes = (src1->type != vec_dot_type) ? ggml_row_size(vec_dot_type, D) : (size_t) D * sizeof(float);
@@ -507,36 +675,105 @@ static bool ggml_sf1bit_try_mul_mat(
         return false;
     }
 
+    // With L3-OCB active (M < D), expand K_top slightly (128->256 MTP, 256->512 target) for
+    // empirically higher retained probability mass than full-D K=256 (99.28% vs 99.21%) at ~0.05 ms Stage 2 cost.
+    if (c->ocb_m > 0 && c->ocb_m < D) {
+        if (K_top <= 128) K_top = 256;
+        else if (K_top < 512) K_top = 512;
+        if (K_top > GGML_SF1BIT_MAX_K) K_top = GGML_SF1BIT_MAX_K;
+        if (K_top > V) K_top = (int32_t) V;
+    }
+
     // Step 1: Thread 0 quantizes the B input vectors h -> int16 (Stage 1) and vec_dot_type (Stage 2)
     if (ith == 0) {
-        for (int64_t b = 0; b < B; ++b) {
-            const float * hf = (const float *) ((const char *) src1->data + (size_t) b * src1->nb[1]);
-            float max_abs = 0.0f;
-            for (int64_t j = 0; j < D; ++j) {
-                const float x = hf[j];
-                if (isfinite(x)) {
-                    const float a = fabsf(x);
-                    if (a > max_abs) max_abs = a;
+        if (c->ocb_m > 0) {
+            // Select top-M_eff dynamic outlier channels across the B input vectors (normalized max |h_b[j]|)
+            int32_t m_eff = (B == 1) ? c->ocb_m : (c->ocb_m + 256);
+            if (m_eff > (int32_t) D) m_eff = (int32_t) D;
+            c->ocb_m_cur = m_eff;
+
+            float * keys = c->ocb_keys;
+            memset(keys, 0, (size_t) D * sizeof(float));
+            for (int64_t b = 0; b < B; ++b) {
+                const float * hf = (const float *) ((const char *) src1->data + (size_t) b * src1->nb[1]);
+                float max_abs = 0.0f;
+                for (int64_t j = 0; j < D; ++j) {
+                    const float x = hf[j];
+                    if (isfinite(x)) {
+                        const float a = fabsf(x);
+                        if (a > max_abs) max_abs = a;
+                    }
+                }
+                const float inv_max = (max_abs > 1e-12f && isfinite(max_abs)) ? (1.0f / max_abs) : 1.0f;
+                for (int64_t j = 0; j < D; ++j) {
+                    const float x = hf[j];
+                    const float a = isfinite(x) ? fabsf(x) * inv_max : 0.0f;
+                    if (a > keys[j]) keys[j] = a;
+                }
+                void * qptr = c->src1_q + (size_t) b * qrow_bytes;
+                if (src1->type != vec_dot_type) {
+                    from_float(hf, qptr, D);
+                } else {
+                    memcpy(qptr, hf, (size_t) D * sizeof(float));
                 }
             }
-            const float scale = (max_abs > 1e-12f && isfinite(max_abs)) ? (1000.0f / max_abs) : 1.0f;
-            int16_t * dst_i16 = c->h_i16 + (size_t) b * (size_t) D;
-            int64_t sh = 0;
-            for (int64_t j = 0; j < D; ++j) {
-                const float x = hf[j];
-                long q = isfinite(x) ? lrintf(x * scale) : 0L;
-                if (q > 1000L) q = 1000L;
-                else if (q < -1000L) q = -1000L;
-                dst_i16[j] = (int16_t) q;
-                sh += (int64_t) q;
-            }
-            c->sum_h[b] = sh;
+            sf1bit_select_top_m(c->ocb_cols, keys, (int32_t) D, m_eff);
 
-            void * qptr = c->src1_q + (size_t) b * qrow_bytes;
-            if (src1->type != vec_dot_type) {
-                from_float(hf, qptr, D);
-            } else {
-                memcpy(qptr, hf, (size_t) D * sizeof(float));
+            for (int64_t b = 0; b < B; ++b) {
+                const float * hf = (const float *) ((const char *) src1->data + (size_t) b * src1->nb[1]);
+                double abs_sum = 0.0;
+                for (int32_t r = 0; r < m_eff; ++r) {
+                    const float x = hf[c->ocb_cols[r]];
+                    if (isfinite(x)) abs_sum += (double) fabsf(x);
+                }
+                // Guaranteed |sum_{r} hq[r]| <= budget + m_eff/2 <= 32000 < 32767 -> ZERO int16 overflow for any m_eff!
+                const double budget = (24000.0 + 0.5 * (double) m_eff <= 32000.0)
+                    ? 24000.0
+                    : fmax(1000.0, 32000.0 - 0.5 * (double) m_eff);
+                const long q_lim = (long) budget;
+                const double scale = (abs_sum > 1e-12) ? (budget / abs_sum) : 1.0;
+                int16_t * hq_row = c->ocb_hq + (size_t) b * (size_t) D;
+                int64_t sh = 0;
+                for (int32_t r = 0; r < m_eff; ++r) {
+                    const float x = hf[c->ocb_cols[r]];
+                    long q = isfinite(x) ? lrint((double) x * scale) : 0L;
+                    if (q > q_lim) q = q_lim;
+                    else if (q < -q_lim) q = -q_lim;
+                    hq_row[r] = (int16_t) q;
+                    sh += (int64_t) q;
+                }
+                c->sum_h[b] = sh;
+            }
+        } else {
+            for (int64_t b = 0; b < B; ++b) {
+                const float * hf = (const float *) ((const char *) src1->data + (size_t) b * src1->nb[1]);
+                float max_abs = 0.0f;
+                for (int64_t j = 0; j < D; ++j) {
+                    const float x = hf[j];
+                    if (isfinite(x)) {
+                        const float a = fabsf(x);
+                        if (a > max_abs) max_abs = a;
+                    }
+                }
+                const float scale = (max_abs > 1e-12f && isfinite(max_abs)) ? (1000.0f / max_abs) : 1.0f;
+                int16_t * dst_i16 = c->h_i16 + (size_t) b * (size_t) D;
+                int64_t sh = 0;
+                for (int64_t j = 0; j < D; ++j) {
+                    const float x = hf[j];
+                    long q = isfinite(x) ? lrintf(x * scale) : 0L;
+                    if (q > 1000L) q = 1000L;
+                    else if (q < -1000L) q = -1000L;
+                    dst_i16[j] = (int16_t) q;
+                    sh += (int64_t) q;
+                }
+                c->sum_h[b] = sh;
+
+                void * qptr = c->src1_q + (size_t) b * qrow_bytes;
+                if (src1->type != vec_dot_type) {
+                    from_float(hf, qptr, D);
+                } else {
+                    memcpy(qptr, hf, (size_t) D * sizeof(float));
+                }
             }
         }
     }
@@ -557,7 +794,172 @@ static bool ggml_sf1bit_try_mul_mat(
         local_sz[b] = 0;
     }
 
-    if (B == 1) {
+    if (c->ocb_m > 0) {
+        const int64_t n_v32 = c->n_v32;
+        const int32_t m_eff = c->ocb_m_cur;
+        const int32_t * sel_cols = c->ocb_cols;
+
+        if (B == 1) {
+            const int64_t tile_vb = 64; // 2048 rows = 4 KB int16 acc in L1D!
+            const int64_t n_tiles = (n_v32 + tile_vb - 1) / tile_vb;
+            const int64_t tl_beg = ((int64_t) ith * n_tiles) / nth;
+            const int64_t tl_end = ((int64_t) (ith + 1) * n_tiles) / nth;
+            const int16_t * hq0 = c->ocb_hq;
+            const int64_t   sh0 = c->sum_h[0];
+            sf1bit_cand_t * hp  = local_heaps[0];
+            int sz = 0;
+            int16_t acc[64 * 32];
+
+#if defined(__AVX2__) && !defined(__AVX512BW__)
+            const __m256i bit_lut = _mm256_setr_epi16(
+                1, 2, 4, 8, 16, 32, 64, 128,
+                1, 2, 4, 8, 16, 32, 64, 128);
+            const __m256i shuf_lo = _mm256_setr_epi8(
+                0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1,
+                1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+            const __m256i shuf_hi = _mm256_setr_epi8(
+                2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1,
+                3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1);
+#endif
+            for (int64_t tl = tl_beg; tl < tl_end; ++tl) {
+                const int64_t vb0 = tl * tile_vb;
+                const int64_t vb1 = vb0 + tile_vb < n_v32 ? vb0 + tile_vb : n_v32;
+                const int64_t nvb = vb1 - vb0;
+                memset(acc, 0, (size_t) nvb * 32u * sizeof(int16_t));
+
+                for (int32_t r = 0; r < m_eff; ++r) {
+                    const int16_t hq = hq0[r];
+                    if (hq == 0) continue;
+                    const uint32_t * bp = c->sign_bits + (size_t) sel_cols[r] * (size_t) n_v32 + (size_t) vb0;
+#if defined(__AVX512BW__)
+                    const __m512i vh = _mm512_set1_epi16(hq);
+                    for (int64_t k = 0; k < nvb; ++k) {
+                        const __mmask32 mk = (__mmask32) bp[k];
+                        __m512i va = _mm512_loadu_si512((const __m512i *) (acc + k * 32));
+                        va = _mm512_mask_add_epi16(va, mk, va, vh);
+                        _mm512_storeu_si512((__m512i *) (acc + k * 32), va);
+                    }
+#elif defined(__AVX2__)
+                    const __m256i vh = _mm256_set1_epi16(hq);
+                    for (int64_t k = 0; k < nvb; ++k) {
+                        const __m256i vm = _mm256_set1_epi32((int32_t) bp[k]);
+                        const __m256i m_lo = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_shuffle_epi8(vm, shuf_lo), bit_lut), bit_lut);
+                        const __m256i m_hi = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_shuffle_epi8(vm, shuf_hi), bit_lut), bit_lut);
+                        __m256i a_lo = _mm256_loadu_si256((const __m256i *) (acc + k * 32));
+                        __m256i a_hi = _mm256_loadu_si256((const __m256i *) (acc + k * 32 + 16));
+                        _mm256_storeu_si256((__m256i *) (acc + k * 32),      _mm256_add_epi16(a_lo, _mm256_and_si256(vh, m_lo)));
+                        _mm256_storeu_si256((__m256i *) (acc + k * 32 + 16), _mm256_add_epi16(a_hi, _mm256_and_si256(vh, m_hi)));
+                    }
+#else
+                    for (int64_t k = 0; k < nvb; ++k) {
+                        uint32_t mk = bp[k];
+                        int16_t * ap = acc + k * 32;
+                        while (mk) {
+                            const int bit = sf1bit_ctz32(mk);
+                            ap[bit] = (int16_t) (ap[bit] + hq);
+                            mk &= mk - 1u;
+                        }
+                    }
+#endif
+                }
+
+                const int64_t v_base = vb0 * 32;
+                const int64_t v_cnt  = (V - v_base < nvb * 32) ? (V - v_base) : (nvb * 32);
+                for (int64_t u = 0; u < v_cnt; ++u) {
+                    const int64_t v = v_base + u;
+                    const float score = (float) (2 * (int64_t) acc[u] - sh0) * c->row_norm[v];
+                    if (sz < K_top || score > hp[0].score) {
+                        sf1bit_heap_push(hp, &sz, K_top, score, (int32_t) v);
+                    }
+                }
+            }
+            c->thr_counts[0][ith] = sz;
+        } else {
+            // B = 2..16 speculative verify: 16-word (512-row) tiles = 1 KB/tok (<= 16 KB total in L1D!),
+            // reading ONE 64-byte cache line per channel and reusing it across ALL B tokens simultaneously!
+            const int64_t tile_vb = 16;
+            const int64_t n_tiles = (n_v32 + tile_vb - 1) / tile_vb;
+            const int64_t tl_beg = ((int64_t) ith * n_tiles) / nth;
+            const int64_t tl_end = ((int64_t) (ith + 1) * n_tiles) / nth;
+            int16_t acc[GGML_SF1BIT_MAX_BATCH][16 * 32];
+
+#if defined(__AVX2__) && !defined(__AVX512BW__)
+            const __m256i bit_lut = _mm256_setr_epi16(
+                1, 2, 4, 8, 16, 32, 64, 128,
+                1, 2, 4, 8, 16, 32, 64, 128);
+            const __m256i shuf_lo = _mm256_setr_epi8(
+                0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1,
+                1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+            const __m256i shuf_hi = _mm256_setr_epi8(
+                2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1, 2, -1,
+                3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1, 3, -1);
+#endif
+            for (int64_t tl = tl_beg; tl < tl_end; ++tl) {
+                const int64_t vb0 = tl * tile_vb;
+                const int64_t vb1 = vb0 + tile_vb < n_v32 ? vb0 + tile_vb : n_v32;
+                const int64_t nvb = vb1 - vb0;
+                for (int64_t b = 0; b < B; ++b) {
+                    memset(acc[b], 0, (size_t) nvb * 32u * sizeof(int16_t));
+                }
+
+                for (int32_t r = 0; r < m_eff; ++r) {
+                    const uint32_t * bp = c->sign_bits + (size_t) sel_cols[r] * (size_t) n_v32 + (size_t) vb0;
+                    for (int64_t b = 0; b < B; ++b) {
+                        const int16_t hq = c->ocb_hq[(size_t) b * (size_t) D + (size_t) r];
+                        if (hq == 0) continue;
+#if defined(__AVX512BW__)
+                        const __m512i vh = _mm512_set1_epi16(hq);
+                        for (int64_t k = 0; k < nvb; ++k) {
+                            const __mmask32 mk = (__mmask32) bp[k];
+                            __m512i va = _mm512_loadu_si512((const __m512i *) (acc[b] + k * 32));
+                            va = _mm512_mask_add_epi16(va, mk, va, vh);
+                            _mm512_storeu_si512((__m512i *) (acc[b] + k * 32), va);
+                        }
+#elif defined(__AVX2__)
+                        const __m256i vh = _mm256_set1_epi16(hq);
+                        for (int64_t k = 0; k < nvb; ++k) {
+                            const __m256i vm = _mm256_set1_epi32((int32_t) bp[k]);
+                            const __m256i m_lo = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_shuffle_epi8(vm, shuf_lo), bit_lut), bit_lut);
+                            const __m256i m_hi = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_shuffle_epi8(vm, shuf_hi), bit_lut), bit_lut);
+                            __m256i a_lo = _mm256_loadu_si256((const __m256i *) (acc[b] + k * 32));
+                            __m256i a_hi = _mm256_loadu_si256((const __m256i *) (acc[b] + k * 32 + 16));
+                            _mm256_storeu_si256((__m256i *) (acc[b] + k * 32),      _mm256_add_epi16(a_lo, _mm256_and_si256(vh, m_lo)));
+                            _mm256_storeu_si256((__m256i *) (acc[b] + k * 32 + 16), _mm256_add_epi16(a_hi, _mm256_and_si256(vh, m_hi)));
+                        }
+#else
+                        for (int64_t k = 0; k < nvb; ++k) {
+                            uint32_t mk = bp[k];
+                            int16_t * ap = acc[b] + k * 32;
+                            while (mk) {
+                                const int bit = sf1bit_ctz32(mk);
+                                ap[bit] = (int16_t) (ap[bit] + hq);
+                                mk &= mk - 1u;
+                            }
+                        }
+#endif
+                    }
+                }
+
+                const int64_t v_base = vb0 * 32;
+                const int64_t v_cnt  = (V - v_base < nvb * 32) ? (V - v_base) : (nvb * 32);
+                for (int64_t b = 0; b < B; ++b) {
+                    const int64_t shb = c->sum_h[b];
+                    sf1bit_cand_t * hp = local_heaps[b];
+                    int * szp = &local_sz[b];
+                    for (int64_t u = 0; u < v_cnt; ++u) {
+                        const int64_t v = v_base + u;
+                        const float score = (float) (2 * (int64_t) acc[b][u] - shb) * c->row_norm[v];
+                        if (*szp < K_top || score > hp[0].score) {
+                            sf1bit_heap_push(hp, szp, K_top, score, (int32_t) v);
+                        }
+                    }
+                }
+            }
+            for (int64_t b = 0; b < B; ++b) {
+                c->thr_counts[b][ith] = local_sz[b];
+            }
+        }
+    } else if (B == 1) {
         const int16_t * h0 = c->h_i16;
         const int64_t sh0  = c->sum_h[0];
         sf1bit_cand_t * hp = local_heaps[0];

@@ -147,16 +147,20 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy and on-load slimmed tensors need dedicated contexts (slimmed tensors never share mmap buffers)
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool slim = false;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.slim != rhs.slim) {
+                return lhs.slim < rhs.slim;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }

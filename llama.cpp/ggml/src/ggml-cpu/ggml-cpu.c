@@ -42,7 +42,6 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
-#include "sf1bit_lmhead.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -233,6 +232,8 @@ typedef void * thread_ret_t;
 #endif
 
 typedef pthread_t ggml_thread_t;
+
+#include "sf1bit_lmhead.h"
 
 #define GGML_THREADPOOL_N_THREADS_MASK (0xffffU)
 #define GGML_THREADPOOL_N_THREADS_BITS (16)
@@ -2448,14 +2449,19 @@ UseGgmlGemm2:;
     // Stream large weight matrices (e.g. lm_head, large Q8_0 attn weights) via NTA on decode
     // so they never evict KV cache / conv states / hot norms from L3 cache.
     static atomic_int s_nt_stream_mm = -1;
+    static atomic_int s_nt_max_b = -1;
     int nt_stream_mm = atomic_load_explicit(&s_nt_stream_mm, memory_order_relaxed);
+    int nt_max_b = atomic_load_explicit(&s_nt_max_b, memory_order_relaxed);
     if (nt_stream_mm < 0) {
         const char * env_mm = getenv("LLAMA_NT_STREAM_MM");
         nt_stream_mm = (!env_mm || env_mm[0] == '\0' || atoi(env_mm) != 0) ? 1 : 0;
         atomic_store_explicit(&s_nt_stream_mm, nt_stream_mm, memory_order_relaxed);
+        const char * env_mb = getenv("LLAMA_NT_STREAM_MAX_B");
+        nt_max_b = (env_mb && env_mb[0] != '\0') ? atoi(env_mb) : 1;
+        atomic_store_explicit(&s_nt_max_b, nt_max_b, memory_order_relaxed);
     }
     const bool prev_nt_active = ggml_cpu_nt_stream_active;
-    if (nt_stream_mm && nr1 <= 4 && ggml_nbytes(src0) >= (size_t) (4 * 1024 * 1024)) {
+    if (nt_stream_mm && nr1 <= nt_max_b && ggml_nbytes(src0) >= (size_t) (4 * 1024 * 1024)) {
         ggml_cpu_nt_stream_active = true;
     }
 
@@ -2539,8 +2545,9 @@ UseGgmlGemm2:;
     }
 
     // The number of elements in each chunk
-    const int64_t dr0 = mc_dyn_dr0 > 0 ? mc_dyn_dr0 : ((nr0 + nchunk0 - 1) / nchunk0);
-    const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+    // modchip: the dynamic chunk of the hybrid P+E split, padded as upstream #33541 pads the even split (nrows 1 on x86)
+    const int64_t dr0 = GGML_PAD(mc_dyn_dr0 > 0 ? mc_dyn_dr0 : ((nr0 + nchunk0 - 1) / nchunk0), vec_dot_num_rows);
+    const int64_t dr1 = GGML_PAD((nr1 + nchunk1 - 1) / nchunk1, vec_dot_num_rows);
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
@@ -3124,13 +3131,18 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     static atomic_int s_nt_stream = -1;
+    static atomic_int s_nt_id_max_b = -1;
     int nt_stream = atomic_load_explicit(&s_nt_stream, memory_order_relaxed);
+    int nt_id_max_b = atomic_load_explicit(&s_nt_id_max_b, memory_order_relaxed);
     if (nt_stream < 0) {
         const char * env = getenv("LLAMA_NT_STREAM");
         nt_stream = (!env || env[0] == '\0' || atoi(env) != 0) ? 1 : 0;
         atomic_store_explicit(&s_nt_stream, nt_stream, memory_order_relaxed);
+        const char * env_mb = getenv("LLAMA_NT_STREAM_MAX_B");
+        nt_id_max_b = (env_mb && env_mb[0] != '\0') ? atoi(env_mb) : 1;
+        atomic_store_explicit(&s_nt_id_max_b, nt_id_max_b, memory_order_relaxed);
     }
-    ggml_cpu_nt_stream_active = (nt_stream != 0 && n_as >= 64 && ids->ne[1] <= 8);
+    ggml_cpu_nt_stream_active = (nt_stream != 0 && n_as >= 64 && ids->ne[1] <= nt_id_max_b);
 
     const int n_active = active_info[0];
 

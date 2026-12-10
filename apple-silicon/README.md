@@ -10,15 +10,15 @@ changes do not apply, and the limit is the size of the memory, not the bandwidth
 measured below, stock llama.cpp is sufficient and no patch is necessary. This does not hold for the
 Fractal-64 (`GGML_TYPE_FRACTAL_64 = 44`) or `LUT-VQ3-64` (`GGML_TYPE_VQ3_64 = 45`) GGUFs, or for `RouteCrack 2.0`; see the next section.
 
-## Custom `FRACTAL_64` / `VQ3_64` & Unified `v3.4.0` Engine (`RouteCrack 2.0`)
+## Custom `FRACTAL_64` / `VQ3_64` & Unified `v4.1.0` Engine (`RouteCrack 2.0`)
 
-In **`llama-modchip v3.4.0`**, flagship `Qwen3.8-Flash-Next-MaxQ-64GB`, `Qwen3.8-Flash-Next-MaxQ-32GB`, `DeepSeek-V4-Flash-0731-MaxQ-v4`, and `NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB` use **100% standard `ggml` tensor types** (`Q1_0 = 41`, `Q2_0 = 42`, `F8_E4M3 = 43` untouched). Checkpoints using custom `Fractal-64` (`GGML_TYPE_FRACTAL_64 = 44`, `30 B / 64 W`) or `LUT-VQ3-64` (`GGML_TYPE_VQ3_64 = 45`, `24 B / 64 W`), or using **`RouteCrack 2.0` (`--spec-type routecrack2`)**, build the unified `v3.4.0` patched engine:
+In **`llama-modchip v4.1.0`**, flagship `Qwen3.8-Flash-Next-MaxQ-64GB`, `Qwen3.8-Flash-Next-MaxQ-32GB`, `DeepSeek-V4-Flash-0731-MaxQ-v4`, and `NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB` use **100% standard `ggml` tensor types** (`Q1_0 = 41`, `Q2_0 = 42`, `F8_E4M3 = 43` untouched). Checkpoints using custom `Fractal-64` (`GGML_TYPE_FRACTAL_64 = 44`, `30 B / 64 W`) or `LUT-VQ3-64` (`GGML_TYPE_VQ3_64 = 45`, `24 B / 64 W`), or using **`RouteCrack 2.0` (`--spec-type routecrack2`)**, build the unified `v4.1.0` patched engine:
 
 ```bash
 BUILD_TESTS=1 ./apple-silicon/setup.sh      # BUILD_TESTS=1 also builds test-quantize-fns and test-backend-ops
 ```
 
-`scripts/build_zen5_llama.sh` builds the in-repo [`llama.cpp/`](../llama.cpp/) source tree (`ggml-org/llama.cpp` **`56354d960`**, `56354d960f6da37d0de1d52f3cc5254b24298423`, `b13041`, with llama-modchip integrated), which includes ARM64 NEON SDOT kernels, ARM64 NEON `RouteCrack 2.0 L1 Micro-Arbiter` (`vfmaq_n_f32`), Native C++ Chained-Prefix HARP-Cache v2 (`rc_harp_radix.h`), Quantized Split-KV Decode, Metal `FRACTAL_64` shaders ([PR #24](https://github.com/synchopate/llama-modchip/pull/24)), Metal host-pointer tensor-run mapping, `qwen4exp` 3D MoE zero-copy `mmap` preservation, and portable C fallbacks for `VQ3_64 = 45`. On Apple Silicon Macs, prefer the 100%-standard-`ggml` `MaxQ` checkpoints (`Qwen3.8-MaxQ-64GB/32GB`, `DeepSeek-V4-MaxQ-v4`, `Nemotron-MaxQ-16GB`) or `FRACTAL_64` over `VQ3_64` (which targets x86-64 AVX-512 VBMI CPUs). Verify a local build with `build/bin/test-quantize-fns` and `build/bin/test-backend-ops`.
+`scripts/build_zen5_llama.sh` clones `ggml-org/llama.cpp` at pinned commit **`3a4d30417`** (`3a4d30417d94d6856b60ea3fcf9d4817dd512c58`, `b13148`) and applies the single unified [`llama.cpp/`](../llama.cpp/), which includes ARM64 NEON SDOT kernels, ARM64 NEON `RouteCrack 2.0 L1 Micro-Arbiter` (`vfmaq_n_f32`), Native C++ Chained-Prefix HARP-Cache v2 (`rc_harp_radix.h`), Quantized Split-KV Decode, Metal `FRACTAL_64` shaders ([PR #24](https://github.com/synchopate/llama-modchip/pull/24)), Metal host-pointer tensor-run mapping, `qwen4exp` 3D MoE zero-copy `mmap` preservation, and portable C fallbacks for `VQ3_64 = 45`. On Apple Silicon Macs, prefer the 100%-standard-`ggml` `MaxQ` checkpoints (`Qwen3.8-MaxQ-64GB/32GB`, `DeepSeek-V4-MaxQ-v4`, `Nemotron-MaxQ-16GB`) or `FRACTAL_64` over `VQ3_64` (which targets x86-64 AVX-512 VBMI CPUs). Verify a local build with `build/bin/test-quantize-fns` and `build/bin/test-backend-ops`.
 
 ## Results
 
@@ -232,7 +232,7 @@ Contributed by Bobby Grayson ([`@notactuallytreyanastasio`](https://github.com/n
 - Detailed report and profiling data: [`apple-silicon/results/dsv4-m5max.md`](results/dsv4-m5max.md).
 
 ### The Five Engineering Fixes for Apple Silicon (Integrated in the in-repo `llama.cpp/` tree)
-1. **Pinned Upstream Commit**: Unified `v3.4.0` builds the in-repo [`llama.cpp/`](../llama.cpp/) tree (`ggml-org/llama.cpp` commit **`56354d960`**, `56354d960f6da37d0de1d52f3cc5254b24298423`, `b13041`, with llama-modchip integrated). Automated worktree setup is handled in [`build-dsv4-engine.sh`](build-dsv4-engine.sh).
+1. **Pinned Upstream Commit**: Unified `v4.1.0` builds against `ggml-org/llama.cpp` commit **`3a4d30417`** (`3a4d30417d94d6856b60ea3fcf9d4817dd512c58`, `b13148`) with [`llama.cpp/`](../llama.cpp/). Automated worktree setup is handled in [`build-dsv4-engine.sh`](build-dsv4-engine.sh).
 2. **`FRACTAL_64` NEON & Metal Kernels**: Implements 30-byte `block_fractal64` (`GGML_TYPE_FRACTAL_64 = 44`: `d`, `scales[4]`, `qs[16]`, `qh[8]`, `3.75 bpw`) for ARM64 NEON with dotprod (`vqtbl1q_s8` + `vdotq_s32`) and Metal shaders alongside untouched upstream `Q1_0 = 41` / `Q2_0 = 42` / `F8_E4M3 = 43` (note: `DeepSeek-V4-Flash-0731-MaxQ-v4` `57.99 GiB` uses 100% standard `ggml` types).
 3. **Metal Host-Pointer Run Mapping**: Wraps only contiguous runs of GPU-resident tensors in Metal host-pointer buffers (`newBufferWithBytesNoCopy`, merging gaps < 16 MiB) instead of wrapping the entire mapped file. This prevents CPU-routed experts from exhausting Metal's recommended max working set limit and eliminates `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
 4. **Metal Register Unpack & Computed LUT**: Unpacks 30-byte `FRACTAL_64` blocks using 32-bit word loads via ushort pairs and computes `kvalues_fractal3` directly to avoid SIMD warp-divergent constant memory stalls.
@@ -240,7 +240,7 @@ Contributed by Bobby Grayson ([`@notactuallytreyanastasio`](https://github.com/n
 
 ### Building and Running
 ```bash
-# 1. Build the unified v3.4.0 engine (from the in-repo llama.cpp/ tree)
+# 1. Build the unified v4.1.0 engine (from the in-repo llama.cpp/ tree)
 ./apple-silicon/build-dsv4-engine.sh
 
 # 2. Run with fast profile (requires 64 GB Mac + sudo sysctl iogpu.wired_limit_mb=57344)

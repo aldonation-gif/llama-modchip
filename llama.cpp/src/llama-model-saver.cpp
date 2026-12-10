@@ -215,7 +215,19 @@ void llama_model_saver::add_kv_from_model() {
             hparams.swiglu_clamp_shexp.begin(), hparams.swiglu_clamp_shexp.begin() + hparams.n_layer_all));
     add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,             hparams.use_par_res);
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
-    add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
+    bool n_expert_non_uniform = false;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (hparams.n_expert_arr[il] != 0 && hparams.n_expert_arr[il] != hparams.n_expert) {
+            n_expert_non_uniform = true;
+            break;
+        }
+    }
+    if (n_expert_non_uniform) {
+        add_kv(LLM_KV_EXPERT_COUNT, std::vector<uint32_t>(
+                hparams.n_expert_arr.begin(), hparams.n_expert_arr.begin() + hparams.n_layer_all));
+    } else {
+        add_kv(LLM_KV_EXPERT_COUNT, hparams.n_expert);
+    }
     add_kv(LLM_KV_EXPERT_USED_COUNT,                 hparams.n_expert_used());
     add_kv(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
     add_kv(LLM_KV_EXPERT_GROUP_COUNT,                hparams.n_expert_groups);

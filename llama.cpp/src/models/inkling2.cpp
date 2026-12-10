@@ -746,8 +746,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 modchip_ink2::rel_bias_set_lazy(bias, layer.attn_rel_bias->ne[0]);
             }
         } else {
+            ggml_tensor * sinks_3d = ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens);
+
+            // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks_3d);
+
             bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
-            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            bias = ggml_sub(ctx0, bias, sinks_3d);
+
+            // before the KV stores, so the attention stays with its KV cache under partial offload
+            ggml_build_forward_expand(gf, bias);
         }
 
         // one zero tensor per head count for the whole graph

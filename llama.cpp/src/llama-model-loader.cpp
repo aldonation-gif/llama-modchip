@@ -10,10 +10,189 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
+#include <thread>
 #include <unordered_set>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+static bool modchip_repack_release_mmap_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("MODCHIP_REPACK_RELEASE_MMAP");
+        return !(e && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    return enabled;
+}
+
+static int modchip_slim_trunk_mode() {
+    static const int mode = []() {
+        const char * e = std::getenv("MODCHIP_SLIM_TRUNK");
+        if (!e || e[0] == '\0') {
+            return 0;
+        }
+        const int v = std::atoi(e);
+        if (v < 0 || v > 2) {
+            LLAMA_LOG_WARN("%s: ignoring invalid MODCHIP_SLIM_TRUNK=%d (supported: 0, 1, 2)\n", __func__, v);
+            return 0;
+        }
+        return v;
+    }();
+    return mode;
+}
+
+// Certified opt-in on-load FFN trunk slimming (zero disk writes, zero mutation of GGUF file).
+// Strictly protects control/recurrent/MLA/MTP/embedding/output weights (hc_*, ssm_*, attn_k_b/v_b,
+// blk >= n_layer(), token_embd, output.weight) which empirical A-B-A benchmarks proved sensitive.
+//   MODCHIP_SLIM_TRUNK=0 (default): disabled (100% untouched weights)
+//   MODCHIP_SLIM_TRUNK=1 (Fast, -832 MB/tok on GLM-5.3, 7/7 PASS, -9.1% wall):
+//     blk.0..n_layer-1 shexp + MoE dense L0-2 (Q8_0/F16/BF16) -> IQ4_NL (8x8 AVX-512 VNNI repacked)
+//     + blk.0..n_layer-1 indexer.* (F16/BF16/F32) -> Q8_0
+//   MODCHIP_SLIM_TRUNK=2 (Ultra-Safe Q5_K, -566 MB/tok on GLM-5.3, 7/7 PASS, 77.6% MTP acc):
+//     blk.0..n_layer-1 shexp + MoE dense L0-2 (Q8_0/F16/BF16) -> Q5_K (repacked)
+static ggml_type modchip_slim_target_type(
+        const std::string & name,
+        const ggml_tensor * cur,
+        const llama_hparams & hparams,
+        bool has_separate_output,
+        int mode) {
+    GGML_UNUSED(has_separate_output);
+    if (mode <= 0 || !cur || ggml_n_dims(cur) < 2) {
+        return cur ? cur->type : GGML_TYPE_COUNT;
+    }
+    const ggml_type src_t = cur->type;
+    const bool is_q8_or_fp16 = (src_t == GGML_TYPE_Q8_0 || src_t == GGML_TYPE_F16 || src_t == GGML_TYPE_BF16);
+    const bool is_fp16_or_32 = (src_t == GGML_TYPE_F16 || src_t == GGML_TYPE_BF16 || src_t == GGML_TYPE_F32);
+    const int n_base_layers  = (int) hparams.n_layer();
+
+    ggml_type target = src_t;
+
+    if (name.rfind("blk.", 0) == 0) {
+        const size_t dot = name.find('.', 4);
+        if (dot != std::string::npos) {
+            const int blk = std::atoi(name.substr(4, dot - 4).c_str());
+            const std::string suf = name.substr(dot + 1);
+            const bool is_mtp_blk = (blk >= n_base_layers);
+
+            if (!is_mtp_blk && is_q8_or_fp16) {
+                const ggml_type ffn_t = (mode == 2) ? GGML_TYPE_Q5_K : GGML_TYPE_IQ4_NL;
+                if (suf == "ffn_gate_shexp.weight" || suf == "ffn_up_shexp.weight" || suf == "ffn_down_shexp.weight") {
+                    target = ffn_t;
+                } else if (hparams.n_expert > 0 && blk >= 0 && blk <= 2 &&
+                           (suf == "ffn_gate.weight" || suf == "ffn_up.weight" || suf == "ffn_down.weight")) {
+                    target = ffn_t;
+                }
+            }
+            if (mode == 1 && !is_mtp_blk && target == src_t && is_fp16_or_32) {
+                if (suf == "indexer.attn_q_b.weight" || suf == "indexer.attn_k.weight" ||
+                    suf == "indexer_compressor_gate.weight" || suf == "indexer.proj.weight") {
+                    target = GGML_TYPE_Q8_0;
+                }
+            }
+        }
+    }
+
+    if (target == src_t) {
+        return src_t;
+    }
+    const int64_t blck = ggml_blck_size(target);
+    if (blck > 1 && (cur->ne[0] % blck) != 0) {
+        return src_t;
+    }
+    if (ggml_row_size(target, cur->ne[0]) >= ggml_row_size(src_t, cur->ne[0])) {
+        return src_t;
+    }
+    return target;
+}
+
+static void modchip_slim_quantize_tensor(
+        const ggml_tensor * src_meta,
+        const uint8_t     * src_raw,
+        const ggml_tensor * dst_meta,
+        std::vector<uint8_t> & dst_qbuf,
+        std::vector<float>   & f32_slab) {
+    if (dst_meta->type != GGML_TYPE_F16) {
+        ggml_quantize_init(dst_meta->type);
+    }
+
+    const int64_t ne0       = src_meta->ne[0];
+    const int64_t nrows     = ggml_nrows(src_meta);
+    const size_t  src_rb    = ggml_row_size(src_meta->type, ne0);
+    const size_t  dst_rb    = ggml_row_size(dst_meta->type, ne0);
+    const size_t  dst_bytes = (size_t) nrows * dst_rb;
+    GGML_ASSERT(src_meta->ne[0] == dst_meta->ne[0]);
+    GGML_ASSERT(nrows == ggml_nrows(dst_meta));
+    GGML_ASSERT(dst_bytes == ggml_nbytes(dst_meta));
+    const ggml_type src_tp  = src_meta->type;
+    const ggml_type dst_tp  = dst_meta->type;
+    const ggml_type_traits * src_tt = ggml_get_type_traits(src_tp);
+
+    dst_qbuf.resize(dst_bytes);
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int n_thr = (int) std::max<unsigned>(1u, std::min<unsigned>(16u, hw ? hw : 4u));
+    const int64_t max_slab_rows = std::max<int64_t>(1, (16LL * 1024 * 1024) / std::max<int64_t>(1, ne0)); // <= 64 MB F32 scratch
+
+    for (int64_t r0 = 0; r0 < nrows; r0 += max_slab_rows) {
+        const int64_t nr = std::min(max_slab_rows, nrows - r0);
+        const size_t nel = (size_t) nr * (size_t) ne0;
+        if (f32_slab.size() < nel) {
+            f32_slab.resize(nel);
+        }
+
+        auto work = [&](int tid) {
+            const int64_t i0 = (nr * tid) / n_thr;
+            const int64_t i1 = (nr * (tid + 1)) / n_thr;
+            if (i1 <= i0) {
+                return;
+            }
+            for (int64_t i = i0; i < i1; ++i) {
+                const uint8_t * sp = src_raw + (size_t) (r0 + i) * src_rb;
+                float         * fp = f32_slab.data() + (size_t) i * (size_t) ne0;
+                if (src_tp == GGML_TYPE_F32) {
+                    memcpy(fp, sp, (size_t) ne0 * sizeof(float));
+                } else if (src_tp == GGML_TYPE_F16) {
+                    ggml_fp16_to_fp32_row((const ggml_fp16_t *) sp, fp, ne0);
+                } else if (src_tp == GGML_TYPE_BF16) {
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) sp, fp, ne0);
+                } else {
+                    src_tt->to_float(sp, fp, ne0);
+                }
+            }
+            const float * fp0 = f32_slab.data() + (size_t) i0 * (size_t) ne0;
+            uint8_t     * dp0 = dst_qbuf.data() + (size_t) (r0 + i0) * dst_rb;
+            if (dst_tp == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(fp0, (ggml_fp16_t *) dp0, (i1 - i0) * ne0);
+            } else {
+                ggml_quantize_chunk(dst_tp, fp0, dp0, 0, i1 - i0, ne0, nullptr);
+            }
+        };
+
+        struct join_guard {
+            std::vector<std::thread> & thrs;
+            ~join_guard() {
+                for (auto & th : thrs) {
+                    if (th.joinable()) {
+                        th.join();
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> thrs;
+        join_guard jg{thrs};
+        thrs.reserve(n_thr > 1 ? n_thr - 1 : 0);
+        for (int t = 1; t < n_thr; ++t) {
+            thrs.emplace_back(work, t);
+        }
+        work(0);
+    }
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1226,9 +1405,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool is_slim = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_slim };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1259,7 +1439,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return it->second.get();
     };
 
-    auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
+    auto buft_for_tensor = [&](ggml_tensor * t_meta, bool dry_run = false) -> ggml_backend_buffer_type_t {
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
                 return nullptr;
@@ -1284,11 +1464,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
-            const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            if (!dry_run) {
+                const size_t nbytes = ggml_nbytes(t_meta);
+                LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
 
-            size_data -= nbytes;
-            n_created++;
+                size_data -= nbytes;
+                n_created++;
+            }
 
             return nullptr;
         }
@@ -1371,7 +1553,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (is_lazy) {
-            if (is_matmul_weight) {
+            if (!dry_run && is_matmul_weight) {
                 matmul_weight_bufts[tn.str()] = lazy_read::buft();
             }
             return lazy_read::buft();
@@ -1441,18 +1623,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
-        if (buft != buft_list->front().second) {
-            if (n_tensors_moved == 0) {
-                first_tensor_moved_name = t_meta->name;
-                first_tensor_moved_type_name = ggml_type_name(t_meta->type);
-                first_moved_from_buft = buft_list->front().second;
-                first_moved_to_buft   = buft;
+        if (!dry_run) {
+            if (buft != buft_list->front().second) {
+                if (n_tensors_moved == 0) {
+                    first_tensor_moved_name = t_meta->name;
+                    first_tensor_moved_type_name = ggml_type_name(t_meta->type);
+                    first_moved_from_buft = buft_list->front().second;
+                    first_moved_to_buft   = buft;
+                }
+                n_tensors_moved++;
             }
-            n_tensors_moved++;
-        }
 
-        if (is_matmul_weight) {
-            matmul_weight_bufts[tn.str()] = buft;
+            if (is_matmul_weight) {
+                matmul_weight_bufts[tn.str()] = buft;
+            }
         }
 
         return buft;
@@ -1527,7 +1711,47 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    auto is_cpu_or_host_buft = [](ggml_backend_buffer_type_t b) {
+        if (!b) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(b);
+        if (!dev) {
+            return ggml_backend_buft_is_host(b);
+        }
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return true;
+        }
+        return b == ggml_backend_dev_host_buffer_type(dev);
+    };
+
+    const int slim_mode = modchip_slim_trunk_mode();
+    if (slim_mode > 0 && !is_lazy &&
+        !(flags & (TENSOR_SKIP | TENSOR_DUPLICATED | TENSOR_NO_SCALE | TENSOR_ALLOW_RESHAPE))) {
+        const bool has_sep_out = (get_tensor_meta("output.weight") != nullptr);
+        const ggml_type slim_t = modchip_slim_target_type(tn.str(), &t_meta, hparams, has_sep_out, slim_mode);
+        if (slim_t != t_meta.type) {
+            ggml_backend_buffer_type_t orig_buft = buft_for_tensor(&t_meta, /*dry_run=*/true);
+            if (is_cpu_or_host_buft(orig_buft)) {
+                ggml_tensor slim_meta = t_meta;
+                slim_meta.type  = slim_t;
+                slim_meta.nb[0] = ggml_type_size(slim_t);
+                slim_meta.nb[1] = ggml_row_size(slim_t, slim_meta.ne[0]);
+                for (size_t dim = 2; dim < GGML_MAX_DIMS; dim++) {
+                    slim_meta.nb[dim] = slim_meta.ne[dim - 1] * slim_meta.nb[dim - 1];
+                }
+                ggml_backend_buffer_type_t slim_buft = buft_for_tensor(&slim_meta, /*dry_run=*/true);
+                if (is_cpu_or_host_buft(slim_buft)) {
+                    t_meta  = slim_meta;
+                    is_slim = true;
+                }
+            }
+        }
+    }
+
+    if (!is_slim) {
+        GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    }
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
@@ -1694,7 +1918,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
     }
 
     for (const auto & it : ctx_map) {
@@ -1707,7 +1931,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
         }
     }
 
@@ -1875,6 +2099,13 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    std::vector<uint8_t> slim_qbuf;
+    std::vector<float>   slim_f32_slab;
+    size_t slim_count     = 0;
+    size_t slim_old_bytes = 0;
+    size_t slim_new_bytes = 0;
+    const int64_t slim_t0_us = ggml_time_us();
+
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1888,7 +2119,9 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_t n_size = ggml_nbytes(cur);
+        const size_t n_size     = ggml_nbytes(cur);
+        const bool   is_slimmed = (cur->type != weight->tensor->type);
+        const size_t disk_size  = ggml_nbytes(weight->tensor);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
@@ -1898,17 +2131,20 @@ bool llama_model_loader::load_all_data(
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
-            for (const auto & buf : bufs) {
-                const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
-                if (base && base <= data && data + n_size <= base + ggml_backend_buffer_get_size(buf)) {
-                    buf_mmap = buf;
-                    break;
+            if (!is_slimmed) {
+                for (const auto & buf : bufs) {
+                    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
+                    if (base && base <= data && data + n_size <= base + ggml_backend_buffer_get_size(buf)) {
+                        buf_mmap = buf;
+                        break;
+                    }
                 }
             }
 
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                const ggml_type val_type = weight->tensor->type;
+                validation_result.emplace_back(std::async(std::launch::async, [cur, val_type, data, disk_size] {
+                    return std::make_pair(cur, ggml_validate_row_data(val_type, data, disk_size));
                 }));
             }
 
@@ -1926,12 +2162,57 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (is_slimmed) {
+                    modchip_slim_quantize_tensor(weight->tensor, data, cur, slim_qbuf, slim_f32_slab);
+                    ggml_backend_tensor_set(cur, slim_qbuf.data(), 0, n_size);
+                    slim_count++;
+                    slim_old_bytes += disk_size;
+                    slim_new_bytes += n_size;
+                } else {
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
+#if defined(__linux__)
+                // Release dead pre-copy file-backed mmap pages (e.g. CPU_REPACK / on-load slimming / GPU upload)
+                // from both process PTEs and Linux page cache so tight-RAM hosts do not evict cold mmap MoE experts.
+                if (modchip_repack_release_mmap_enabled() && !check_tensors && !lmlocks && disk_size >= 65536u) {
+                    const long ps_l = sysconf(_SC_PAGESIZE);
+                    if (ps_l > 0) {
+                        const uintptr_t ps    = (uintptr_t) ps_l;
+                        const uintptr_t raw   = (uintptr_t) data;
+                        const uintptr_t p_beg = (raw + ps - 1u) & ~(ps - 1u);
+                        const uintptr_t p_end = (raw + disk_size) & ~(ps - 1u);
+                        if (p_end > p_beg) {
+                            const size_t p_len = (size_t) (p_end - p_beg);
+                            const size_t delta = (size_t) (p_beg - raw);
+                            (void) madvise((void *) p_beg, p_len, MADV_DONTNEED);
+                            const int fd = files.at(weight->idx)->file_id();
+                            const uint64_t f_off = (uint64_t) weight->offs + (uint64_t) delta;
+                            if (fd >= 0 && (sizeof(off_t) >= 8 || (f_off + (uint64_t) p_len) < 0x7fffffffULL)) {
+                                (void) posix_fadvise(fd, (off_t) f_off, (off_t) p_len, POSIX_FADV_DONTNEED);
+                            }
+                        }
+                    }
+                }
+#endif
             }
         } else {
             const auto & file = files.at(weight->idx);
 
-            if (ggml_backend_buffer_is_host(cur->buffer)) {
+            if (is_slimmed) {
+                std::vector<uint8_t> raw_src(disk_size);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(raw_src.data(), disk_size);
+                if (check_tensors) {
+                    if (!ggml_validate_row_data(weight->tensor->type, raw_src.data(), disk_size)) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+                }
+                modchip_slim_quantize_tensor(weight->tensor, raw_src.data(), cur, slim_qbuf, slim_f32_slab);
+                ggml_backend_tensor_set(cur, slim_qbuf.data(), 0, n_size);
+                slim_count++;
+                slim_old_bytes += disk_size;
+                slim_new_bytes += n_size;
+            } else if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
                 if (check_tensors) {
@@ -2024,7 +2305,16 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        size_done += disk_size;
+    }
+
+    if (slim_count > 0) {
+        const double dt_s = (double) (ggml_time_us() - slim_t0_us) * 1e-6;
+        const char * buft_nm = !bufs.empty() ? ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])) : "host";
+        LLAMA_LOG_INFO("[MODCHIP-SLIM] mode=%d slimmed %zu tensors on-load (%s): %.1f MB -> %.1f MB (-%.1f MB DDR5/RAM freed in %.2f s)\n",
+                modchip_slim_trunk_mode(), slim_count, buft_nm,
+                (double) slim_old_bytes / 1e6, (double) slim_new_bytes / 1e6,
+                (double) (slim_old_bytes - slim_new_bytes) / 1e6, dt_s);
     }
 
     // free temporary resources used for async uploads

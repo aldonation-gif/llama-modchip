@@ -1,4 +1,6 @@
 #include "llama-model.h"
+#include "modchip-sparse-down.h"
+#include "modchip-sparse-up.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1581,6 +1583,8 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    modchip_sparse_down::release_model(this);
+    modchip_sparse_up::release_model(this);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -1648,7 +1652,17 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
-    ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
+    std::fill(hparams.n_expert_arr.begin(), hparams.n_expert_arr.end(), 0);
+    hparams.has_n_expert_arr = false;
+    if (ml.get_key_or_arr(LLM_KV_EXPERT_COUNT, hparams.n_expert_arr, hparams.n_layer_all, false)) {
+        hparams.has_n_expert_arr = true;
+        hparams.n_expert = hparams.n_expert_max();
+    } else {
+        ml.get_key(LLM_KV_EXPERT_COUNT, hparams.n_expert, false);
+        if (hparams.n_expert > 0) {
+            std::fill_n(hparams.n_expert_arr.begin(), hparams.n_layer_all, hparams.n_expert);
+        }
+    }
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
@@ -1657,6 +1671,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
         if (hparams.n_expert <= 1) {
             hparams.n_expert = 0;
+            std::fill(hparams.n_expert_arr.begin(), hparams.n_expert_arr.end(), 0);
             std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
         }
     }
@@ -1683,6 +1698,18 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     if (hparams.n_expert > 0) {
         GGML_ASSERT(n_expert_used_max > 0);
         GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t ne_il = hparams.n_expert_arr[il];
+            if (ne_il == 0) {
+                continue;
+            }
+            GGML_ASSERT(ne_il <= LLAMA_MAX_EXPERTS);
+            GGML_ASSERT(hparams.n_expert_used(il) <= ne_il);
+            GGML_ASSERT(hparams.n_expert_groups < ne_il);
+            if (hparams.n_expert_groups > 1) {
+                GGML_ASSERT(ne_il % hparams.n_expert_groups == 0);
+            }
+        }
         if (hparams.n_expert_groups > 1) {
             GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
             GGML_ASSERT(hparams.n_group_used > 0);
@@ -2076,7 +2103,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped) && !ctx_key.slim && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2712,6 +2739,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
 std::vector<llama_model::mapping> llama_model::get_mappings() const {
     std::vector<mapping> res;
     for (size_t i = 0; i < pimpl->mappings.size(); i++) {
@@ -2722,6 +2753,10 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -2813,7 +2848,7 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: f_attn_scale          = %.1e\n",   __func__, hparams.f_attention_scale);
         LLAMA_LOG_INFO("%s: f_attn_value_scale    = %.4f\n",   __func__, hparams.f_attn_value_scale);
         LLAMA_LOG_INFO("%s: n_ff                  = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer_all).c_str());
-        LLAMA_LOG_INFO("%s: n_expert              = %u\n",     __func__, hparams.n_expert);
+        LLAMA_LOG_INFO("%s: n_expert              = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_expert_for_layer(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
@@ -3850,6 +3885,14 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    int32_t n_layer_swa = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n_layer_swa += model->hparams.is_swa(il);
+    }
+    return n_layer_swa;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
@@ -3886,7 +3929,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;

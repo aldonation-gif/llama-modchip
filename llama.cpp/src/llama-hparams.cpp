@@ -79,6 +79,29 @@ uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
     GGML_ABORT("fatal error");
 }
 
+uint32_t llama_hparams::n_expert_for_layer(uint32_t il) const {
+    if (il < n_layer_all) {
+        if (has_n_expert_arr) {
+            if (il < n_layer()) {
+                return n_expert_arr[il];
+            }
+            return n_expert_arr[il] > 0 ? n_expert_arr[il] : n_expert;
+        }
+        return n_expert_arr[il] > 0 ? n_expert_arr[il] : n_expert;
+    }
+
+    GGML_ABORT("fatal error");
+}
+
+uint32_t llama_hparams::n_expert_max() const {
+    uint32_t val = n_expert;
+    for (uint32_t il = 0; il < n_layer_all; ++il) {
+        val = std::max(val, n_expert_arr[il]);
+    }
+
+    return val;
+}
+
 uint32_t llama_hparams::n_expert_used(uint32_t il) const {
     if (il < n_layer_all) {
         return n_expert_used_arr[il];

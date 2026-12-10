@@ -512,7 +512,7 @@ struct RC2SeqEngine {
     static constexpr size_t   PREFIX_ZONE_CAP = 24576;
     static constexpr uint32_t TT6_ENTRIES    = 2048;  // 32 KB 6-gram Zobrist session table
     static constexpr uint32_t TT6_MASK       = TT6_ENTRIES - 1;
-    static constexpr int      MAX_DRAFT_CAP  = 5;
+    static constexpr int      MAX_DRAFT_CAP  = 8;
 
     bool initialized = false;
 
@@ -770,7 +770,7 @@ struct RC2SeqEngine {
         }
         need_full_lcp = false;
 
-        const bool is_contiguous_step = (lcp == old_sz && old_sz > 0 && new_sz > old_sz && (new_sz - old_sz) <= 8);
+        const bool is_contiguous_step = (lcp == old_sz && old_sz > 0 && new_sz > old_sz && (new_sz - old_sz) <= (size_t)(MAX_DRAFT_CAP + 1));
 
         if (lcp < old_sz) {
             if (lcp == 0 || (old_sz - lcp) > 4096) {
@@ -1124,7 +1124,7 @@ struct RC2SeqEngine {
             fd.zone_is_hot       = m.zone_is_hot ? 1.0f : 0.0f;
             fd.sf_tt_wins        = std::min(1.0f, (float)sfd.best_wins / 4.0f);
             fd.sf_tt_history     = sfd.norm_history;
-            fd.depth_d           = (float)d / 4.0f;
+            fd.depth_d           = std::min(1.0f, (float)d / 4.0f);
             fd.recent_accept_ema = recent_accept_ema;
             fd.is_structural_tok = (m.true_consensus_hits >= 2 || sfd.best_wins >= 1) ? 1.0f : 0.5f;
 
@@ -1161,7 +1161,8 @@ struct RC2SeqEngine {
         float & out_e_tok,
         float & out_p_surv,
         bool & out_want_stem_probe,
-        const RC2L1ArbiterWeights & weights = kRC2DefaultArbiter) {
+        const RC2L1ArbiterWeights & weights = kRC2DefaultArbiter,
+        bool sf1bit_fast_stem = false) {
 
         out_draft.clear();
         out_e_tok           = 1.0f;
@@ -1257,9 +1258,10 @@ struct RC2SeqEngine {
         out_e_tok  = e_tok;
         out_p_surv = p_surv;
 
-        // Phase D Trigger: Only probe 1 optional MTP stem step at d=1 when Suffix+Stockfish had no match
-        // AND d=0 neural MTP confidence was ultra-high (`eff_p1 >= 0.80` and `p_surv >= stem_probe_q0_min`)!
-        if (n_drafted == 1 && cap >= 2 && eff_p1 >= 0.80f && p_surv >= weights.stem_probe_q0_min) {
+        // Phase D Trigger: Probe optional neural MTP stem step at d=1 when Suffix+Stockfish had no match
+        // AND d=0 neural MTP confidence justifies paying an extra MTP pass (lower floor when SF1BIT makes MTP 3.3x cheaper!).
+        const float stem0_p_min = sf1bit_fast_stem ? 0.60f : 0.80f;
+        if (n_drafted == 1 && cap >= 2 && eff_p1 >= stem0_p_min && p_surv >= weights.stem_probe_q0_min) {
             out_want_stem_probe = true;
         } else {
             record_last_draft(out_draft);
@@ -1318,7 +1320,7 @@ struct RC2SeqEngine {
                 fd.zone_is_hot       = ma.zone_is_hot ? 1.0f : 0.0f;
                 fd.sf_tt_wins        = std::min(1.0f, (float)sfd.best_wins / 4.0f);
                 fd.sf_tt_history     = sfd.norm_history;
-                fd.depth_d           = (float)d / 4.0f;
+                fd.depth_d           = std::min(1.0f, (float)d / 4.0f);
                 fd.recent_accept_ema = recent_accept_ema;
                 fd.is_structural_tok = (ma.true_consensus_hits >= 2 || sfd.best_wins >= 1 || ma.best_k >= 5) ? 1.0f : 0.0f;
 
@@ -1328,7 +1330,12 @@ struct RC2SeqEngine {
                 }
                 drafted_local[n_drafted++] = cand;
                 out_draft.push_back((llama_token)cand);
-                if (tail_len < 15) tail_win[tail_len++] = cand;
+                if (tail_len < 16) {
+                    tail_win[tail_len++] = cand;
+                } else {
+                    std::memmove(tail_win, tail_win + 1, 15 * sizeof(int32_t));
+                    tail_win[15] = cand;
+                }
                 stat_suffix_ext_toks++;
             }
         }
@@ -1353,7 +1360,7 @@ struct RC2SeqEngine {
             fk.zone_is_hot       = 1.0f;
             fk.sf_tt_wins        = std::min(1.0f, (float)sfk.killer_wins / 4.0f);
             fk.sf_tt_history     = sf_cand.norm_history;
-            fk.depth_d           = (float)d / 4.0f;
+            fk.depth_d           = std::min(1.0f, (float)d / 4.0f);
             fk.recent_accept_ema = recent_accept_ema;
             fk.is_structural_tok = 1.0f;
 
@@ -1363,26 +1370,33 @@ struct RC2SeqEngine {
             }
             drafted_local[n_drafted++] = sfk.killer_tok;
             out_draft.push_back((llama_token)sfk.killer_tok);
-            if (tail_len < 15) tail_win[tail_len++] = sfk.killer_tok;
+            if (tail_len < 16) {
+                tail_win[tail_len++] = sfk.killer_tok;
+            } else {
+                std::memmove(tail_win, tail_win + 1, 15 * sizeof(int32_t));
+                tail_win[15] = sfk.killer_tok;
+            }
             stat_suffix_ext_toks++;
         }
     }
 
-    // Phase D Completion: Evaluate optional neural MTP stem candidate at depth `stem_d` (1 or 2),
-    // and if accepted, re-anchor Suffix Copy + Stockfish on `[..., id_last, t_0 .. t_{stem_d}]`!
+    // Phase D Completion: Evaluate optional neural MTP stem candidate at depth `stem_d` (1..cap-1),
+    // with Stockfish refutation/top-4 promotion and re-anchored Suffix Copy + Stockfish!
     void finalize_stem_probe(
         const RC2MTPAnchorInfo & mtp_stem,
         int max_draft,
         float & io_e_tok,
         float & io_p_surv,
         llama_tokens & io_draft,
-        bool * out_want_stem2 = nullptr,
-        const RC2L1ArbiterWeights & weights = kRC2DefaultArbiter) {
+        bool * out_want_next_stem = nullptr,
+        const RC2L1ArbiterWeights & weights = kRC2DefaultArbiter,
+        bool sf1bit_fast_stem = false) {
 
-        if (out_want_stem2) *out_want_stem2 = false;
+        if (out_want_next_stem) *out_want_next_stem = false;
         const int stem_d = (int)io_draft.size();
         const int cap = std::min<int>(max_draft, MAX_DRAFT_CAP);
-        if ((stem_d != 1 && stem_d != 2) || cap <= stem_d || !mtp_stem.valid || mtp_stem.n_cands <= 0 || mtp_stem.top_ids[0] < 0) {
+        const int max_stem_d = sf1bit_fast_stem ? (cap - 1) : std::min<int>(2, cap - 1);
+        if (stem_d < 1 || stem_d > max_stem_d || cap <= stem_d || !mtp_stem.valid || mtp_stem.n_cands <= 0 || mtp_stem.top_ids[0] < 0) {
             record_last_draft(io_draft);
             return;
         }
@@ -1397,23 +1411,41 @@ struct RC2SeqEngine {
         int32_t tail_win[16];
         const int tail_len = build_tail_window(drafted_local, n_drafted, tail_win);
 
-        const int32_t cand_s = mtp_stem.top_ids[0];
-        const SFProbeSummary sfs = evaluate_stockfish(tail_win, tail_len, cand_s, 4);
-        if (sfs.refuted) {
-            stat_sf_vetoes++;
-            record_last_draft(io_draft);
-            return;
+        int32_t cand_s   = mtp_stem.top_ids[0];
+        float eff_p1     = mtp_stem.p_top1;
+        float eff_margin = mtp_stem.p_margin;
+        SFProbeSummary sfs = evaluate_stockfish(tail_win, tail_len, cand_s, 4);
+        if (sfs.refuted && eff_p1 < 0.88f) {
+            bool promoted = false;
+            if (sfs.killer_tok >= 0 && sfs.killer_tok != cand_s) {
+                for (int c = 1; c < mtp_stem.n_cands; ++c) {
+                    if (mtp_stem.top_ids[c] == sfs.killer_tok && mtp_stem.top_p[c] >= 0.05f) {
+                        cand_s     = sfs.killer_tok;
+                        eff_p1     = std::max(0.62f, mtp_stem.top_p[c] + 0.35f);
+                        eff_margin = 0.35f;
+                        sfs        = evaluate_stockfish(tail_win, tail_len, cand_s, 5);
+                        promoted   = true;
+                        stat_sf_promotions++;
+                        break;
+                    }
+                }
+            }
+            if (!promoted) {
+                stat_sf_vetoes++;
+                record_last_draft(io_draft);
+                return;
+            }
         }
 
         RC2StepFeatures fs;
-        fs.mtp_p1            = mtp_stem.p_top1;
-        fs.mtp_margin        = mtp_stem.p_margin;
+        fs.mtp_p1            = eff_p1;
+        fs.mtp_margin        = eff_margin;
         fs.suffix_match_len  = 0.0f;
         fs.suffix_hit_count  = 0.0f;
         fs.zone_is_hot       = 0.0f;
         fs.sf_tt_wins        = std::min(1.0f, (float)sfs.best_wins / 4.0f);
         fs.sf_tt_history     = sfs.norm_history;
-        fs.depth_d           = (float)stem_d / 4.0f;
+        fs.depth_d           = std::min(1.0f, (float)stem_d / (sf1bit_fast_stem ? 8.0f : 4.0f));
         fs.recent_accept_ema = recent_accept_ema;
         fs.is_structural_tok = (sfs.best_wins >= 1 || mtp_stem.top4_mass >= 0.97f) ? 0.5f : 0.0f;
 
@@ -1426,11 +1458,25 @@ struct RC2SeqEngine {
             // Re-anchor Two-Zone Suffix Copy + Stockfish on `[..., id_last, t_0 .. t_{stem_d}]`!
             extend_anchored_draft(drafted_local, n_drafted, cap, mtp_passes_done, io_e_tok, io_p_surv, io_draft, weights);
 
-            // Allow a 2nd neural stem step (d=2) ONLY when both d=0 and d=1 were ultra-certain and Suffix hasn't latched yet!
-            if (out_want_stem2 && stem_d == 1 && n_drafted == 2 && cap >= 3 &&
-                mtp_stem.p_top1 >= 0.82f && io_p_surv >= 0.76f) {
-                *out_want_stem2 = true;
-                return;
+            // Decide whether to probe the next neural MTP stem step (d = stem_d + 1) when Suffix hasn't latched yet!
+            if (out_want_next_stem && n_drafted == stem_d + 1 && n_drafted < cap) {
+                if (!sf1bit_fast_stem) {
+                    if (stem_d == 1 && eff_p1 >= 0.82f && io_p_surv >= 0.76f) {
+                        *out_want_next_stem = true;
+                        return;
+                    }
+                } else if (eff_p1 >= 0.60f && io_p_surv >= 0.22f) {
+                    // Self-terminating horizon check: only spend another ~2.5 ms SF1BIT MTP pass if expected tok/ms still rises!
+                    const float q_opt     = std::min(0.92f, eff_p1);
+                    const float cur_cost  = rc2_l1::expected_cycle_cost(n_drafted, mtp_passes_done, io_p_surv, weights);
+                    const float next_surv = io_p_surv * q_opt;
+                    const float next_tok  = io_e_tok + next_surv;
+                    const float next_cost = rc2_l1::expected_cycle_cost(n_drafted + 1, mtp_passes_done + 1, next_surv, weights);
+                    if (next_tok * cur_cost > io_e_tok * next_cost) {
+                        *out_want_next_stem = true;
+                        return;
+                    }
+                }
             }
         } else {
             stat_nnue_vetoes++;
@@ -1737,7 +1783,7 @@ struct RC2SeqEngine {
                 fd.zone_is_hot       = span_hot ? 1.0f : 0.0f;
                 fd.sf_tt_wins        = std::min(1.0f, (float)sfd.best_wins / 4.0f);
                 fd.sf_tt_history     = sfd.norm_history;
-                fd.depth_d           = (float)d / 4.0f;
+                fd.depth_d           = std::min(1.0f, (float)d / 4.0f);
                 fd.recent_accept_ema = recent_accept_ema;
                 fd.is_structural_tok = (span_hits >= 2 || rc_agree >= 1 || sfd.best_wins >= 1 || eff_k >= 6) ? 1.0f : 0.0f;
             } else {
@@ -1748,7 +1794,7 @@ struct RC2SeqEngine {
                 fd.zone_is_hot       = (rc_cand.from_macro || rc_cand.deep_session || rc_cand.casc_k >= 6) ? 1.0f : 0.0f;
                 fd.sf_tt_wins        = std::min(1.0f, (float)sfd.best_wins / 4.0f);
                 fd.sf_tt_history     = sfd.norm_history;
-                fd.depth_d           = (float)d / 4.0f;
+                fd.depth_d           = std::min(1.0f, (float)d / 4.0f);
                 fd.recent_accept_ema = recent_accept_ema;
                 fd.is_structural_tok = (rc_cand.agree >= 2 || rc_cand.from_macro || sfd.best_wins >= 2) ? 1.0f : 0.5f;
             }
