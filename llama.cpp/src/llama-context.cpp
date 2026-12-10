@@ -4864,6 +4864,16 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+void llama_ple_prefetch_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, int32_t n_new) {
+    if (ctx == nullptr || tokens == nullptr || n_tokens <= 0 || n_new <= 0) {
+        return;
+    }
+    const llama_model & model = ctx->get_model();
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_ple_prefetch(model, tokens, n_tokens, std::min(n_new, n_tokens));
+    }
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;

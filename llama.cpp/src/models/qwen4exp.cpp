@@ -1767,6 +1767,23 @@ public:
     std::vector<llama_token> prev_next;
 };
 
+// the table rows of one token (one per head) from its n-gram window: ctx[0] the token, ctx[s] the predecessor s back
+static void qwen4exp_ple_window_rows(const llama_hparams & hparams, const int64_t * ctx, int32_t * rows) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            rows[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
 // the table row of every (token, head) of ub, from the predecessors in prv (n_gram - 1 per token, oldest first)
 void llm_graph_input_qwen4exp_ple::hash_rows(const llama_ubatch & ub, const std::vector<llama_token> & prv,
         std::vector<int32_t> & idx) const {
@@ -1786,7 +1803,6 @@ void llm_graph_input_qwen4exp_ple::hash_rows(const llama_ubatch & ub, const std:
     const int64_t n_tokens = ub.n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
@@ -1806,19 +1822,49 @@ void llm_graph_input_qwen4exp_ple::hash_rows(const llama_ubatch & ub, const std:
             ctx[s] = cut ? eos : t;
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_window_rows(hparams, ctx.data(), idx.data() + i * n_heads);
     }
+}
+
+// modchip: the rows of tokens that a coming decode will hold (the verify batch of the MTP drafts), read into the row
+// cache on the gather worker while the drafts are computed, so that the gather of the verify batch hits the cache
+// instead of waiting for the reads at the first PLE layer. The predecessors come from the given tokens.
+void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * tokens, int32_t n_tokens, int32_t n_new) {
+    static const bool enabled = [] {
+        const char * e = getenv("MODCHIP_PLE_PREFETCH_DRAFT");
+        return !(e && e[0] != '\0' && atoi(e) == 0);
+    }();
+    std::shared_ptr<llama_ple_reader> rd = model.ple_reader; // created by the first graph that uses the direct reader
+    if (!enabled || !rd || !rd->ok) {
+        return;
+    }
+    const auto & hparams = model.hparams;
+    const int64_t n_gram  = hparams.ple_ngram_size;
+    const int64_t n_heads = hparams.ple_n_heads;
+    const int64_t eos     = hparams.ple_eos_token_id;
+
+    std::vector<int32_t> idx(n_heads * n_new);
+    std::vector<int64_t> ctx(n_gram);
+    for (int32_t k = 0; k < n_new; ++k) {
+        const int32_t i = n_tokens - n_new + k;
+        // as hash_rows(): a missing predecessor or an EOS before the token cuts the window
+        ctx[0] = tokens[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = (cut || i - s < 0) ? LLAMA_TOKEN_NULL : tokens[i - s];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        qwen4exp_ple_window_rows(hparams, ctx.data(), idx.data() + k * n_heads);
+    }
+
+    llm_ple_gather_worker::get().submit([rd, idx = std::move(idx)]() {
+        try {
+            rd->prefetch(idx.data(), idx.size());
+        } catch (...) {
+            // a hint only: the gather of the decode reads what is missing
+        }
+    });
 }
 
 // modchip: a prefill split into several ubatches knows the next ubatch already. Its rows are paged into the reader's

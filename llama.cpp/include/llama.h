@@ -1196,6 +1196,12 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // modchip: read the PLE rows of tokens about to be decoded into the PLE row cache in the background (qwen4exp with
+    // the direct PLE reader; a no-op otherwise). tokens[0, n_tokens) are the last tokens of a sequence, oldest first,
+    // and the rows of the last n_new of them are read. A hint only: the decode computes and gathers its own rows, so a
+    // wrong guess costs reads only. MODCHIP_PLE_PREFETCH_DRAFT=0 makes it a no-op.
+    LLAMA_API void llama_ple_prefetch_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, int32_t n_new);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

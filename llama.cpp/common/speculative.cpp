@@ -2424,6 +2424,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        // modchip: the verify batch will be id_last and the drafts; the PLE rows of its newest token are read in the
+        // background while the next draft step runs (llama_ple_prefetch_tokens; a hint, no effect on the output)
+        auto ple_prefetch_newest = [&](const common_speculative_draft_params & dp) {
+            const int n_pr  = dp.prompt ? (int) dp.prompt->size() : 0;
+            const int n_res = dp.result ? (int) dp.result->size() : 0;
+            const int total = n_pr + 1 + n_res; // prompt, id_last, drafts
+            llama_token w[4];
+            int n = 0;
+            for (int k = std::max(0, total - 4); k < total; ++k) {
+                w[n++] = k < n_pr ? (*dp.prompt)[k] : (k == n_pr ? dp.id_last : (*dp.result)[k - n_pr - 1]);
+            }
+            llama_ple_prefetch_tokens(params.ctx_tgt, w, n, 1);
+        };
+
         batch.clear();
 
         // keep track of which sequences are still drafting
@@ -2467,6 +2481,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
             i_last[seq_id] = idx;
+
+            ple_prefetch_newest(dp);
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
@@ -2545,6 +2561,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+
+                ple_prefetch_newest(dp);
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
