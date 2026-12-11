@@ -1126,7 +1126,8 @@ struct llm_graph_amax_src1 {
 };
 
 // marks an LM-head MUL_MAT for the 1-bit screened head of --sf1bit-lmhead (no-op when it is off for this graph type)
-void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph);
+// default_k: the K to use when no SF1BIT env variable is set (0: none)
+void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph, int default_k = 0);
 
 struct llm_graph_context {
     const llama_model & model;

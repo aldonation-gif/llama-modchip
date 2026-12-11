@@ -1922,12 +1922,13 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 
 // --sf1bit-lmhead (LLAMA_MODCHIP_SF1BIT = off|mtp|both|Km:Kt, or MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT): the
 // shortlist size of the 1-bit screened LM head for the MTP draft graph and for the target graph, 0 = exact head
-static void llama_sf1bit_k(int & mtp_k, int & tgt_k) {
-    struct cfg_t { int mtp_k = 0; int tgt_k = 0; };
+static void llama_sf1bit_k(int & mtp_k, int & tgt_k, bool & configured) {
+    struct cfg_t { int mtp_k = 0; int tgt_k = 0; bool configured = false; };
     static const cfg_t cfg = []() {
         cfg_t c;
         const char * mode = std::getenv("LLAMA_MODCHIP_SF1BIT");
         if (mode && mode[0]) {
+            c.configured = true;
             if (std::strcmp(mode, "mtp") == 0) {
                 c.mtp_k = 128;
             } else if (std::strcmp(mode, "both") == 0 || std::strcmp(mode, "on") == 0 || std::strcmp(mode, "1") == 0) {
@@ -1944,22 +1945,26 @@ static void llama_sf1bit_k(int & mtp_k, int & tgt_k) {
             }
         }
         if (const char * em = std::getenv("MODCHIP_SF1BIT_MTP"); em && em[0]) {
+            c.configured = true;
             c.mtp_k = std::atoi(em);
         }
         if (const char * et = std::getenv("MODCHIP_SF1BIT_TGT"); et && et[0]) {
+            c.configured = true;
             c.tgt_k = std::atoi(et);
         }
         return c;
     }();
     mtp_k = cfg.mtp_k;
     tgt_k = cfg.tgt_k;
+    configured = cfg.configured;
 }
 
-void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph) {
+void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph, int default_k) {
     int mtp_k = 0;
     int tgt_k = 0;
-    llama_sf1bit_k(mtp_k, tgt_k);
-    const int k_top = is_mtp_graph ? mtp_k : tgt_k;
+    bool configured = false;
+    llama_sf1bit_k(mtp_k, tgt_k, configured);
+    const int k_top = !configured ? default_k : is_mtp_graph ? mtp_k : tgt_k;
     if (k_top > 0 && mm->op == GGML_OP_MUL_MAT) {
         mm->op_params[14] = k_top;
         mm->op_params[15] = 0x5F1B1701;

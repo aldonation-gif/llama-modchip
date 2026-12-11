@@ -410,6 +410,28 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// modchip: K of the 1-bit sign screen of the MTP draft head (SF1BIT), used when no SF1BIT env variable is set. The
+// target verifies every draft with its full head, so only the draft acceptance can change.
+// MODCHIP_MTP_DRAFT_SF1BIT: =0 off, =2 on everywhere, unset/1 on only on x86-64 hosts with AVX2 and no AVX-512.
+static int qwen4exp_draft_sf1bit_k() {
+    static const int k = [] {
+        const char * e = getenv("MODCHIP_MTP_DRAFT_SF1BIT");
+        const int mode = (e && e[0] != '\0') ? atoi(e) : 1;
+        if (mode <= 0) {
+            return 0;
+        }
+        if (mode >= 2) {
+            return 128;
+        }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        return __builtin_cpu_supports("avx2") && !__builtin_cpu_supports("avx512f") ? 128 : 0;
+#else
+        return 0;
+#endif
+    }();
+    return k;
+}
+
 // modchip: MODCHIP_CONV_CONCAT_FUSE (=0 off, =2 on everywhere, unset/1 on only on x86-64 hosts with AVX2+FMA+F16C and
 // no AVX-512, as the MODCHIP_GDN_* graph switches)
 static bool llama_qwen4exp_conv_concat_fuse() {
@@ -928,7 +950,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                     model.output->nb[1], 0);
             ggml_tensor * lo   = ggml_mul_mat(ctx0, w_lo, cur);
             prec_policy.apply(lo, model.output);
-            llama_sf1bit_mark(lo, true);
+            llama_sf1bit_mark(lo, true, qwen4exp_draft_sf1bit_k());
             ggml_tensor * mid  = ggml_fill_inplace(ctx0,
                     ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, spec0 - draft_vocab, n_tok), -INFINITY);
             cur = ggml_concat(ctx0, lo, mid, 0);

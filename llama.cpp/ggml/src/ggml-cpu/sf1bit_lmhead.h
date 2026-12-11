@@ -84,6 +84,14 @@ typedef struct {
     float          * row_norm;   // [V], 64-byte aligned
     int              ready;
     atomic_int       build_failed;
+    // MODCHIP_SF1BIT_LUT: nibble layout [V/64 chunks][D/4 groups][32 bytes] (byte b: low nibble row b, high nibble
+    // row b+32 of the chunk) and the per-call 16-entry partial-sum tables [D/4][low bytes 16 | high bytes 16]
+    uint8_t        * lut_bits;
+    int8_t         * lut_tab;
+    int64_t          lut_nchunk;
+    atomic_int       lut_next;
+    atomic_llong     lut_chk_rows;
+    atomic_llong     lut_chk_bad;
     // Per-call shared scratch (serialized by g_sf1bit_mtx across contexts & ggml_barrier inside threadpool)
     int16_t        * h_i16;      // [GGML_SF1BIT_MAX_BATCH * D], 64-byte aligned
     int32_t        * ocb_cols;   // [D], selected outlier channel indices
@@ -267,9 +275,34 @@ static void sf1bit_free_slot(sf1bit_cache_t * c) {
     sf1bit_free_aligned(c->ocb_hq);     c->ocb_hq     = NULL;
     sf1bit_free_aligned(c->src1_q);     c->src1_q     = NULL;
     sf1bit_free_aligned(c->thr_cands);  c->thr_cands  = NULL;
+    sf1bit_free_aligned(c->lut_bits);   c->lut_bits   = NULL;
+    sf1bit_free_aligned(c->lut_tab);    c->lut_tab    = NULL;
     c->src1_q_cap = 0;
     c->thr_cap    = 0;
     c->ready      = 0;
+}
+
+// modchip: MODCHIP_SF1BIT_LUT selects the Stage 1 kernel of one-token calls on the row-major index: the sign bits of 4
+// channels form a nibble that indexes a 16-entry table of partial sums of h (one vpshufb for 32 rows), in place of
+// the bit expansion of sf1bit_dot_row_i16. The integer sums are the same. 0 off, unset/1 on for AVX2 builds on hosts
+// without AVX-512, 2 on for every AVX2 build, 3 on and every row sum is compared with sf1bit_dot_row_i16.
+static int sf1bit_lut_mode(void) {
+#if defined(__AVX2__) && !defined(__AVX512BW__)
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("MODCHIP_SF1BIT_LUT");
+        int v = (e && e[0] != '\0') ? atoi(e) : 1;
+#if defined(__GNUC__) || defined(__clang__)
+        if (v == 1 && __builtin_cpu_supports("avx512f")) {
+            v = 0;
+        }
+#endif
+        mode = v < 0 ? 0 : v;
+    }
+    return mode;
+#else
+    return 0;
+#endif
 }
 
 // Called with g_sf1bit_mtx held by ith == 0 and synchronized via ggml_barrier.
@@ -375,6 +408,17 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
                         (size_t) GGML_SF1BIT_MAX_BATCH * (size_t) c->thr_cap * GGML_SF1BIT_MAX_K * sizeof(sf1bit_cand_t));
                 c->ready        = 0;
                 atomic_store_explicit(&c->build_failed, 0, memory_order_relaxed);
+                c->lut_nchunk   = 0;
+                if (ocb_m <= 0 && sf1bit_lut_mode() > 0 && (D % 32) == 0) {
+                    c->lut_nchunk = (V + 63) / 64;
+                    c->lut_bits   = (uint8_t *) sf1bit_alloc_aligned((size_t) c->lut_nchunk * (size_t) (D / 4) * 32u);
+                    c->lut_tab    = (int8_t *) sf1bit_alloc_aligned((size_t) (D / 4) * 32u);
+                    if (!c->lut_bits || !c->lut_tab) {
+                        sf1bit_free_aligned(c->lut_bits); c->lut_bits = NULL;
+                        sf1bit_free_aligned(c->lut_tab);  c->lut_tab  = NULL;
+                        c->lut_nchunk = 0;
+                    }
+                }
 
                 if (c->sign_bits && c->row_norm && c->h_i16 && c->ocb_cols && c->ocb_keys && c->ocb_hq && c->src1_q && c->thr_cands) {
                     active_slot = slot;
@@ -492,6 +536,28 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
         return NULL;
     }
 
+    if (c->lut_bits) {
+        const int64_t n_grp = D / 4;
+        const int64_t ch_beg = (ith * c->lut_nchunk) / nth;
+        const int64_t ch_end = ((ith + 1) * c->lut_nchunk) / nth;
+        for (int64_t ch = ch_beg; ch < ch_end; ++ch) {
+            uint8_t * out = c->lut_bits + (size_t) ch * (size_t) n_grp * 32u;
+            for (int64_t b = 0; b < 32; ++b) {
+                const int64_t v_lo = ch * 64 + b;
+                const int64_t v_hi = v_lo + 32;
+                const uint32_t * r_lo = v_lo < V ? c->sign_bits + (size_t) v_lo * (size_t) n_words : NULL;
+                const uint32_t * r_hi = v_hi < V ? c->sign_bits + (size_t) v_hi * (size_t) n_words : NULL;
+                for (int64_t g = 0; g < n_grp; ++g) {
+                    const int sh = (int) ((4 * g) % 32);
+                    const uint32_t lo = r_lo ? (r_lo[(4 * g) / 32] >> sh) & 0xFu : 0u;
+                    const uint32_t hi = r_hi ? (r_hi[(4 * g) / 32] >> sh) & 0xFu : 0u;
+                    out[(size_t) g * 32u + (size_t) b] = (uint8_t) (lo | (hi << 4));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+    }
+
     if (ith == 0) {
         c->ready = 1;
         const double ms = (double) (ggml_time_us() - t0_us) * 1e-3;
@@ -607,6 +673,93 @@ static inline int32_t sf1bit_dot_row_i16(
         }
     }
     return sum_pos;
+#endif
+}
+
+// Stage 1 of a one-token call with the nibble layout (see sf1bit_lut_mode). Chunks of 64 rows are taken in turn by
+// the threads; the row sums are exact and equal to sf1bit_dot_row_i16 (|h| <= 1000, so 8 groups of 4 fit in int16).
+static void sf1bit_scan_lut(sf1bit_cache_t * c, int64_t V, int64_t D, int K_top, sf1bit_cand_t * hp, int32_t * count) {
+#if defined(__AVX2__) && !defined(__AVX512BW__)
+    const int64_t n_grp = D / 4;
+    const int64_t sh0   = c->sum_h[0];
+    const int     check = sf1bit_lut_mode() == 3;
+    const __m256i m0f   = _mm256_set1_epi8(0x0F);
+    enum { CH_STEP = 4 };
+    int sz = 0;
+    int32_t acc_rows[64];
+    for (;;) {
+        const int64_t ch0 = (int64_t) atomic_fetch_add_explicit(&c->lut_next, CH_STEP, memory_order_relaxed);
+        if (ch0 >= c->lut_nchunk) {
+            break;
+        }
+        const int64_t ch1 = ch0 + CH_STEP < c->lut_nchunk ? ch0 + CH_STEP : c->lut_nchunk;
+        for (int64_t ch = ch0; ch < ch1; ++ch) {
+            const uint8_t * bp = c->lut_bits + (size_t) ch * (size_t) n_grp * 32u;
+            __m256i acc32[8];
+            for (int k = 0; k < 8; ++k) {
+                acc32[k] = _mm256_setzero_si256();
+            }
+            for (int64_t g0 = 0; g0 < n_grp; g0 += 8) {
+                __m256i a0 = _mm256_setzero_si256();
+                __m256i a1 = _mm256_setzero_si256();
+                __m256i a2 = _mm256_setzero_si256();
+                __m256i a3 = _mm256_setzero_si256();
+                for (int64_t g = g0; g < g0 + 8; ++g) {
+                    const __m256i v  = _mm256_loadu_si256((const __m256i *) (bp + (size_t) g * 32u));
+                    const __m256i tl = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (c->lut_tab + (size_t) g * 32u)));
+                    const __m256i th = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (c->lut_tab + (size_t) g * 32u + 16u)));
+                    const __m256i ilo = _mm256_and_si256(v, m0f);
+                    const __m256i ihi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+                    const __m256i l0 = _mm256_shuffle_epi8(tl, ilo);
+                    const __m256i h0 = _mm256_shuffle_epi8(th, ilo);
+                    const __m256i l1 = _mm256_shuffle_epi8(tl, ihi);
+                    const __m256i h1 = _mm256_shuffle_epi8(th, ihi);
+                    a0 = _mm256_add_epi16(a0, _mm256_unpacklo_epi8(l0, h0));
+                    a1 = _mm256_add_epi16(a1, _mm256_unpackhi_epi8(l0, h0));
+                    a2 = _mm256_add_epi16(a2, _mm256_unpacklo_epi8(l1, h1));
+                    a3 = _mm256_add_epi16(a3, _mm256_unpackhi_epi8(l1, h1));
+                }
+                acc32[0] = _mm256_add_epi32(acc32[0], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(a0)));
+                acc32[1] = _mm256_add_epi32(acc32[1], _mm256_cvtepi16_epi32(_mm256_extracti128_si256(a0, 1)));
+                acc32[2] = _mm256_add_epi32(acc32[2], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(a1)));
+                acc32[3] = _mm256_add_epi32(acc32[3], _mm256_cvtepi16_epi32(_mm256_extracti128_si256(a1, 1)));
+                acc32[4] = _mm256_add_epi32(acc32[4], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(a2)));
+                acc32[5] = _mm256_add_epi32(acc32[5], _mm256_cvtepi16_epi32(_mm256_extracti128_si256(a2, 1)));
+                acc32[6] = _mm256_add_epi32(acc32[6], _mm256_cvtepi16_epi32(_mm256_castsi256_si128(a3)));
+                acc32[7] = _mm256_add_epi32(acc32[7], _mm256_cvtepi16_epi32(_mm256_extracti128_si256(a3, 1)));
+            }
+            // a0: rows 0-7 | 16-23, a1: 8-15 | 24-31, a2: 32-39 | 48-55, a3: 40-47 | 56-63
+            _mm256_storeu_si256((__m256i *) (acc_rows +  0), acc32[0]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 16), acc32[1]);
+            _mm256_storeu_si256((__m256i *) (acc_rows +  8), acc32[2]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 24), acc32[3]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 32), acc32[4]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 48), acc32[5]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 40), acc32[6]);
+            _mm256_storeu_si256((__m256i *) (acc_rows + 56), acc32[7]);
+            const int64_t v0 = ch * 64;
+            const int64_t nv = V - v0 < 64 ? V - v0 : 64;
+            if (check) {
+                long long bad = 0;
+                for (int64_t u = 0; u < nv; ++u) {
+                    const int32_t ref = sf1bit_dot_row_i16(c->sign_bits + (size_t) (v0 + u) * (size_t) c->n_words, c->h_i16, c->n_words);
+                    bad += ref != acc_rows[u];
+                }
+                atomic_fetch_add_explicit(&c->lut_chk_rows, (long long) nv, memory_order_relaxed);
+                atomic_fetch_add_explicit(&c->lut_chk_bad, bad, memory_order_relaxed);
+            }
+            for (int64_t u = 0; u < nv; ++u) {
+                const float score = (float) (2 * (int64_t) acc_rows[u] - sh0) * c->row_norm[v0 + u];
+                if (sz < K_top || score > hp[0].score) {
+                    sf1bit_heap_push(hp, &sz, K_top, score, (int32_t) (v0 + u));
+                }
+            }
+        }
+    }
+    *count = sz;
+#else
+    GGML_UNUSED(c); GGML_UNUSED(V); GGML_UNUSED(D); GGML_UNUSED(K_top); GGML_UNUSED(hp);
+    *count = 0;
 #endif
 }
 
@@ -767,6 +920,20 @@ static bool ggml_sf1bit_try_mul_mat(
                     sh += (int64_t) q;
                 }
                 c->sum_h[b] = sh;
+
+                if (B == 1 && c->lut_bits) {
+                    // tab[g]: entry n = sum of h[4g + i] over the set bits i of n, low bytes then high bytes
+                    for (int64_t g = 0; g < D / 4; ++g) {
+                        const int16_t * hg = dst_i16 + 4 * g;
+                        int8_t * tg = c->lut_tab + (size_t) g * 32u;
+                        for (int n = 0; n < 16; ++n) {
+                            const int16_t t = (int16_t) (((n & 1) ? hg[0] : 0) + ((n & 2) ? hg[1] : 0) + ((n & 4) ? hg[2] : 0) + ((n & 8) ? hg[3] : 0));
+                            tg[n]      = (int8_t) (uint8_t) ((uint16_t) t & 0xFFu);
+                            tg[16 + n] = (int8_t) (uint8_t) ((uint16_t) t >> 8);
+                        }
+                    }
+                    atomic_store_explicit(&c->lut_next, 0, memory_order_relaxed);
+                }
 
                 void * qptr = c->src1_q + (size_t) b * qrow_bytes;
                 if (src1->type != vec_dot_type) {
@@ -959,6 +1126,8 @@ static bool ggml_sf1bit_try_mul_mat(
                 c->thr_counts[b][ith] = local_sz[b];
             }
         }
+    } else if (B == 1 && c->lut_bits) {
+        sf1bit_scan_lut(c, V, D, K_top, local_heaps[0], &c->thr_counts[0][ith]);
     } else if (B == 1) {
         const int16_t * h0 = c->h_i16;
         const int64_t sh0  = c->sum_h[0];
@@ -1021,6 +1190,13 @@ static bool ggml_sf1bit_try_mul_mat(
             c->glob_n[b] = msz;
             for (int i = 0; i < msz; ++i) {
                 c->glob_ids[b][i] = merged[i].id;
+            }
+        }
+        if (B == 1 && c->lut_bits && sf1bit_lut_mode() == 3) {
+            static long long n_calls = 0;
+            if (++n_calls % 100 == 0) {
+                fprintf(stderr, "[MODCHIP_SF1BIT_LUT check] %lld calls, %lld rows, %lld row sums differ\n", n_calls,
+                        (long long) atomic_load(&c->lut_chk_rows), (long long) atomic_load(&c->lut_chk_bad));
             }
         }
     }
