@@ -1730,15 +1730,43 @@ static MC_TLS int64_t               g_tls_bpre_ncols = 0;
 #define MC_PANEL_BPRE_BUILT 0
 #endif
 
-// modchip: fewest activation columns from which a panel beats the 1xN kernels (dense matmul, weights from DRAM,
-// 10 threads, i7-1255U): q4_K/q5_K/iq4_xs from 5 (at 4 the 1x4 kernels are 0-15% faster), q6_K from 9 (1xN 5-25%
-// faster up to 8 columns); the q8_0-style panels from 4 as before. Decode/verify batches of 2-4 tokens stay on 1xN.
-static inline int modchip_panel_min_cols(enum ggml_type type) {
+// modchip: fewest activation columns from which a panel beats the 1xN kernels (dense matmul and MoE experts, weights
+// from DRAM, 10 threads, i7-1255U at its sustained 15 W limit): q4_K/q5_K/iq4_xs from 2 (-10..-38% at 2-4 columns,
+// experts -15..-30%); q6_K from 2 when K <= 1024 (-13..-44%), else from 5 (at 2-4 columns the 1xN kernels already
+// run at DRAM speed); the q8_0-style panels from 4 as before. Short runs at turbo power show no gain below 5 columns.
+// MODCHIP_KQUANT_PANEL_MIN: fewest columns that take the panel for q4_K/q5_K/q6_K/iq4_xs. Unset/0 = defaults below,
+// 1 = the old defaults (5, q6_K 9), 2-64 = that value for all four types.
+static inline int modchip_kquant_panel_min_env(void) {
+    static atomic_int s_v = -1;
+    int v = atomic_load_explicit(&s_v, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_KQUANT_PANEL_MIN");
+        v = (e && e[0] != '\0') ? atoi(e) : 0;
+        if (v < 0) v = 0;
+        if (v > 64) v = 64;
+        atomic_store_explicit(&s_v, v, memory_order_relaxed);
+    }
+    return v;
+}
+// MODCHIP_PANEL_ROWBLK: weight rows per dense panel call (default 96, 0 = whole chunk)
+static inline int64_t modchip_panel_row_block(void) {
+    static atomic_int s_v = -1;
+    int v = atomic_load_explicit(&s_v, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_PANEL_ROWBLK");
+        v = (e && e[0] != '\0') ? atoi(e) : 96;
+        if (v <= 0) v = 1 << 30;
+        v = (v + 15) / 16 * 16;
+        atomic_store_explicit(&s_v, v, memory_order_relaxed);
+    }
+    return v;
+}
+static inline int modchip_panel_min_cols_ev(enum ggml_type type, int64_t ne00, int ev) {
     switch (type) {
-        case GGML_TYPE_Q6_K:   return 9;
+        case GGML_TYPE_Q6_K:   return ev >= 2 ? ev : ev == 1 ? 9 : (ne00 <= 1024 ? 2 : 5);
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_IQ4_XS: return 5;
+        case GGML_TYPE_IQ4_XS: return ev >= 2 ? ev : ev == 1 ? 5 : 2;
 #if MC_KQUANT_PANEL_BUILT
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ3_XXS:
@@ -1749,6 +1777,22 @@ static inline int modchip_panel_min_cols(enum ggml_type type) {
 #endif
         default:               return 4;
     }
+}
+static inline int modchip_panel_min_cols(enum ggml_type type, int64_t ne00) {
+    return modchip_panel_min_cols_ev(type, ne00, modchip_kquant_panel_min_env());
+}
+// MODCHIP_KQUANT_PANEL_MIN_ID: same values as MODCHIP_KQUANT_PANEL_MIN, for the MoE experts only (unset = same as dense)
+static inline int modchip_panel_min_cols_id(enum ggml_type type, int64_t ne00) {
+    static atomic_int s_v = -1;
+    int v = atomic_load_explicit(&s_v, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_KQUANT_PANEL_MIN_ID");
+        v = (e && e[0] != '\0') ? atoi(e) + 1 : 0;
+        if (v < 0) v = 0;
+        if (v > 65) v = 65;
+        atomic_store_explicit(&s_v, v, memory_order_relaxed);
+    }
+    return modchip_panel_min_cols_ev(type, ne00, v == 0 ? modchip_kquant_panel_min_env() : v - 1);
 }
 
 // columns of the next panel call: at most 64; the K-quant panels never leave a remainder below their minimum (the
@@ -1836,7 +1880,7 @@ static inline bool modchip_mul_mat_prefer_kq_panel(const struct ggml_tensor * ds
         src0->type != GGML_TYPE_IQ1_M) {
         return false;
     }
-    return src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] >= modchip_panel_min_cols(src0->type) &&
+    return src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] >= modchip_panel_min_cols(src0->type, src0->ne[0]) &&
         src0->ne[1] >= 4 && src0->extra == NULL &&
         dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) && (src0->ne[0] % 32) == 0 &&
         ggml_get_gemm_panel(src0->type) != NULL;
@@ -1939,58 +1983,64 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         if (vec_dot_1x4 != NULL) {
             const int64_t seg_width = (same_src0_cols > 0) ? same_src0_cols : (ir1_end - ir1_start);
             ggml_gemm_panel_t gemm_panel = ggml_get_gemm_panel(type);
-            const int pmin = modchip_panel_min_cols(type);
+            const int pmin = modchip_panel_min_cols(type, ne00);
             if (gemm_panel != NULL && (ir1_end - ir1_start) >= pmin && (ir0_end - ir0_start) >= 4 && ne00 > 0 && (ne00 % 32) == 0) {
-                int64_t ir1 = ir1_start;
-                while (ir1 < ir1_end) {
-                    const int64_t seg_end = MIN(ir1_end, ((ir1 / seg_width) + 1) * seg_width);
-                    const int64_t rem = seg_end - ir1;
-                    const int64_t i13_0 = (ir1 / (ne12 * ne1));
-                    const int64_t i12_0 = (ir1 - i13_0 * ne12 * ne1) / ne1;
-                    const int64_t i03 = i13_0 / r3;
-                    const int64_t i02 = i12_0 / r2;
-                    const char * src0_row = (const char *)src0->data + (i02 * nb02 + i03 * nb03);
+                // whole rows of a block stay in L2 while the panel walks K (large chunks, e.g. the output head)
+                const int64_t prow_blk = modchip_panel_row_block();
+                for (int64_t pr0_start = ir0_start, pr0_end = ir0_start; pr0_start < ir0_end; pr0_start = pr0_end) {
+                    // a short last block joins this one (some panels need 4+ rows)
+                    pr0_end = (ir0_end - pr0_start < prow_blk + 16) ? ir0_end : pr0_start + prow_blk;
+                    int64_t ir1 = ir1_start;
+                    while (ir1 < ir1_end) {
+                        const int64_t seg_end = MIN(ir1_end, ((ir1 / seg_width) + 1) * seg_width);
+                        const int64_t rem = seg_end - ir1;
+                        const int64_t i13_0 = (ir1 / (ne12 * ne1));
+                        const int64_t i12_0 = (ir1 - i13_0 * ne12 * ne1) / ne1;
+                        const int64_t i03 = i13_0 / r3;
+                        const int64_t i02 = i12_0 / r2;
+                        const char * src0_row = (const char *)src0->data + (i02 * nb02 + i03 * nb03);
 
-                    if (rem >= pmin) {
-                        const int step_n = modchip_panel_step(rem, pmin);
-                        const void * src1_cols[64];
-                        float * dst_cols[64];
-                        for (int k = 0; k < step_n; ++k) {
-                            const int64_t cur_ir1 = ir1 + k;
-                            const int64_t i13 = (cur_ir1 / (ne12 * ne1));
-                            const int64_t i12 = (cur_ir1 - i13 * ne12 * ne1) / ne1;
-                            const int64_t i11 = (cur_ir1 - i13 * ne12 * ne1 - i12 * ne1);
-                            src1_cols[k] = (const char *)wdata +
-                                (src1_cont || src1->type != vec_dot_type
-                                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
-                                    : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                            dst_cols[k] = (float *)((char *)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
-                        }
+                        if (rem >= pmin) {
+                            const int step_n = modchip_panel_step(rem, pmin);
+                            const void * src1_cols[64];
+                            float * dst_cols[64];
+                            for (int k = 0; k < step_n; ++k) {
+                                const int64_t cur_ir1 = ir1 + k;
+                                const int64_t i13 = (cur_ir1 / (ne12 * ne1));
+                                const int64_t i12 = (cur_ir1 - i13 * ne12 * ne1) / ne1;
+                                const int64_t i11 = (cur_ir1 - i13 * ne12 * ne1 - i12 * ne1);
+                                src1_cols[k] = (const char *)wdata +
+                                    (src1_cont || src1->type != vec_dot_type
+                                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                                dst_cols[k] = (float *)((char *)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                            }
 #if MC_PANEL_BPRE_BUILT
-                        if (g_tls_bpre != NULL) {
-                            g_tls_bpre_fn(ne00, ir0_start, ir0_end, src0_row, nb01, g_tls_bpre, g_tls_bpre_ncols, ir1, dst_cols, step_n);
-                        } else
+                            if (g_tls_bpre != NULL) {
+                                g_tls_bpre_fn(ne00, pr0_start, pr0_end, src0_row, nb01, g_tls_bpre, g_tls_bpre_ncols, ir1, dst_cols, step_n);
+                            } else
 #endif
-                        gemm_panel(ne00, ir0_start, ir0_end, src0_row, nb01, src1_cols, dst_cols, step_n);
-                        ir1 += step_n;
-                    } else {
-                        const int step_k = (int) rem;
-                        const void * src1_cols[8];
-                        float * dst_cols[8];
-                        for (int k = 0; k < step_k; ++k) {
-                            const int64_t cur_ir1 = ir1 + k;
-                            const int64_t i13 = (cur_ir1 / (ne12 * ne1));
-                            const int64_t i12 = (cur_ir1 - i13 * ne12 * ne1) / ne1;
-                            const int64_t i11 = (cur_ir1 - i13 * ne12 * ne1 - i12 * ne1);
-                            src1_cols[k] = (const char *)wdata +
-                                (src1_cont || src1->type != vec_dot_type
-                                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
-                                    : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                            dst_cols[k] = (float *)((char *)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                            gemm_panel(ne00, pr0_start, pr0_end, src0_row, nb01, src1_cols, dst_cols, step_n);
+                            ir1 += step_n;
+                        } else {
+                            const int step_k = (int) rem;
+                            const void * src1_cols[8];
+                            float * dst_cols[8];
+                            for (int k = 0; k < step_k; ++k) {
+                                const int64_t cur_ir1 = ir1 + k;
+                                const int64_t i13 = (cur_ir1 / (ne12 * ne1));
+                                const int64_t i12 = (cur_ir1 - i13 * ne12 * ne1) / ne1;
+                                const int64_t i11 = (cur_ir1 - i13 * ne12 * ne1 - i12 * ne1);
+                                src1_cols[k] = (const char *)wdata +
+                                    (src1_cont || src1->type != vec_dot_type
+                                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                                dst_cols[k] = (float *)((char *)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                            }
+                            modchip_dispatch_1xN_tail(ne00, pr0_start, pr0_end, src0_row, nb01, src1_cols, dst_cols, step_k,
+                                vec_dot_1x8, vec_dot_1x4, vec_dot_1x3, vec_dot_1x2, vec_dot);
+                            ir1 += step_k;
                         }
-                        modchip_dispatch_1xN_tail(ne00, ir0_start, ir0_end, src0_row, nb01, src1_cols, dst_cols, step_k,
-                            vec_dot_1x8, vec_dot_1x4, vec_dot_1x3, vec_dot_1x2, vec_dot);
-                        ir1 += step_k;
                     }
                 }
                 return;
@@ -2340,7 +2390,7 @@ UseGgmlGemm1:;
     char *                mc_bpre_buf = NULL;
     if (!params->use_ref && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_0 &&
             ((g_tls_q8_wdata == NULL && !g_tls_q8_valid) || g_tls_q8l_slot >= 0) &&
-            ne12 == 1 && ne13 == 1 && ne11 >= nth && ne11 >= modchip_panel_min_cols(src0->type) &&
+            ne12 == 1 && ne13 == 1 && ne11 >= nth && ne11 >= modchip_panel_min_cols(src0->type, ne00) &&
             dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) && ne01 >= 512 && (ne00 % 32) == 0) {
         const size_t off  = GGML_PAD(ggml_row_size(GGML_TYPE_Q8_0, ne10) * ne11, 64);
         const size_t need = off + ggml_panel_q8_0_prepack_size(ne10, ne11);
@@ -2431,7 +2481,7 @@ UseGgmlGemm1:;
 
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
     const bool mc_prefer_avxvnni_panel = !params->use_ref && ne12 == 1 && ne13 == 1 &&
-        ne11 >= (modchip_panel_min_cols(src0->type) > 4 ? modchip_panel_min_cols(src0->type) : 2) &&
+        ne11 >= (modchip_panel_min_cols(src0->type, ne00) > 4 ? modchip_panel_min_cols(src0->type, ne00) : 2) &&
         dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) &&
         ne01 >= 4 && (ne00 % 32) == 0 && ggml_get_gemm_panel(src0->type) != NULL;
 #else
@@ -2523,7 +2573,7 @@ UseGgmlGemm2:;
                 }
                 // modchip: fewer columns than a panel takes (e.g. 3 in the MTP verify): the rows go one by one through
                 // the 1xN kernels, so neither the 24-row panel minimum nor the rows-first split below applies
-                const bool mc_fewcols = mc_prefer_avxvnni_panel && nr1 < modchip_panel_min_cols(src0->type) && modchip_mm_fewcols_enabled();
+                const bool mc_fewcols = mc_prefer_avxvnni_panel && nr1 < modchip_panel_min_cols(src0->type, ne00) && modchip_mm_fewcols_enabled();
                 if (mc_prefer_avxvnni_panel) {
                     c0 = ((c0 + 7) / 8) * 8;
                     if (c0 < (mc_fewcols ? 8 : 24)) c0 = mc_fewcols ? 8 : 24;
@@ -2532,9 +2582,10 @@ UseGgmlGemm2:;
                 }
                 if (c0 > nr0) c0 = nr0;
                 nchunk0 = (nr0 + c0 - 1) / c0;
-                if (mc_prefer_avxvnni_panel && !mc_fewcols && c0 < 64 && nr0 >= 64 && ne00 >= 4096 && modchip_mm_rows_first(src0->type)) {
+                if (mc_prefer_avxvnni_panel && !mc_fewcols && nr1 > 64 && c0 < 64 && nr0 >= 64 && ne00 >= 4096 && modchip_mm_rows_first(src0->type)) {
                     // modchip: few weight rows and a long K (e.g. 260 x 8192): these panels copy the activations of
                     // a chunk for every K step and share them only among the chunk rows, so trade columns for rows
+                    // (only for prefill-size batches: with 64 columns or fewer this leaves e.g. 4 chunks for 10 threads)
                     const int64_t n0 = MAX(1, nr0 / 64);
                     c0 = ((((nr0 + n0 - 1) / n0) + 7) / 8) * 8;
                     nchunk0 = (nr0 + c0 - 1) / c0;
@@ -2760,7 +2811,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
         ggml_get_vec_dot_multi(type, &vec_dot_1x8, &vec_dot_1x4, &vec_dot_1x3, &vec_dot_1x2);
         if (vec_dot_1x4 != NULL) {
             ggml_gemm_panel_t gemm_panel = ggml_get_gemm_panel(type);
-            const int pmin = modchip_panel_min_cols(type);
+            const int pmin = modchip_panel_min_cols_id(type, ne00);
             if (gemm_panel != NULL && (ir1_end - ir1_start) >= pmin && (ir0_end - ir0_start) >= 4 && ne00 > 0 && (ne00 % 32) == 0) {
                 int64_t ir1 = ir1_start;
                 while (ir1 < ir1_end) {
@@ -5312,7 +5363,7 @@ static size_t mc_q8l_need(const struct ggml_tensor * node) {
     }
     const struct ggml_tensor * src0 = node->src[0];
     const struct ggml_tensor * src1 = node->src[1];
-    if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+    if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD || ggml_get_op_params_i32(node, 15) == GGML_SF1BIT_MAGIC ||
         type_traits_cpu[src0->type].vec_dot_type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 ||
         src1->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
         return 0;
@@ -5592,8 +5643,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 const struct ggml_tensor * src0 = node->src[0];
                 const struct ggml_tensor * src1 = node->src[1];
                 const int32_t hint = (node->op == GGML_OP_MUL_MAT) ? ggml_get_op_params_i32(node, 1) : 0;
+                // modchip: the 1-bit draft LM head (sf1bit_lmhead.h) quantizes src1 into its own buffer, so a slot
+                // given to it would stay unfilled and a later MUL_MAT on the same src1 (same vec_dot_type) would read
+                // whatever the slot held before (MTP drafts collapsed when the head's attention was q8_0)
+                const bool sf1bit = node->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(node, 15) == GGML_SF1BIT_MAGIC;
                 const enum ggml_type vdt = type_traits_cpu[src0->type].vec_dot_type;
-                if (hint != GGML_HINT_SRC0_IS_HADAMARD &&
+                if (hint != GGML_HINT_SRC0_IS_HADAMARD && !sf1bit &&
                     (vdt == GGML_TYPE_Q8_0 || vdt == GGML_TYPE_Q8_1 || vdt == GGML_TYPE_Q8_K)) {
                     if (src1->type == GGML_TYPE_F32 && src1->type != vdt) {
                         const size_t q_bytes = ggml_row_size(vdt, ggml_nelements(src1));
