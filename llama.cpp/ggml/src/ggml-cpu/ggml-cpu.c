@@ -2968,6 +2968,22 @@ static inline bool modchip_mmid_tiled_dyn_enabled(void) {
     return v != 0;
 }
 
+// modchip: MODCHIP_MMID_PANEL_BIG: in prefill the experts of a type with an AVX-VNNI panel stay on the flat path whatever
+// their row count (the panel beats the per expert tiled path also above MC_MMID_FLAT_MAX_ROWS: with real routing at
+// ubatch 2048, 11 of 256 experts carry 29% of the rows and the tiled path made the whole op ~25% slower).
+// 0 off (tiled above MC_MMID_FLAT_MAX_ROWS rows), unset/1 on without AVX-512, 2 on everywhere
+static inline bool modchip_mmid_panel_big_enabled(void) {
+    static atomic_int s_pb = -1;
+    int v = atomic_load_explicit(&s_pb, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_MMID_PANEL_BIG");
+        const int ev = (e && e[0] != '\0') ? atoi(e) : 1;
+        v = (ev == 2 || (ev > 0 && !ggml_cpu_has_avx512())) ? 1 : 0;
+        atomic_store_explicit(&s_pb, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 int ggml_cpu_mmid_group_next(void * ctr) {
     return atomic_fetch_add_explicit((atomic_int *) ctr, 1, memory_order_relaxed);
 }
@@ -3236,6 +3252,7 @@ static void ggml_compute_forward_mul_mat_id(
         atomic_store_explicit(&s_tiled_mm_force, tiled_force, memory_order_relaxed);
     }
 
+    int64_t mc_flat_max = MC_MMID_FLAT_MAX_ROWS; // experts with fewer rows take the flat path (see MODCHIP_MMID_PANEL_BIG)
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
     // modchip: with a few rows per expert the tiled path spends most of its time unpacking the expert, while the
     // flat path shares one unpack among the routed rows (1xN kernels). Measured faster below ~256 rows per expert:
@@ -3248,9 +3265,12 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_vec_dot_1xN_t mc_1x8, mc_1x4, mc_1x3, mc_1x2;
         ggml_get_vec_dot_multi(src0->type, &mc_1x8, &mc_1x4, &mc_1x3, &mc_1x2);
         if (mc_1x4 != NULL) {
+            if (ggml_get_gemm_panel(src0->type) != NULL && modchip_mmid_panel_big_enabled()) {
+                mc_flat_max = INT64_MAX;
+            }
             int n_small = 0;
             for (int ia = 0; ia < n_active; ++ia) {
-                if (matrix_row_counts[active_a[ia]] < MC_MMID_FLAT_MAX_ROWS) {
+                if (matrix_row_counts[active_a[ia]] < mc_flat_max) {
                     if (n_small++ == 0) {
                         mc_flat_ctr = active_a[ia];
                     }
@@ -3282,7 +3302,7 @@ static void ggml_compute_forward_mul_mat_id(
             const int cur_a = active_a[task_id / n_sub];
             const int sub   = task_id % n_sub;
             const int64_t cne1 = matrix_row_counts[cur_a];
-            if (cne1 > 0 && !(mc_flat_mmid && cne1 >= MC_MMID_FLAT_MAX_ROWS)) {
+            if (cne1 > 0 && !(mc_flat_mmid && cne1 >= mc_flat_max)) {
                 const int64_t ir0_start = dr0 * sub;
                 const int64_t ir0_end   = MIN(ir0_start + dr0, nr0);
                 if (ir0_start < ir0_end) {
@@ -3307,7 +3327,7 @@ static void ggml_compute_forward_mul_mat_id(
         const int cur_a = active_a[ia];
         const int64_t cne1 = matrix_row_counts[cur_a];
 
-        if (cne1 == 0 || (mc_flat_mmid && cne1 < MC_MMID_FLAT_MAX_ROWS)) {
+        if (cne1 == 0 || (mc_flat_mmid && cne1 < mc_flat_max)) {
             continue;
         }
 
