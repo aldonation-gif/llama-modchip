@@ -2,7 +2,7 @@
 # nemotron.sh — Nemotron 3.5 Lightning 30B-A3B with the llama.cpp web chat on Fedora.
 #
 # Target: GEEKOM A8, AMD Ryzen 7 8745HS (8 Zen 4 cores with AVX-512, Radeon 780M iGPU), 64 GB DDR5.
-# Builds the in-repo llama.cpp/ tree (llama.cpp b13148 @ 3a4d304 + llama-modchip v4.1.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
+# Builds the in-repo llama.cpp/ tree (llama.cpp b13268 @ 84bfd4a + llama-modchip v4.1.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
 # types 44/45) and runs NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0 (or MaxQ-16GB / VQ3-64) with SPEC=routecrack2.
 #
 # Usage:
@@ -29,8 +29,8 @@
 # Extra arguments after "run" go to llama-server unchanged.
 set -euo pipefail
 
-LLAMA_TAG="b13148"
-LLAMA_COMMIT="3a4d30417d94d6856b60ea3fcf9d4817dd512c58"
+LLAMA_TAG="b13268"
+LLAMA_COMMIT="84bfd4ac407f18f337ba0ec67afac53b8b383d81"
 SCRIPT_DIR_FEDORA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_SRC="$(cd "${SCRIPT_DIR_FEDORA}/.." && pwd)/llama.cpp"
 MODEL_REPO="ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
@@ -104,7 +104,7 @@ build_llama() {
     log "building llama.cpp $LLAMA_TAG + llama-modchip (CPU native + Vulkan). This takes approximately 5-15 minutes."
     cmake -S "$LLAMA_SRC" -B "$LLAMA_DIR/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DLLAMA_BUILD_NUMBER=13148 \
+        -DLLAMA_BUILD_NUMBER=13268 \
         -DLLAMA_BUILD_COMMIT="${LLAMA_COMMIT:0:9}" \
         -DGGML_NATIVE=ON \
         -DGGML_VULKAN=ON \

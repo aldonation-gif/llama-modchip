@@ -4,8 +4,8 @@
   "release_tag": "v4.1.0",
   "source_dir": "llama.cpp",
   "upstream_llama_cpp": {
-    "commit": "3a4d30417",
-    "build_number": 13148
+    "commit": "84bfd4ac4",
+    "build_number": 13268
   },
   "abi_enums": {
     "41": {

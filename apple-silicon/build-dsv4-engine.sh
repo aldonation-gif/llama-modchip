@@ -3,7 +3,7 @@
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, Nemotron-3.5-30B, and Inkling-2-Mini with a single source tree.
 #
 # Environment:
-#   LLAMA_SRC  llama.cpp source tree (default: the in-repo llama.cpp/, llama.cpp b13148 + llama-modchip v4.1.0)
+#   LLAMA_SRC  llama.cpp source tree (default: the in-repo llama.cpp/, llama.cpp b13268 + llama-modchip v4.1.0)
 #   DEST       build root (default: workspace/llama.cpp-v3; binaries in DEST/build/bin)
 #   JOBS       build parallelism (default: number of CPUs)
 #   BUILD      0 = configure only
@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
-BASE=3a4d30417d94d6856b60ea3fcf9d4817dd512c58
+BASE=84bfd4ac407f18f337ba0ec67afac53b8b383d81
 LLAMA_SRC="${LLAMA_SRC:-$REPO/llama.cpp}"
 DEST="${DEST:-$REPO/workspace/llama.cpp-v3}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"
@@ -23,7 +23,7 @@ fi
 mkdir -p "$DEST"
 
 export HF_UI_VERSION="${HF_UI_VERSION:-b13129}"
-cmake -S "$LLAMA_SRC" -B "$DEST/build" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=13148 -DLLAMA_BUILD_COMMIT="${BASE:0:9}" \
+cmake -S "$LLAMA_SRC" -B "$DEST/build" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=13268 -DLLAMA_BUILD_COMMIT="${BASE:0:9}" \
     -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_CURL=OFF
 
 if [[ "${BUILD:-1}" == 0 ]]; then

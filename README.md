@@ -401,7 +401,7 @@ llama-modchip/
 ├── release_manifest.json                      # Canonical Single Source of Truth (version, ABI 41..45, SHA-256s, benchmarks)
 ├── README.md / ARCHITECTURE.md / FAQ.md       # Overview, Systems Architecture & Engineering FAQ
 ├── RELEASE_NOTES.md                           # v4.1.0 & Historical Release Notes
-├── llama.cpp/                                 # Engine source: llama.cpp b13148 (3a4d30417) + llama-modchip v4.1.0, plain files (no patch)
+├── llama.cpp/                                 # Engine source: llama.cpp b13268 (84bfd4ac4) + llama-modchip v4.1.0, plain files (no patch)
 ├── scripts/
 │   ├── build_zen5_llama.sh                    # Cross-platform CMake builder (builds the in-repo llama.cpp/, pins the b13129 UI)
 │   ├── build_trunk_quant.sh                   # Nemotron trunk-q5 / trunk-q4 selective quantizer (PR #49)
@@ -422,7 +422,7 @@ llama-modchip/
 └── docs/                                      # Model, hardware, Windows port & release procedure guides
 ```
 
-The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ 3a4d30417` / `b13148` with llama-modchip merged in, no patch). Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
+The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ 84bfd4ac4` / `b13268` with llama-modchip merged in, no patch). Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
 ```bash
 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```

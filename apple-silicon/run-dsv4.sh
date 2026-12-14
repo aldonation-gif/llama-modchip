@@ -2,7 +2,7 @@
 # run-dsv4.sh — DeepSeek-V4-Flash-0731-MaxQ-v4 (284B, 57.99 GiB, 100% std ggml) on Apple Silicon Mac (64 GB).
 #
 # Build the engine first with ./build-dsv4-engine.sh (unified llama-modchip v4.1.0:
-# in-repo llama.cpp/ tree, llama.cpp b13148 + llama-modchip v4.1.0). Required for ConeCollapse
+# in-repo llama.cpp/ tree, llama.cpp b13268 + llama-modchip v4.1.0). Required for ConeCollapse
 # ffn_down_exps.bias and RouteCrack 2.0 support.
 #
 # PROFILE=fast    (default) experts of 5 middle layers on the CPU (~51.8 GB wired on GPU), needs
