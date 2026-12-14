@@ -456,6 +456,30 @@ static bool llama_qwen4exp_conv_concat_fuse() {
     return on;
 }
 
+// modchip: an MTP ubatch without output rows only has to leave the block's cache rows behind. While the target reads
+// the prompt, the draft context decodes the same tokens to fill its own cache (the catch-up of draft-mtp), and no row of
+// those ubatches is read: the graph then holds only the K, V and indexer key writes and skips the indexer scoring, the
+// Q projection, the attention, the FFN and the head. The cache rows do not depend on the skipped nodes, so the drafts
+// are the same. MODCHIP_MTP_KV_ONLY: =0 off, =2 on everywhere, unset/1 on only on x86-64 hosts with AVX2 and no AVX-512.
+static bool qwen4exp_mtp_kv_only() {
+    static const bool on = [] {
+        const char * e = getenv("MODCHIP_MTP_KV_ONLY");
+        const int mode = (e && e[0] != '\0') ? atoi(e) : 1;
+        if (mode <= 0) {
+            return false;
+        }
+        if (mode >= 2) {
+            return true;
+        }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        return __builtin_cpu_supports("avx2") && !__builtin_cpu_supports("avx512f");
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
 llama_model_qwen4exp::graph::hc_mix
@@ -866,6 +890,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
+
+    // no output row: only the cache writes, see qwen4exp_mtp_kv_only (the SealKV store keeps the whole graph)
+    if (n_outputs == 0 && !cparams.training && inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0 &&
+            inp_hyb->get_attn()->mctx->get_sealkv(il) == nullptr && qwen4exp_mtp_kv_only()) {
+        build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, nullptr, true);
+        // the (empty) list of output rows is still set as an input
+        ggml_build_forward_expand(gf, inp_out_ids);
+        return;
+    }
+
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
@@ -1275,7 +1309,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         ggml_tensor **                          sel_rows,
-        int                                     il) {
+        int                                     il,
+        bool                                    kv_only) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1318,6 +1353,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (kv_only) {
+        // set_input fills the prefix mask when the graph input has one
+        if (inp_kpool->prefix_mask) {
+            ggml_build_forward_expand(gf, inp_kpool->prefix_mask);
+        }
+        return nullptr;
+    }
     // Upstream llama.cpp PR #33873 (abdelkareemkobo): keep raw & pooled keys valid for exact transitions
     // past indexer_top_k, while bypassing indexer Q projection, scoring, top-k, and mask scatter.
     if (inp_kpool->prefix_mask) {
@@ -1554,15 +1596,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int                       il,
-        ggml_tensor *             crop_ids) {
+        ggml_tensor *             crop_ids,
+        bool                      kv_only) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    GGML_ASSERT(!kv_only || qsa);
 
     ggml_tensor * sel_rows = nullptr;
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
+    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il, kv_only) : nullptr;
 
     // Each query head packs the query and gate together.
     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
@@ -1604,6 +1648,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Vcur, "Vcur", il);
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    if (kv_only) {
+        // the K and V rows as build_attn_qsa stores them; the Q nodes built above stay out of the graph
+        const auto * mctx_cur = inp->mctx;
+        if (inp->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+        }
+        if (inp->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+        }
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
 
     if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);

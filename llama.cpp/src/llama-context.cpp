@@ -2634,6 +2634,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
+
+            // modchip: an MTP ubatch without output rows may build no h_nextn (it only writes its cache rows, see
+            // qwen4exp_mtp_kv_only). Nobody reads its rows of the unmasked buffer, but they keep their place in the
+            // batch order, so that a later ubatch of the same decode can still extract its own rows
+            if (embd_nextn.data && cparams.embeddings_nextn && !t_h_nextn && !masked && n_outputs == 0 && n_rows > 0 &&
+                    cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn &&
+                    ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens &&
+                    embd_batch_idxs.size() == (size_t) n_tokens_prev) {
+                extract_all_idxs = true;
+            }
         }
 
         if (extract_all_idxs) {

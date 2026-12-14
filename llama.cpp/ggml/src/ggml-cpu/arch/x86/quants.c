@@ -10606,8 +10606,158 @@ static inline void mc_kq_pack_a8_q45_K_v(const char * GGML_RESTRICT src0_base, s
     }
 }
 
+// modchip: MODCHIP_KQ_PACK_T=0 keeps the packs above; unset or 1: the iq4_xs, q4_K and q5_K packs of the 16-row panel
+// transpose the 4-bit codes first and expand them after, on hosts without AVX-512; 2: on every host. The packs above
+// expand the nibbles of 4 rows to bytes, then transpose and store 128-bit halves (two passes for 8 rows). Here rows r
+// and r+4 share a register, one 4x4 dword transpose gives the 8 rows of a dword group in lane order, and the nibble
+// split (and the iq4_xs LUT) runs once per stored register. The packed bytes are the same, so results are bit-identical.
+static int mc_kq_pack_t_state = -1;
+static inline int mc_kq_pack_t_enabled(void) {
+    int v = mc_kq_pack_t_state;
+    if (v < 0) {
+        const char * e = getenv("MODCHIP_KQ_PACK_T");
+        const int ev = (e && e[0] != '\0') ? atoi(e) : 1;
+        v = (ev == 2 || (ev == 1 && !ggml_cpu_has_avx512())) ? 1 : 0;
+        mc_kq_pack_t_state = v;
+    }
+    return v;
+}
+
+// p[r] + off: 16 bytes of each of the 8 rows; g[i] lane r = dword i of row r
+static inline __attribute__((always_inline)) void mc_kq_transpose8x4(const uint8_t * const * GGML_RESTRICT p, int off, __m256i * GGML_RESTRICT g) {
+    const __m256i v0 = _mm256_loadu2_m128i((const __m128i *) (p[4] + off), (const __m128i *) (p[0] + off));
+    const __m256i v1 = _mm256_loadu2_m128i((const __m128i *) (p[5] + off), (const __m128i *) (p[1] + off));
+    const __m256i v2 = _mm256_loadu2_m128i((const __m128i *) (p[6] + off), (const __m128i *) (p[2] + off));
+    const __m256i v3 = _mm256_loadu2_m128i((const __m128i *) (p[7] + off), (const __m128i *) (p[3] + off));
+    const __m256i t0 = _mm256_unpacklo_epi32(v0, v1);
+    const __m256i t1 = _mm256_unpackhi_epi32(v0, v1);
+    const __m256i t2 = _mm256_unpacklo_epi32(v2, v3);
+    const __m256i t3 = _mm256_unpackhi_epi32(v2, v3);
+    g[0] = _mm256_unpacklo_epi64(t0, t2);
+    g[1] = _mm256_unpackhi_epi64(t0, t2);
+    g[2] = _mm256_unpacklo_epi64(t1, t3);
+    g[3] = _mm256_unpackhi_epi64(t1, t3);
+}
+
+static inline void mc_kq_pack_a8_iq4_xs_t(const char * GGML_RESTRICT src0_base, size_t nb01, int64_t r0, int n_rows,
+        int ib, mc_kq_a8_t * GGML_RESTRICT A) {
+    const block_iq4_xs * x[8];
+    const uint8_t * qs[8];
+    for (int r = 0; r < 8; ++r) {
+        x[r]  = (const block_iq4_xs *) (src0_base + (r0 + (r < n_rows ? r : 0)) * nb01) + ib;
+        qs[r] = x[r]->qs;
+    }
+    const __m256i X0 = _mm256_set_m128i(_mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) x[4]), _mm_loadl_epi64((const __m128i *) x[5])),
+                                        _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) x[0]), _mm_loadl_epi64((const __m128i *) x[1])));
+    const __m256i X1 = _mm256_set_m128i(_mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) x[6]), _mm_loadl_epi64((const __m128i *) x[7])),
+                                        _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) x[2]), _mm_loadl_epi64((const __m128i *) x[3])));
+    const __m256i DH = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(X0), _mm256_castsi256_ps(X1), 0x88));
+    const __m256i L  = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(X0), _mm256_castsi256_ps(X1), 0xdd));
+    const __m256i valid = mc_kq_row_mask(n_rows);
+    const __m256i m4 = _mm256_set1_epi32(0xf), m2 = _mm256_set1_epi32(3), b32 = _mm256_set1_epi32(32);
+    for (int s = 0; s < 8; ++s) {
+        const __m256i lo = _mm256_and_si256(_mm256_srli_epi32(L, 8 * (s / 2) + 4 * (s % 2)), m4);
+        const __m256i hi = _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(DH, 16 + 2 * s), m2), 4);
+        const __m256i ls = _mm256_and_si256(_mm256_sub_epi32(_mm256_or_si256(lo, hi), b32), valid);
+        A->sc[s] = _mm256_cvtepi32_ps(ls);
+    }
+    A->d = mc_kq_half_lo16_to_ps(DH);
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_xor_si128(_mm_loadu_si128((const __m128i *) kvalues_iq4nl), _mm_set1_epi8((char) 0x80)));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    for (int s = 0; s < 8; ++s) {
+        __m256i g[4];
+        mc_kq_transpose8x4(qs, 16 * s, g);
+        __m256i * u = A->u + 8 * s;
+        for (int i = 0; i < 4; ++i) {
+            // codes 4i..4i+3 are the low nibbles of dword i, codes 16+4i.. the high nibbles
+            _mm256_storeu_si256(u + i,     _mm256_shuffle_epi8(lut, _mm256_and_si256(g[i], m4b)));
+            _mm256_storeu_si256(u + 4 + i, _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(g[i], 4), m4b)));
+        }
+    }
+}
+
+static inline void mc_kq_pack_a8_q45_K_t(const char * GGML_RESTRICT src0_base, size_t nb01, int64_t r0, int n_rows,
+        int ib, int is_q5, mc_kq_a8_t * GGML_RESTRICT A) {
+    const uint8_t * qs[8];
+    const uint8_t * qh[8];
+    const char * blk[8];
+    for (int r = 0; r < 8; ++r) {
+        const char * row = src0_base + (r0 + (r < n_rows ? r : 0)) * nb01;
+        if (is_q5) {
+            const block_q5_K * x = (const block_q5_K *) row + ib;
+            qs[r] = x->qs; qh[r] = x->qh; blk[r] = (const char *) x;
+        } else {
+            const block_q4_K * x = (const block_q4_K *) row + ib;
+            qs[r] = x->qs; qh[r] = x->qs; blk[r] = (const char *) x;
+        }
+    }
+    const __m256i R0 = _mm256_loadu2_m128i((const __m128i *) blk[4], (const __m128i *) blk[0]);
+    const __m256i R1 = _mm256_loadu2_m128i((const __m128i *) blk[5], (const __m128i *) blk[1]);
+    const __m256i R2 = _mm256_loadu2_m128i((const __m128i *) blk[6], (const __m128i *) blk[2]);
+    const __m256i R3 = _mm256_loadu2_m128i((const __m128i *) blk[7], (const __m128i *) blk[3]);
+    const __m256i t0 = _mm256_unpacklo_epi32(R0, R1), t1 = _mm256_unpackhi_epi32(R0, R1);
+    const __m256i t2 = _mm256_unpacklo_epi32(R2, R3), t3 = _mm256_unpackhi_epi32(R2, R3);
+    const __m256i DM = _mm256_unpacklo_epi64(t0, t2);
+    const __m256i U0 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i U1 = _mm256_unpacklo_epi64(t1, t3);
+    const __m256i U2 = _mm256_unpackhi_epi64(t1, t3);
+    const __m256i km1 = _mm256_set1_epi32(0x3f3f3f3f), km2 = _mm256_set1_epi32(0x0f0f0f0f), km3 = _mm256_set1_epi32(0x03030303);
+    const __m256i u3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(U2, 4), km2), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(U1, 6), km3), 4));
+    const __m256i ua = _mm256_and_si256(U1, km1);
+    const __m256i u1 = _mm256_or_si256(_mm256_and_si256(U2, km2), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(U0, 6), km3), 4));
+    const __m256i u0 = _mm256_and_si256(U0, km1);
+    const __m256i valid = mc_kq_row_mask(n_rows);
+    const __m256i mff = _mm256_set1_epi32(0xff);
+    for (int s = 0; s < 4; ++s) {
+        A->sc[s]     = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_and_si256(_mm256_srli_epi32(u0, 8 * s), mff), valid));
+        A->sc[s + 4] = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_and_si256(_mm256_srli_epi32(u1, 8 * s), mff), valid));
+    }
+    A->mn[0] = _mm256_and_si256(_mm256_or_si256(_mm256_and_si256(ua, mff), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(ua, 8), mff), 16)), valid);
+    A->mn[1] = _mm256_and_si256(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(ua, 16), mff), _mm256_slli_epi32(_mm256_srli_epi32(ua, 24), 16)), valid);
+    A->mn[2] = _mm256_and_si256(_mm256_or_si256(_mm256_and_si256(u3, mff), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(u3, 8), mff), 16)), valid);
+    A->mn[3] = _mm256_and_si256(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(u3, 16), mff), _mm256_slli_epi32(_mm256_srli_epi32(u3, 24), 16)), valid);
+    A->d    = mc_kq_half_lo16_to_ps(DM);
+    A->dmin = mc_kq_half_lo16_to_ps(_mm256_srli_epi32(DM, 16));
+    const __m256i m4  = _mm256_set1_epi8(0x0f);
+    const __m256i b4  = _mm256_set1_epi8(0x10);
+    // h[i] lane r = dword i of the qh of row r
+    __m256i h[8];
+    if (is_q5) {
+        mc_kq_transpose8x4(qh, 0,  h);
+        mc_kq_transpose8x4(qh, 16, h + 4);
+    }
+    for (int j = 0; j < 4; ++j) {
+        __m256i g[8];
+        mc_kq_transpose8x4(qs, 32 * j,      g);
+        mc_kq_transpose8x4(qs, 32 * j + 16, g + 4);
+        __m256i * ul = A->u + (2 * j + 0) * 8;
+        __m256i * uh = A->u + (2 * j + 1) * 8;
+        for (int i = 0; i < 8; ++i) {
+            __m256i l = _mm256_and_si256(g[i], m4);
+            __m256i v = _mm256_and_si256(_mm256_srli_epi16(g[i], 4), m4);
+            if (is_q5) {
+                // bit 2j of a qh byte is bit 4 of the low code, bit 2j+1 of the high code
+                const __m256i hl = j <= 2 ? _mm256_slli_epi16(h[i], 4 - 2 * j) : _mm256_srli_epi16(h[i], 2 * j - 4);
+                const __m256i hh = j <= 1 ? _mm256_slli_epi16(h[i], 3 - 2 * j) : _mm256_srli_epi16(h[i], 2 * j - 3);
+                l = _mm256_or_si256(l, _mm256_and_si256(hl, b4));
+                v = _mm256_or_si256(v, _mm256_and_si256(hh, b4));
+            }
+            _mm256_storeu_si256(ul + i, l);
+            _mm256_storeu_si256(uh + i, v);
+        }
+    }
+}
+
 static inline __attribute__((always_inline)) void mc_kq_pack_a8_v(const int kind, const char * GGML_RESTRICT src0_base,
         size_t nb01, int64_t r0, int n_rows, int ib, mc_kq_a8_t * GGML_RESTRICT A) {
+    if (mc_kq_pack_t_enabled() && (kind == MC_KQ_IQ4_XS || kind == MC_KQ_Q4_K || kind == MC_KQ_Q5_K)) {
+        if (kind == MC_KQ_IQ4_XS) {
+            mc_kq_pack_a8_iq4_xs_t(src0_base, nb01, r0, n_rows, ib, A);
+        } else {
+            mc_kq_pack_a8_q45_K_t(src0_base, nb01, r0, n_rows, ib, kind == MC_KQ_Q5_K, A);
+        }
+        return;
+    }
     if (kind == MC_KQ_IQ4_XS) {
         mc_kq_pack_a8_iq4_xs_v(src0_base, nb01, r0, n_rows, ib, A);
     } else if (kind == MC_KQ_IQ3_S) {
