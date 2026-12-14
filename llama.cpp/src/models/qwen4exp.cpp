@@ -1213,8 +1213,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     // modchip: only the indexer reads the gathered keys; on the CPU it reads them from the KV storage (MODCHIP_LI_LAZY)
+    ggml_tensor * pooled_lazy = nullptr;
     if (mc_buffer_on_cpu(pooled->src[0]) && mc_buffer_on_cpu(model.layers[il].index_q_proj)) {
         ((int32_t *) pooled->op_params)[15] = 0x4D434C47;
+        pooled_lazy = pooled;
     }
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1229,6 +1231,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (pooled_lazy != nullptr) {
+        // the lazy indexer reads the gather's row indices itself (the GET_ROWS is skipped): keep them alive until it
+        // runs, or the graph allocator may hand their memory to a node after the GET_ROWS (garbage rows, assert)
+        score->src[4] = pooled_lazy->src[1];
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
