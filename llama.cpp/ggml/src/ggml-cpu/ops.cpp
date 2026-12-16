@@ -12308,15 +12308,19 @@ static bool mc_fa_qsa_qk8_enabled(void) {
     return en;
 }
 
-// modchip: MODCHIP_FA_QSA_PV8. The PV sums of the row path in int8 on the q8_0 V rows as they are stored, 64 visible cells
-// at a time. Per group and per 32 values (one q8_0 block of the rows) the weights of the cells, probability x the scale
-// of the cell's block, 8 heads, are rounded to 14 bits against (largest probability of the group) x (largest scale of the
-// group), and split in two 7-bit halves; 4 cells give their bytes to the 4 bytes of a lane, the heads are the lanes. The
+// modchip: MODCHIP_FA_QSA_PV8. The PV sums of the row path in int8 on the q8_0 V rows as they are stored, up to 64 visible
+// cells at a time. A weight of a cell is probability x the scale of the cell's block (8 heads, one per 32 values). The
+// cells are put in classes by their size (largest probability x largest block scale) in binary orders under the row's
+// largest; the weights of a class are rounded to 14 bits against the bound of the class, a power of two, and split in
+// two 7-bit halves. A weight is so a function of its cell and of the set of visible cells only, never of the place of
+// the cell in the cache or of the cells it is grouped with, and the sums are kept in int32 and then in double, where
+// they add exactly: the same tokens give the same output wherever their cells are.
+// 4 cells give their bytes to the 4 bytes of a lane, the heads are the lanes. The
 // rows are transposed 4 at a time, so that a dword holds one value of each of the 4 cells (^ 0x80: vpdpbusd wants the
 // unsigned operand there, and 128 x the sum of the weights is taken off after). A value's sum over the group is then 2
-// vpdpbusd per 4 cells, with the weights as their memory operand, in int32; once per group it becomes float, times the
-// group's scale. In this path the row's QK are all computed first, the softmax is over the whole row (no running max)
-// and its sum is added cell by cell. The V rows are exact; a weight moves by at most 1/32766 of its group's bound, so
+// vpdpbusd per 4 cells, with the weights as their memory operand, in int32; once per group it is added to the double
+// sums. In this path the row's QK are all computed first, the softmax is over the whole row (no running max)
+// and its sum is added cell by cell. The V rows are exact; a weight moves by at most 1/32766 of its class's bound, so
 // the output CHANGES; same values and same default as MODCHIP_FA_QSA_QK8. Needs q8_0 V and DV a multiple of 32, up to 256.
 static bool mc_fa_qsa_pv8_enabled(void) {
     static const bool en = [] {
@@ -12327,11 +12331,10 @@ static bool mc_fa_qsa_pv8_enabled(void) {
     return en;
 }
 
-// modchip: MODCHIP_FA_QSA_PV8_1P (only with MODCHIP_FA_QSA_PV8; same values and same default). The cells of a row are
-// taken in the order of their largest probability over the 8 heads (by its binary exponent; the row's largest is 1). A
-// group of 64 cells whose first cell is under 2^-5 keeps only one 7-bit weight per cell, against the group's own bound:
-// 1 vpdpbusd per 4 cells and value instead of 2. Such a weight moves by at most 1/254 of a bound that is under 2^-5 of
-// the row's largest weight.
+// modchip: MODCHIP_FA_QSA_PV8_1P (only with MODCHIP_FA_QSA_PV8; same values and same default). The classes of cells
+// that are 5 or more binary orders under the row's largest keep only one 7-bit weight per cell, against the bound of
+// their class: 1 vpdpbusd per 4 cells and value instead of 2. Such a weight moves by at most 1/254 of a bound that is
+// under 2^-4 of the row's largest weight.
 static bool mc_fa_qsa_pv8_1p_enabled(void) {
     static const bool en = [] {
         const char * e = getenv("MODCHIP_FA_QSA_PV8_1P");
@@ -12497,20 +12500,33 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
         static thread_local std::vector<float>   tl_xr;
         static thread_local std::vector<int32_t> tl_ord;
         static thread_local std::vector<uint8_t> tl_ex;
+        static thread_local std::vector<float>   tl_dj;
+        static thread_local std::vector<float>   tl_pm;
+        static thread_local std::vector<double>  tl_vd;
+        static thread_local std::vector<int32_t> tl_ti;
         if ((int64_t) tl_xr.size() < (n_vis + 8)*8) {
             tl_xr.resize((n_vis + 8)*8);
+            tl_dj.resize((n_vis + 8)*8);
+            tl_pm.resize(n_vis + 8);
             tl_ord.resize(n_vis + 8);
             tl_ex.resize(n_vis + 8);
         }
-        float   * XR  = tl_xr.data();
-        int32_t * ord = tl_ord.data();
-        uint8_t * ex  = tl_ex.data();
+        if ((int64_t) tl_vd.size() < DV*8) {
+            tl_vd.resize(DV*8);
+            tl_ti.resize(DV*8);
+        }
+        float   * XR   = tl_xr.data();
+        float   * DJ   = tl_dj.data();     // the scales of the blocks of every visible cell
+        float   * PM   = tl_pm.data();     // the largest probability of a cell, then its size
+        double  * VKQd = tl_vd.data();
+        int32_t * TI   = tl_ti.data();     // the int32 sums of the groups of a class
+        int32_t * ord  = tl_ord.data();
+        uint8_t * ex   = tl_ex.data();
         const bool one_pass = mc_fa_qsa_pv8_1p_enabled();
         const int nbv = (int) (DV/32);
         uint8_t vt[G/4][256*4];      // [4 cells][value position] one byte of each cell, ^ 0x80
         uint8_t wh[G/4][32];         // per block, [4 cells][head][4]: the high and the low 7 bits of the weights
         uint8_t wl[G/4][32];
-        float   dj[G][8];            // the scales of the cells' blocks
         const __m256i c80 = _mm256_set1_epi8((char) 0x80);
 
         for (int64_t ih = 0; ih < n_head_kv; ++ih) {
@@ -12557,7 +12573,7 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                     j += nc;
                 }
 
-                // scale, mask, max; the probabilities and their sum
+                // scale, mask, max; the probabilities, their sum, and the largest of a cell's 8 probabilities
                 __m256 Mv = _mm256_set1_ps(-INFINITY);
                 for (int64_t j = 0; j < n_vis; ++j) {
                     const __m256 x = _mm256_fmadd_ps(_mm256_loadu_ps(XR + j*8), vscale, _mm256_set1_ps(vism[j]));
@@ -12571,60 +12587,89 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                     _mm256_storeu_ps(XR + j*8, pr);
                     s_lo = _mm256_add_pd(s_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(pr)));
                     s_hi = _mm256_add_pd(s_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(pr, 1)));
-                    if (one_pass) {
-                        // 127 - the exponent of the largest of the 8 probabilities: 0 for [1/2, 1], 5 for [2^-6, 2^-5), ..
-                        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(pr), _mm256_extractf128_ps(pr, 1));
-                        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-                        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-                        const int e2 = 126 - (int) ((uint32_t) _mm_cvtsi128_si32(_mm_castps_si128(m4)) >> 23);
-                        ex[j] = (uint8_t) (e2 < 0 ? 0 : (e2 > 31 ? 31 : e2));
-                    }
+                    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(pr), _mm256_extractf128_ps(pr, 1));
+                    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+                    m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+                    PM[j] = _mm_cvtss_f32(m4);
                 }
-                // the order of the cells in the PV sums: cell order, or by the exponent above (a counting sort)
-                if (one_pass) {
-                    int32_t cnt[33] = {};
-                    for (int64_t j = 0; j < n_vis; ++j) {
-                        cnt[ex[j] + 1]++;
+                // the scales of every cell's blocks, and the size of a cell: its largest probability x its largest scale
+                float M = 0.0f;
+                for (int64_t j = 0; j < n_vis; ++j) {
+                    const block_q8_0 * r = (const block_q8_0 *) (v_base + vis[j]*v->nb[1]);
+                    uint16_t hd[8] = {};
+                    for (int b = 0; b < nbv; ++b) {
+                        memcpy(hd + b, &r[b].d, sizeof(uint16_t));
                     }
-                    for (int i = 0; i < 32; ++i) {
-                        cnt[i + 1] += cnt[i];
-                    }
+                    const __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) hd));
+                    _mm256_storeu_ps(DJ + j*8, d);
+                    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
+                    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+                    m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+                    const float m = PM[j] * _mm_cvtss_f32(m4);
+                    PM[j] = m;
+                    M = m > M ? m : M;
+                }
+                // the class of a cell: how many binary orders its size is under the row's largest, 0..emax (the smaller
+                // cells go in the last class). A class has the bound 2^(exponent of the largest + 1 - class), over every
+                // weight of its cells; a counting sort by class. emax: a cell adds less than 2^21 units of its class to a
+                // value, so n_vis cells stay under 2^53 units of the last class and the double sums below are exact,
+                // whatever the order of the cells
+                int emax = 31;
+                while (emax > 5 && n_vis > ((int64_t) 1 << (32 - emax))) {
+                    emax--;
+                }
+                uint32_t bM;
+                memcpy(&bM, &M, sizeof(bM));
+                const int eM = (int) (bM >> 23);
+                int32_t st[33] = {};
+                for (int64_t j = 0; j < n_vis; ++j) {
+                    uint32_t bm;
+                    memcpy(&bm, &PM[j], sizeof(bm));
+                    const int e2 = eM - (int) (bm >> 23);
+                    ex[j] = (uint8_t) (e2 < 0 ? 0 : (e2 > emax ? emax : e2));
+                    st[ex[j] + 1]++;
+                }
+                for (int i = 0; i < 32; ++i) {
+                    st[i + 1] += st[i];
+                }
+                {
+                    int32_t cnt[32];
+                    memcpy(cnt, st, sizeof(cnt));
                     for (int64_t j = 0; j < n_vis; ++j) {
                         ord[cnt[ex[j]]++] = (int32_t) j;
                     }
-                } else {
-                    for (int64_t j = 0; j < n_vis; ++j) {
-                        ord[j] = (int32_t) j;
-                    }
                 }
 
-                memset(VKQt, 0, DV*8*sizeof(float));
-                for (int64_t g0 = 0; g0 < n_vis; g0 += G) {
-                    const int n  = (int) std::min<int64_t>(G, n_vis - g0);
+                // the sums, in double and in units of 2^(eM - 126) / 16383: the integers of the groups are exact in it.
+                // The groups of a class add up in int32 first (TI, 15 groups at most: 15 x 64 cells x 2^21 < 2^31)
+                memset(VKQd, 0, DV*8*sizeof(double));
+                for (int e = 0; e <= emax && M > 0.0f; ++e) {
+                  if (st[e] == st[e + 1]) {
+                      continue;
+                  }
+                  const float Be = ldexpf(1.0f, eM - 126 - e);
+                  if (!(Be >= 1e-30f)) {
+                      break;      // a row whose largest weight is itself next to nothing
+                  }
+                  // one weight per cell in the classes under 2^-5 of the row's largest
+                  const bool one = one_pass && e >= 5;
+                  const __m256d ue = _mm256_set1_pd(ldexp(one ? 129.0 : 1.0, -e));     // 16383 = 127 * 129
+                  int ng = 0;
+                  memset(TI, 0, DV*8*sizeof(int32_t));
+                  for (int64_t g0 = st[e]; g0 < st[e + 1]; g0 += G) {
+                    const int n  = (int) std::min<int64_t>(G, st[e + 1] - g0);
                     const int nq = (n + 3)/4;
                     const block_q8_0 * vr[G];
-                    __m256 pmax = _mm256_setzero_ps();
-                    __m256 dmax = _mm256_setzero_ps();
                     const float * pr[G];
-                    // one weight per cell if the group's first (largest) cell is under 2^-5
-                    const bool one = one_pass && ex[ord[g0]] >= 5;
+                    const float * dj[G];
                     for (int i = 0; i < n; ++i) {
                         vr[i] = (const block_q8_0 *) (v_base + vis[ord[g0 + i]]*v->nb[1]);
                         pr[i] = XR + (int64_t) ord[g0 + i]*8;
-                        pmax = _mm256_max_ps(pmax, _mm256_loadu_ps(pr[i]));
-                        uint16_t hd[8] = {};
-                        for (int b = 0; b < nbv; ++b) {
-                            memcpy(hd + b, &vr[i][b].d, sizeof(uint16_t));
-                        }
-                        const __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) hd));
-                        _mm256_storeu_ps(dj[i], d);
-                        dmax = _mm256_max_ps(dmax, d);
+                        dj[i] = DJ + (int64_t) ord[g0 + i]*8;
                     }
                     for (int i = n; i < 4*nq; ++i) {
                         vr[i] = vr[n - 1];
                     }
-                    float dmx[8];
-                    _mm256_storeu_ps(dmx, dmax);
 
                     // the rows of 4 cells, one value of each per dword; the positions p of a block hold the values
                     // (p & 4 ? 16 : 0) + (p >> 3)*4 + (p & 3)
@@ -12647,14 +12692,9 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                     }
 
                     for (int b = 0; b < nbv; ++b) {
-                        // the weights of the block: w = round(p * d / (pmax * dmax) * 16383), the cells past n are 0
-                        const __m256 bound = _mm256_mul_ps(pmax, _mm256_set1_ps(dmx[b]));
-                        const __m256 pos   = _mm256_cmp_ps(bound, _mm256_setzero_ps(), _CMP_GT_OQ);
-                        if (_mm256_movemask_ps(pos) == 0) {
-                            continue;
-                        }
                         if (one) {
-                            const __m256 inv1 = _mm256_and_ps(_mm256_div_ps(_mm256_set1_ps(127.0f), bound), pos);
+                            // w = round(p * d / bound * 127), the cells past n are 0
+                            const __m256 inv1 = _mm256_set1_ps(127.0f / Be);
                             __m256i sw1 = _mm256_setzero_si256();
                             for (int qd = 0; qd < nq; ++qd) {
                                 __m256i lo = _mm256_setzero_si256();
@@ -12670,7 +12710,6 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                                 _mm256_storeu_si256((__m256i *) wl[qd], lo);
                             }
                             const __m256i corr1 = _mm256_slli_epi32(sw1, 7);
-                            const __m256  sc1   = _mm256_mul_ps(bound, _mm256_set1_ps(1.0f/127.0f));
                             for (int kq = 0; kq < 8; ++kq) {
                                 __m256i al[4];
                                 for (int i = 0; i < 4; ++i) {
@@ -12683,15 +12722,16 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                                         al[i] = _mm256_dpbusd_avx_epi32(al[i], _mm256_castps_si256(_mm256_broadcast_ss(pv + i)), wv);
                                     }
                                 }
-                                float * o = VKQt + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
+                                int32_t * o = TI + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
                                 for (int i = 0; i < 4; ++i) {
                                     const __m256i t = _mm256_sub_epi32(al[i], corr1);
-                                    _mm256_storeu_ps(o + i*8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), sc1, _mm256_loadu_ps(o + i*8)));
+                                    _mm256_storeu_si256((__m256i *) (o + i*8), _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *) (o + i*8))));
                                 }
                             }
                             continue;
                         }
-                        const __m256  inv = _mm256_and_ps(_mm256_div_ps(_mm256_set1_ps(16383.0f), bound), pos);
+                        // w = round(p * d / bound * 16383) in two 7-bit halves
+                        const __m256  inv = _mm256_set1_ps(16383.0f / Be);
                         const __m256i m7  = _mm256_set1_epi32(127);
                         __m256i sw = _mm256_setzero_si256();
                         for (int qd = 0; qd < nq; ++qd) {
@@ -12711,7 +12751,6 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                             _mm256_storeu_si256((__m256i *) wh[qd], hi);
                         }
                         const __m256i corr = _mm256_slli_epi32(sw, 7);
-                        const __m256  sc   = _mm256_mul_ps(bound, _mm256_set1_ps(1.0f/16383.0f));
 
                         // 4 values at a time: 2 vpdpbusd per 4 cells and value
                         for (int kq = 0; kq < 8; ++kq) {
@@ -12728,25 +12767,38 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                                     al[i] = _mm256_dpbusd_avx_epi32(al[i], vb, _mm256_loadu_si256((const __m256i *) wl[qd]));
                                 }
                             }
-                            float * o = VKQt + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
+                            int32_t * o = TI + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
                             for (int i = 0; i < 4; ++i) {
                                 const __m256i t = _mm256_sub_epi32(_mm256_add_epi32(_mm256_slli_epi32(ah[i], 7), al[i]), corr);
-                                _mm256_storeu_ps(o + i*8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(t), sc, _mm256_loadu_ps(o + i*8)));
+                                _mm256_storeu_si256((__m256i *) (o + i*8), _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *) (o + i*8))));
                             }
                         }
                     }
+                    if (++ng == 15 || g0 + G >= st[e + 1]) {
+                        for (int64_t i = 0; i < DV*8; i += 4) {
+                            const __m256d t = _mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i *) (TI + i)));
+                            _mm256_storeu_pd(VKQd + i, _mm256_fmadd_pd(t, ue, _mm256_loadu_pd(VKQd + i)));
+                        }
+                        if (g0 + G < st[e + 1]) {
+                            memset(TI, 0, DV*8*sizeof(int32_t));
+                        }
+                        ng = 0;
+                    }
+                  }
                 }
 
-                // 1/S and the output rows
-                float S[8];
-                _mm256_storeu_ps(S, _mm256_set_m128(_mm256_cvtpd_ps(s_hi), _mm256_cvtpd_ps(s_lo)));
+                // unit / S and the output rows
+                double S[8];
+                _mm256_storeu_pd(S, s_lo);
+                _mm256_storeu_pd(S + 4, s_hi);
+                const double unit = M > 0.0f ? ldexp(1.0, eM - 126) / 16383.0 : 0.0;
                 for (int l = 0; l < 8; ++l) {
-                    const float S_inv = S[l] == 0.0f ? 0.0f : 1.0f / S[l];
+                    const double k = S[l] == 0.0 ? 0.0 : unit / S[l];
                     const int64_t iq2 = h0 + l;
                     float * row = out ? out + iq2*DV
                                       : (float *) ((char *) dst->data + (iq3*dst->ne[2]*dst->ne[1] + iq2 + i1*dst->ne[1])*dst->nb[1]);
                     for (int64_t d = 0; d < DV; ++d) {
-                        row[d] = VKQt[d*8 + l] * S_inv;
+                        row[d] = (float) (VKQd[d*8 + l] * k);
                     }
                 }
             }
