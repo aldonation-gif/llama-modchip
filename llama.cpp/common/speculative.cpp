@@ -2180,20 +2180,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        const int32_t N = (int32_t) prompt.size();
+        // modchip: MODCHIP_MTP_DEFER_TAIL. The last batch of a prompt is often a few tokens (the ones after the last
+        // context checkpoint), so process() defers its rows; they are the tail of this prompt and the first draft
+        // takes them (dfr_add in draft()). Dropping them here left the draft KV without the last positions of every
+        // such prompt ("ctx_dft pos_max < N-1"). Kept when they continue the draft KV and end at the last prompt
+        // position; anything else is dropped as before.
+        bool tail_kept = false;
         if (seq_id >= 0 && seq_id < (llama_seq_id) dfr_id.size()) {
-            dfr_clear(seq_id);
+            static const bool keep_tail = modchip_spec_env_tristate("MODCHIP_MTP_DEFER_TAIL");
+            tail_kept = keep_tail && defer_catchup && N > 0 && dfr_follows_kv(seq_id) && dfr_pos[seq_id].back() == N - 1;
+            if (!tail_kept) {
+                dfr_clear(seq_id);
+            }
         }
         if (seq_id >= 0 && seq_id < (llama_seq_id) prev_verify_pos0.size()) {
             prev_verify_pos0[seq_id] = -1;
         }
 
-        const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
         }
 
         auto * ctx_dft = this->params.ctx_dft;
-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos pos_max = tail_kept ? N - 1 : llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
         if (pos_max < N - 1 && !is_mem_shared) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
@@ -2241,6 +2251,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
             const llama_pos p0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            // modchip: MODCHIP_MTP_H0_ZERO. No position precedes the first one, so its pending embedding is zero, as in
+            // a context that has decoded nothing yet. Without this the row of position 0 of the draft KV was built
+            // from the last hidden state of the previous request, every draft read it, and the drafts of a request
+            // (with them the sizes of the verify batches, and at a near tie the text) depended on the request before.
+            static const bool h0_zero = modchip_spec_env_tristate("MODCHIP_MTP_H0_ZERO");
+            if (h0_zero && p0 == 0) {
+                std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            }
             if (p0 >= 0 && p0 == prev_verify_pos0[seq_id]) {
                 std::memcpy(pending_h[seq_id].data(), prev_pending_h[seq_id].data(), row_bytes);
             } else {
