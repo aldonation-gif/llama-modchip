@@ -275,6 +275,19 @@ public:
 };
 
 
+// modchip: the same text can have two token sequences. A model that samples writes some words with other tokens than the
+// tokenizer gives for the finished text; when the client sends that text back, the first such word ends the common prefix,
+// and a recurrent or hybrid model, whose state cannot be cut, reads the whole message again. This puts the cached tokens in
+// place of the new ones wherever both spell the same bytes, from the first difference on. Control tokens must be equal.
+// The text of the prompt does not change. Returns the length of the common prefix afterwards; tokens and spans (positions)
+// are changed only if it is longer than before. n_windows: places where the tokens differed.
+size_t server_align_tokens_to_cache(
+        const struct llama_vocab * vocab,
+        const llama_tokens       & cached,
+        llama_tokens             & tokens,
+        common_chat_msg_spans    & spans,
+        size_t                   & n_windows);
+
 //
 // tokenizer and input processing utils
 //

@@ -845,6 +845,114 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
     return common_detokenize(ctx, text_tokens, special);
 }
 
+size_t server_align_tokens_to_cache(
+        const struct llama_vocab * vocab,
+        const llama_tokens       & cached,
+        llama_tokens             & tokens,
+        common_chat_msg_spans    & spans,
+        size_t                   & n_windows) {
+    // longest stretch (tokens on each side) in which the two sequences may differ before they meet again
+    static constexpr size_t n_window_max = 64;
+
+    n_windows = 0;
+
+    const size_t nc = cached.size();
+    const size_t nt = tokens.size();
+
+    size_t i = 0; // cached
+    size_t j = 0; // tokens
+    while (i < nc && j < nt && cached[i] == tokens[j]) {
+        i++;
+        j++;
+    }
+    const size_t n_prefix = i;
+    if (i == nc || j == nt) {
+        return n_prefix;
+    }
+
+    const auto is_text = [&](llama_token id) {
+        return id >= 0 && id < llama_vocab_n_tokens(vocab) && !llama_vocab_is_control(vocab, id) && !llama_vocab_is_eog(vocab, id) &&
+            !(llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_USER_DEFINED);
+    };
+
+    // ends of the windows in the new prompt and how much the positions after them move
+    std::vector<std::pair<size_t, int64_t>> moves;
+
+    while (i < nc && j < nt) {
+        if (cached[i] == tokens[j]) {
+            i++;
+            j++;
+            continue;
+        }
+
+        // add a token to the shorter side until both spell the same bytes
+        size_t ie = i;
+        size_t je = j;
+        std::string sc;
+        std::string st;
+        bool ok = false;
+        while (true) {
+            if (sc.size() <= st.size()) {
+                if (ie == nc || ie - i == n_window_max || !is_text(cached[ie])) {
+                    break;
+                }
+                sc += common_token_to_piece(vocab, cached[ie++], false);
+            } else {
+                if (je == nt || je - j == n_window_max || !is_text(tokens[je])) {
+                    break;
+                }
+                st += common_token_to_piece(vocab, tokens[je++], false);
+            }
+            const size_t n = std::min(sc.size(), st.size());
+            if (sc.compare(0, n, st, 0, n) != 0) {
+                break;
+            }
+            if (ie > i && je > j && sc.size() == st.size()) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+
+        i = ie;
+        j = je;
+        n_windows++;
+        moves.emplace_back(j, (int64_t) i - (int64_t) j);
+    }
+
+    if (n_windows == 0) {
+        return n_prefix;
+    }
+
+    // a message that starts inside a window cannot be placed: it would have to start with a control token
+    for (auto & span : spans.spans) {
+        const auto shift = [&](size_t pos) {
+            int64_t d = 0;
+            for (const auto & [end, delta] : moves) {
+                if (pos < end) {
+                    break;
+                }
+                d = delta;
+            }
+            return (size_t) ((int64_t) pos + d);
+        };
+        const size_t beg = shift(span.pos);
+        const size_t end = shift(span.pos + span.len);
+        span.pos = beg;
+        span.len = end - beg;
+    }
+
+    llama_tokens res;
+    res.reserve(i + nt - j);
+    res.insert(res.end(), cached.begin(), cached.begin() + i);
+    res.insert(res.end(), tokens.begin() + j, tokens.end());
+    tokens = std::move(res);
+
+    return i;
+}
+
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 

@@ -3266,6 +3266,53 @@ private:
         return n_read;
     }
 
+    // modchip: see server_align_tokens_to_cache. MODCHIP_PROMPT_TEXT_ALIGN=0 turns it off.
+    void align_task_to_cache(server_task & task) const {
+        static const bool enabled = [] {
+            const char * e = getenv("MODCHIP_PROMPT_TEXT_ALIGN");
+            return !(e && e[0] != '\0' && atoi(e) == 0);
+        }();
+        if (!enabled || task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_parent() || task.is_child() ||
+                task.tokens.empty() || task.tokens.has_mtmd) {
+            return;
+        }
+
+        // the idle slot that shares the most text with the prompt
+        const server_slot * best = nullptr;
+        size_t n_best    = 0;
+        size_t n_before  = 0;
+        size_t n_windows = 0;
+        llama_tokens          tokens_best;
+        common_chat_msg_spans spans_best;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd) {
+                continue;
+            }
+            const size_t n_lcp = slot.prompt.tokens.get_common_prefix(task.tokens);
+            llama_tokens          tokens = task.tokens.get_tokens();
+            common_chat_msg_spans spans  = task.params.message_spans;
+            size_t nw = 0;
+            const size_t n = server_align_tokens_to_cache(vocab, slot.prompt.tokens.get_tokens(), tokens, spans, nw);
+            if (best == nullptr || n > n_best) {
+                best        = &slot;
+                n_best      = n;
+                n_before    = n_lcp;
+                n_windows   = nw;
+                tokens_best = std::move(tokens);
+                spans_best  = std::move(spans);
+            }
+        }
+        if (best == nullptr || n_windows == 0 || n_best <= n_before) {
+            return;
+        }
+
+        SRV_INF("same text with other tokens in %zu places: common prefix %zu -> %zu of %zu cached, prompt %zu -> %zu tokens, id_task = %d\n",
+                n_windows, n_before, n_best, best->prompt.tokens.size(), task.tokens.size(), tokens_best.size(), task.id);
+
+        task.tokens               = server_tokens(tokens_best, false);
+        task.params.message_spans = std::move(spans_best);
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3298,6 +3345,8 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    align_task_to_cache(task);
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
