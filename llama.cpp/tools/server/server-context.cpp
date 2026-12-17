@@ -3277,29 +3277,39 @@ private:
             return;
         }
 
-        // the idle slot that shares the most text with the prompt
-        const server_slot * best = nullptr;
+        // the idle slot or the saved prompt (--cache-ram) that shares the most text with the prompt
+        const server_prompt * best = nullptr;
         size_t n_best    = 0;
         size_t n_before  = 0;
         size_t n_windows = 0;
         llama_tokens          tokens_best;
         common_chat_msg_spans spans_best;
-        for (const auto & slot : slots) {
-            if (slot.is_processing() || slot.prompt.tokens.empty() || slot.prompt.tokens.has_mtmd) {
-                continue;
+        const auto consider = [&](const server_prompt & prompt) {
+            if (prompt.tokens.empty() || prompt.tokens.has_mtmd) {
+                return;
             }
-            const size_t n_lcp = slot.prompt.tokens.get_common_prefix(task.tokens);
+            const size_t n_lcp = prompt.tokens.get_common_prefix(task.tokens);
             llama_tokens          tokens = task.tokens.get_tokens();
             common_chat_msg_spans spans  = task.params.message_spans;
             size_t nw = 0;
-            const size_t n = server_align_tokens_to_cache(vocab, slot.prompt.tokens.get_tokens(), tokens, spans, nw);
+            const size_t n = server_align_tokens_to_cache(vocab, prompt.tokens.get_tokens(), tokens, spans, nw);
             if (best == nullptr || n > n_best) {
-                best        = &slot;
+                best        = &prompt;
                 n_best      = n;
                 n_before    = n_lcp;
                 n_windows   = nw;
                 tokens_best = std::move(tokens);
                 spans_best  = std::move(spans);
+            }
+        };
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                consider(slot.prompt);
+            }
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                consider(state.prompt);
             }
         }
         if (best == nullptr || n_windows == 0 || n_best <= n_before) {
@@ -3307,7 +3317,7 @@ private:
         }
 
         SRV_INF("same text with other tokens in %zu places: common prefix %zu -> %zu of %zu cached, prompt %zu -> %zu tokens, id_task = %d\n",
-                n_windows, n_before, n_best, best->prompt.tokens.size(), task.tokens.size(), tokens_best.size(), task.id);
+                n_windows, n_before, n_best, best->tokens.size(), task.tokens.size(), tokens_best.size(), task.id);
 
         task.tokens               = server_tokens(tokens_best, false);
         task.params.message_spans = std::move(spans_best);
