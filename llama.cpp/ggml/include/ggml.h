@@ -262,7 +262,17 @@ extern "C" {
         GGML_TYPE_F8_E4M3    = 43,
         GGML_TYPE_FRACTAL_64 = 44,
         GGML_TYPE_VQ3_64     = 45,
-        GGML_TYPE_COUNT      = 46,
+        GGML_TYPE_IQ4_KS     = 46, // modchip: iq4_ks of ik_llama.cpp, 4.25 bpw + one f32 scale per row
+        GGML_TYPE_IQ4_K      = 47, // modchip: iq4_k of ik_llama.cpp, 4.5 bpw
+        GGML_TYPE_IQ5_KS     = 48, // modchip: iq5_ks of ik_llama.cpp, 5.25 bpw + one f32 scale per row
+        GGML_TYPE_IQ5_K      = 49, // modchip: iq5_k of ik_llama.cpp, 5.5 bpw
+        GGML_TYPE_IQ6_K      = 50, // modchip: iq6_k of ik_llama.cpp, 6.625 bpw
+        GGML_TYPE_IQ3_K      = 51, // modchip: iq3_k of ik_llama.cpp, 3.4375 bpw
+        GGML_TYPE_IQ3_KS     = 52, // modchip: iq3_ks of ik_llama.cpp, 3.1875 bpw + one f16 scale per row
+        GGML_TYPE_IQ2_K      = 53, // modchip: iq2_k of ik_llama.cpp, 2.375 bpw
+        GGML_TYPE_IQ2_KS     = 54, // modchip: iq2_ks of ik_llama.cpp, 2.1875 bpw + a 16-bit scale per row
+        GGML_TYPE_IQ2_KL     = 55, // modchip: iq2_kl of ik_llama.cpp, 2.6875 bpw + a 16-bit scale per row
+        GGML_TYPE_COUNT      = 56,
     };
 
     // [TAG_GGML_PREC]
@@ -321,6 +331,16 @@ extern "C" {
         GGML_FTYPE_MOSTLY_F8_E4M3    = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_FRACTAL_64 = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_VQ3_64     = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_KS     = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ4_K      = 33, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ5_KS     = 34, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ5_K      = 35, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ6_K      = 36, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_K      = 37, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ3_KS     = 38, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_K      = 39, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_KS     = 40, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ2_KL     = 41, // except 1d tensors
     };
 #define GGML_TYPE_VQ3_0 GGML_TYPE_VQ3_64
 #define GGML_FTYPE_MOSTLY_VQ3_0 GGML_FTYPE_MOSTLY_VQ3_64
@@ -602,6 +622,7 @@ extern "C" {
     GGML_API int64_t ggml_blck_size(enum ggml_type type);
     GGML_API size_t  ggml_type_size(enum ggml_type type);             // size in bytes for all elements in a block
     GGML_API size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
+    GGML_API size_t  ggml_row_meta_size(enum ggml_type type);        // modchip: bytes at the start of every row, before its blocks (iq4_ks: 4)
 
     GGML_API const char * ggml_type_name(enum ggml_type type);
     GGML_API const char * ggml_op_name  (enum ggml_op   op);
@@ -2879,6 +2900,8 @@ extern "C" {
         //bool                     needs_scale; // add this flag in the next update [TAG_GGML_VERSION_MAJOR_UPDATE]
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
+        size_t                   row_meta_size; // modchip: bytes at the start of every row (ne[0] values), before its blocks;
+                                                // to_float, from_float and vec_dot of such a type take one whole row
     };
 
     GGML_API const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type);

@@ -243,6 +243,11 @@ static void llama_tensor_dequantize_impl(ggml_type type,
         throw std::runtime_error(format("cannot dequantize/convert tensor type %s", ggml_type_name(type)));
     }
 
+    if (ggml_row_meta_size(type) != 0) {
+        // modchip: rows with their own header (iq4_ks) cannot be cut at block boundaries
+        throw std::runtime_error(format("requantizing from %s is not supported", ggml_type_name(type)));
+    }
+
     if (nthread < 2) {
         if (type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)data, f32_output, nelements); }
         else if (type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)data, f32_output, nelements); }
@@ -468,7 +473,17 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ4_XS: return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_KS:
+        case GGML_TYPE_IQ4_K:  return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ5_KS: return GGML_TYPE_Q5_1;
+        case GGML_TYPE_IQ2_KL: return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ2_K:  return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ2_KS: return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ6_K:  return GGML_TYPE_Q6_K;
+        case GGML_TYPE_IQ5_K:  return GGML_TYPE_Q5_1;
+        case GGML_TYPE_IQ3_K:  return GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_IQ3_KS: return GGML_TYPE_IQ4_NL;
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_FRACTAL_64:
         case GGML_TYPE_VQ3_64:
@@ -3197,6 +3212,16 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_IQ1_M:   return GGML_TYPE_IQ1_M;
         case LLAMA_FTYPE_MOSTLY_IQ4_NL:  return GGML_TYPE_IQ4_NL;
         case LLAMA_FTYPE_MOSTLY_IQ4_XS:  return GGML_TYPE_IQ4_XS;
+        case LLAMA_FTYPE_MOSTLY_IQ4_KS:  return GGML_TYPE_IQ4_KS;
+        case LLAMA_FTYPE_MOSTLY_IQ4_K:   return GGML_TYPE_IQ4_K;
+        case LLAMA_FTYPE_MOSTLY_IQ5_KS:  return GGML_TYPE_IQ5_KS;
+        case LLAMA_FTYPE_MOSTLY_IQ2_KL:  return GGML_TYPE_IQ2_KL;
+        case LLAMA_FTYPE_MOSTLY_IQ2_K:   return GGML_TYPE_IQ2_K;
+        case LLAMA_FTYPE_MOSTLY_IQ2_KS:  return GGML_TYPE_IQ2_KS;
+        case LLAMA_FTYPE_MOSTLY_IQ6_K:   return GGML_TYPE_IQ6_K;
+        case LLAMA_FTYPE_MOSTLY_IQ5_K:   return GGML_TYPE_IQ5_K;
+        case LLAMA_FTYPE_MOSTLY_IQ3_K:   return GGML_TYPE_IQ3_K;
+        case LLAMA_FTYPE_MOSTLY_IQ3_KS:  return GGML_TYPE_IQ3_KS;
         case LLAMA_FTYPE_MOSTLY_IQ3_S:
         case LLAMA_FTYPE_MOSTLY_IQ3_M:   return GGML_TYPE_IQ3_S;
 

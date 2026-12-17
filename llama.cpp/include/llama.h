@@ -161,6 +161,16 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_FRACTAL_64    = 43, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_VQ3_64        = 44, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_KS        = 45, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_K         = 46, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_KS        = 47, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_K         = 48, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ6_K         = 49, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_K         = 50, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_KS        = 51, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_K         = 52, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KS        = 53, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KL        = 54, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

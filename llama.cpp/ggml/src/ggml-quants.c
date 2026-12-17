@@ -5542,6 +5542,1840 @@ void quantize_row_iq4_xs_ref(const float * GGML_RESTRICT x, block_iq4_xs * GGML_
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
 
+// =============================== iq4_ks, 4.25 bpw + 32 bits per row
+//
+// modchip: the format and the search of ik_llama.cpp (github.com/ikawrakow/ik_llama.cpp, MIT license), written again in
+// plain C. A row is one f32 scale d and then its blocks of 256 weights; a sub-block of 32 weights has one byte: bits 1..7
+// are its scale, ls = (byte & 254) - 127, and bit 0 picks the value table, kvalues_iq4nl or kvalues_iq4nl + 4.
+// weight = d * ls * value. The functions below take one whole row (scale included), never a part of one.
+
+void dequantize_row_iq4_ks(const void * GGML_RESTRICT row, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    float d;
+    memcpy(&d, row, sizeof(float));
+    const block_iq4_ks * x = (const block_iq4_ks *) ((const char *) row + sizeof(float));
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * qs = x[i].qs;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float dl = d * ((int) (x[i].scales[ib] & 254) - 127);
+            const int   sh = 4 * (x[i].scales[ib] & 1);
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl * (kvalues_iq4nl[qs[j] & 0xf] + sh);
+                y[j+16] = dl * (kvalues_iq4nl[qs[j] >>  4] + sh);
+            }
+            y  += 32;
+            qs += 16;
+        }
+    }
+}
+
+// lower[t]: the largest k <= 14 with kvalues_iq4nl[k] <= kvalues_iq4nl[0] + t, for t in 0..240. The shifted table is the
+// same plus 4, so the same array serves both.
+static uint8_t iq4ks_lower[241];
+static void iq4ks_init_lower(void) {
+    static bool done = false;       // the values written are always the same, a second writer does no harm
+    if (done) return;
+    for (int t = 0; t <= 240; ++t) {
+        int k = 0;
+        while (k < 14 && kvalues_iq4nl[k + 1] <= kvalues_iq4nl[0] + t) ++k;
+        iq4ks_lower[t] = (uint8_t) k;
+    }
+    done = true;
+}
+
+// index of the value nearest to x in fv[0..15] (= kvalues_iq4nl + sh). |x| is at most a few hundred here.
+static inline int iq4ks_best_index(const float * fv, float x) {
+    int t = (int) x - (int) fv[0];
+    t = t < 0 ? 0 : t > 240 ? 240 : t;
+    const int k = iq4ks_lower[t];
+    return (x - fv[k] < fv[k + 1] - x) ? k : k + 1;
+}
+
+// the weighted fit of the n values with the table fv, for x * id and for -x * id; keeps the better scale in (*d, *best)
+static bool iq4ks_eval(int n, float id, const float * fv, const float * xb, const float * w, float * d, float * best) {
+    float sqx_p = 0, sq2_p = 0, sqx_m = 0, sq2_m = 0;
+    for (int j = 0; j < n; ++j) {
+        const float al = id * xb[j];
+        const float qp = fv[iq4ks_best_index(fv,  al)];
+        const float qm = fv[iq4ks_best_index(fv, -al)];
+        const float wp = w[j] * qp;
+        const float wm = w[j] * qm;
+        sqx_p += wp * xb[j];
+        sq2_p += wp * qp;
+        sqx_m += wm * xb[j];
+        sq2_m += wm * qm;
+    }
+    bool updated = false;
+    if (sq2_p > 0 && sqx_p*sqx_p > sq2_p * *best) {
+        *d = sqx_p/sq2_p; *best = *d * sqx_p; updated = true;
+    }
+    if (sq2_m > 0 && sqx_m*sqx_m > sq2_m * *best) {
+        *d = sqx_m/sq2_m; *best = *d * sqx_m; updated = true;
+    }
+    return updated;
+}
+
+static void iq4ks_weights(int n, const float * xb, const float * qw, float sigma2, float * weight) {
+    if (qw) {
+        for (int j = 0; j < n; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+    } else {
+        for (int j = 0; j < n; ++j) weight[j] = xb[j]*xb[j];
+    }
+}
+
+// the importances of a row for the search: a sub-block of bs values whose importances, values or both are all (close
+// to) zero gets flat importances
+static void iq4ks_row_importances(int64_t n_per_row, int bs, const float * x, const float * quant_weights, float * qw) {
+    const float eps = 1e-9f, eps2 = bs*1e-18f;
+    for (int64_t ib = 0; ib < n_per_row/bs; ++ib) {
+        const float * wi = quant_weights + bs*ib;
+        const float * xb = x + bs*ib;
+        float sumw2 = 0, sumx2 = 0, sumwx = 0;
+        for (int j = 0; j < bs; ++j) {
+            sumw2 += wi[j]*wi[j];
+            sumx2 += xb[j]*xb[j];
+            sumwx += wi[j]*fabsf(xb[j]);
+        }
+        const bool ok = sumw2 > eps2 && sumx2 > eps2 && sumwx > eps2;
+        for (int j = 0; j < bs; ++j) qw[bs*ib + j] = ok ? wi[j] : eps;
+    }
+}
+
+// the scale and the value table (0 or 1) of one sub-block of n values; returns false for an all-zero sub-block
+static bool iq4ks_search(int n, const float fv[2][16], const float * xb, const float * weight, int ntry, float * d_out, bool * shifted) {
+    float amax = 0, max = 0;
+    for (int j = 0; j < n; ++j) {
+        const float ax = fabsf(xb[j]);
+        if (ax > amax) {
+            amax = ax; max = xb[j];
+        }
+    }
+    if (amax < 1e-16f) {
+        return false;
+    }
+    float d = ntry > 0 ? -max/fv[0][0] : max/fv[0][0];
+    float best = 0;
+    bool is_shifted = false;
+    (void) iq4ks_eval(n, 1/d, fv[0], xb, weight, &d, &best);
+    for (int itry = -ntry; itry <= ntry; ++itry) {
+        if (iq4ks_eval(n, (itry + fv[0][0])/max, fv[0], xb, weight, &d, &best)) {
+            is_shifted = false;
+        }
+        if (iq4ks_eval(n, (itry + fv[1][0])/max, fv[1], xb, weight, &d, &best)) {
+            is_shifted = true;
+        }
+    }
+    *d_out = d;
+    *shifted = is_shifted;
+    return true;
+}
+
+// row: n_per_row values -> 4 + n_per_row/256 * sizeof(block_iq4_ks) bytes. quant_weights: n_per_row importances or NULL.
+// scales: n_per_row/32 floats of scratch.
+static void quantize_row_iq4_ks_impl(int64_t n_per_row, const float * GGML_RESTRICT x, char * GGML_RESTRICT cy,
+        float * GGML_RESTRICT scales, const float * GGML_RESTRICT quant_weights, const int ntry) {
+    block_iq4_ks * y = (block_iq4_ks *) (cy + sizeof(float));
+    const int64_t nbl = n_per_row / QK_K;
+    float fv[2][16];
+    for (int k = 0; k < 16; ++k) {
+        fv[0][k] = kvalues_iq4nl[k];
+        fv[1][k] = kvalues_iq4nl[k] + 4;
+    }
+    float weight[32];
+    float amax_scale = 0;
+
+    if (ntry < 0) {
+        // the value tables (bit 0 of the scale bytes) and the float scales were chosen by the caller
+        for (int64_t ib = 0; ib < nbl*(QK_K/32); ++ib) {
+            amax_scale = MAX(amax_scale, fabsf(scales[ib]));
+        }
+    }
+    for (int64_t ibl = 0; ibl < nbl && ntry >= 0; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq4_ks));
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            float d;
+            bool is_shifted;
+            if (!iq4ks_search(32, fv, xb, weight, ntry, &d, &is_shifted)) {
+                scales[ibl*(QK_K/32) + ib] = 0;
+                continue;
+            }
+            if (is_shifted) y[ibl].scales[ib] = 0x01;
+            scales[ibl*(QK_K/32) + ib] = d;
+            amax_scale = MAX(amax_scale, fabsf(d));
+        }
+    }
+
+    float d = amax_scale/127;
+    memcpy(cy, &d, sizeof(float));
+    if (!d) return;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * bv = fv[y[ibl].scales[ib] & 1];
+            int l = nearest_int(0.5f*(id*scales[ibl*(QK_K/32) + ib] + 127.f));
+            l = MAX(0, MIN(127, l)) << 1;
+            y[ibl].scales[ib] |= l;
+            l -= 127;
+            const float dl  = d * l;
+            const float idl = dl ? 1/dl : 0.f;
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            uint8_t * qs = y[ibl].qs + 16*ib;
+            for (int j = 0; j < 16; ++j) {
+                const int i1 = iq4ks_best_index(bv, idl*xb[j]);
+                const int i2 = iq4ks_best_index(bv, idl*xb[j+16]);
+                qs[j] = (uint8_t) (i1 | (i2 << 4));
+                const float q1 = bv[i1]*l;
+                const float q2 = bv[i2]*l;
+                sumqx += weight[j]*q1*xb[j] + weight[j+16]*q2*xb[j+16];
+                sumq2 += weight[j]*q1*q1    + weight[j+16]*q2*q2;
+            }
+        }
+    }
+    if (sumq2 > 0) {
+        d = sumqx/sumq2;
+        memcpy(cy, &d, sizeof(float));
+    }
+}
+
+// the best scale of a sub-block with each of the two value tables, and what each explains (d * sum(w q x))
+static bool iq4ks_search2(int n, const float fv[2][16], const float * xb, const float * weight, int ntry, float * d2, float * best2) {
+    float amax = 0, max = 0;
+    for (int j = 0; j < n; ++j) {
+        const float ax = fabsf(xb[j]);
+        if (ax > amax) {
+            amax = ax; max = xb[j];
+        }
+    }
+    d2[0] = d2[1] = 0;
+    best2[0] = best2[1] = 0;
+    if (amax < 1e-16f) {
+        return false;
+    }
+    for (int itry = -ntry; itry <= ntry; ++itry) {
+        (void) iq4ks_eval(n, (itry + fv[0][0])/max, fv[0], xb, weight, &d2[0], &best2[0]);
+        (void) iq4ks_eval(n, (itry + fv[1][0])/max, fv[1], xb, weight, &d2[1], &best2[1]);
+    }
+    return true;
+}
+
+// MODCHIP_KS_ROWGROUP=8: the value table of a sub-block is chosen once for the 8 rows of a group (rows 8g..8g+7 of the
+// tensor), the one that explains more over the 8 rows. The file is an ordinary iq4_ks; the panel pack of such a group
+// picks the table of a sub-block for all its rows at once (no per-row byte add). Unset or 0: free choice per sub-block.
+static int ks_row_group(void) {
+    static int g = -1;
+    if (g < 0) {
+        const char * e = getenv("MODCHIP_KS_ROWGROUP");
+        g = (e && atoi(e) == 8) ? 8 : 0;
+    }
+    return g;
+}
+
+static size_t quantize_iq4_ks_at(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t start_row, int64_t nrow,
+        int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iq4ks_init_lower();
+    const size_t  row_size = sizeof(float) + n_per_row/QK_K*sizeof(block_iq4_ks);
+    const int64_t nsb      = n_per_row/32;
+    const int     group    = ks_row_group();
+    float * scales = (float *) malloc((group ? 8*5 : 1)*nsb*sizeof(float));
+    float * qw     = quant_weights ? (float *) malloc((group ? 8 : 1)*n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(scales && (qw || !quant_weights));
+    char * qrow = (char *) dst;
+    if (!group) {
+        for (int64_t row = 0; row < nrow; ++row) {
+            if (quant_weights) {
+                iq4ks_row_importances(n_per_row, 32, src, quant_weights, qw);
+            }
+            quantize_row_iq4_ks_impl(n_per_row, src, qrow, scales, qw, 7);
+            src  += n_per_row;
+            qrow += row_size;
+        }
+    } else {
+        float fv[2][16];
+        for (int k = 0; k < 16; ++k) {
+            fv[0][k] = kvalues_iq4nl[k];
+            fv[1][k] = kvalues_iq4nl[k] + 4;
+        }
+        // per row of the group: d with table 0, d with table 1, what each explains, the scale chosen
+        float * d0 = scales + 8*nsb, * d1 = d0 + 8*nsb, * b0 = d1 + 8*nsb, * b1 = b0 + 8*nsb;
+        float weight[32];
+        for (int64_t row = 0; row < nrow; ) {
+            int nr = (int) (8 - (start_row + row) % 8);
+            if (nr > nrow - row) nr = (int) (nrow - row);
+            for (int r = 0; r < nr; ++r) {
+                const float * x = src + (row + r)*n_per_row;
+                float * qwr = qw ? qw + r*n_per_row : NULL;
+                if (quant_weights) {
+                    iq4ks_row_importances(n_per_row, 32, x, quant_weights, qwr);
+                }
+                for (int64_t ibl = 0; ibl < n_per_row/QK_K; ++ibl) {
+                    const float * xbl = x + ibl*QK_K;
+                    float sigma2 = 0;
+                    for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+                    sigma2 *= 2.f/QK_K;
+                    for (int ib = 0; ib < QK_K/32; ++ib) {
+                        const int64_t k = r*nsb + ibl*(QK_K/32) + ib;
+                        float d2[2], best2[2];
+                        iq4ks_weights(32, xbl + 32*ib, qwr ? qwr + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+                        (void) iq4ks_search2(32, fv, xbl + 32*ib, weight, 7, d2, best2);
+                        d0[k] = d2[0]; d1[k] = d2[1]; b0[k] = best2[0]; b1[k] = best2[1];
+                    }
+                }
+            }
+            memset(qrow, 0, nr*row_size);
+            for (int64_t sb = 0; sb < nsb; ++sb) {
+                double e0 = 0, e1 = 0;
+                for (int r = 0; r < nr; ++r) {
+                    e0 += b0[r*nsb + sb];
+                    e1 += b1[r*nsb + sb];
+                }
+                const int t = e1 > e0;
+                for (int r = 0; r < nr; ++r) {
+                    block_iq4_ks * y = (block_iq4_ks *) (qrow + r*row_size + sizeof(float));
+                    y[sb/(QK_K/32)].scales[sb%(QK_K/32)] = (uint8_t) t;
+                    scales[r*nsb + sb] = t ? d1[r*nsb + sb] : d0[r*nsb + sb];
+                }
+            }
+            for (int r = 0; r < nr; ++r) {
+                quantize_row_iq4_ks_impl(n_per_row, src + (row + r)*n_per_row, qrow + r*row_size, scales + r*nsb, qw ? qw + r*n_per_row : NULL, -1);
+            }
+            row  += nr;
+            qrow += nr*row_size;
+        }
+    }
+    free(scales);
+    free(qw);
+    return nrow * row_size;
+}
+
+size_t quantize_iq4_ks(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    return quantize_iq4_ks_at(src, dst, 0, nrow, n_per_row, quant_weights);
+}
+
+size_t quantize_iq4_ks_rows(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t start_row, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    return quantize_iq4_ks_at(src, dst, start_row, nrow, n_per_row, quant_weights);
+}
+
+void quantize_row_iq4_ks_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT row, int64_t k) {
+    quantize_iq4_ks(x, row, 1, k, NULL);
+}
+
+// =============================== iq4_k, 4.5 bpw
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq4_k. The search of a
+// sub-block is the one of iq4_ks, on 16 values.
+
+void dequantize_row_iq4_k(const block_iq4_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * qs = x[i].qs;
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        uint16_t extra = x[i].extra;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const uint8_t sh = x[i].scales_h[ib/2] >> 4*(ib%2);
+            const float dl1 = d * (((x[i].scales_l[ib] & 0xf) | ((sh << 4) & 0x30)) - 32);
+            const float dl2 = d * (((x[i].scales_l[ib] >>  4) | ((sh << 2) & 0x30)) - 32);
+            const int s1 = 4 * (extra & 1), s2 = 2 * (extra & 2);
+            extra >>= 2;
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * (kvalues_iq4nl[qs[j] & 0xf] + s1);
+                y[j+16] = dl2 * (kvalues_iq4nl[qs[j] >>  4] + s2);
+            }
+            y  += 32;
+            qs += 16;
+        }
+    }
+}
+
+static void quantize_row_iq4_k_impl(const float * GGML_RESTRICT x, block_iq4_k * GGML_RESTRICT y,
+        const float * GGML_RESTRICT quant_weights, const int ntry) {
+    float fv[2][16];
+    for (int k = 0; k < 16; ++k) {
+        fv[0][k] = kvalues_iq4nl[k];
+        fv[1][k] = kvalues_iq4nl[k] + 4;
+    }
+    float weight[16];
+    float scales[QK_K/16];
+    uint8_t L[QK_K];
+
+    float sigma2 = 0;
+    for (int j = 0; j < QK_K; ++j) sigma2 += x[j]*x[j];
+    sigma2 *= 2.f/QK_K;
+
+    memset(y, 0, sizeof(block_iq4_k));
+    y->d = GGML_FP32_TO_FP16(0.f);
+
+    float max_scale = 0, amax_scale = 0;
+    uint16_t extra = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const float * xb = x + 16*ib;
+        iq4ks_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        float d;
+        bool is_shifted;
+        if (!iq4ks_search(16, fv, xb, weight, ntry, &d, &is_shifted)) {
+            scales[ib] = 0;
+            continue;
+        }
+        if (is_shifted) extra |= (uint16_t) (1 << ib);
+        scales[ib] = d;
+        const float abs_d = fabsf(d);
+        if (abs_d > amax_scale) {
+            amax_scale = abs_d; max_scale = d;
+        }
+    }
+    const float d = -max_scale/32;
+    y->d = GGML_FP32_TO_FP16(d);
+    y->extra = extra;
+    const float id = d ? 1/d : 0.f;
+    float sumqx = 0, sumq2 = 0;
+    uint16_t sch[2] = { 0, 0 };
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const float * bv = fv[(extra >> ib) & 1];
+        int l = nearest_int(id*scales[ib]);
+        l = MAX(-32, MIN(31, l));
+        const float dl  = d * l;
+        const float idl = dl ? 1/dl : 0.f;
+        uint8_t * Lb = L + 16*ib;
+        const float * xb = x + 16*ib;
+        iq4ks_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        for (int j = 0; j < 16; ++j) {
+            Lb[j] = (uint8_t) iq4ks_best_index(bv, idl*xb[j]);
+            const float q = bv[Lb[j]]*l;
+            sumqx += weight[j]*q*xb[j];
+            sumq2 += weight[j]*q*q;
+        }
+        l += 32;
+        const uint8_t l_l = l & 0xf;
+        const uint8_t l_h = (uint8_t) (l >> 4);
+        if (ib%2 == 0) y->scales_l[ib/2] = l_l;
+        else y->scales_l[ib/2] |= (uint8_t) (l_l << 4);
+        sch[ib/8] |= (uint16_t) (l_h << 2*(ib%8));
+    }
+    memcpy(y->scales_h, sch, sizeof(sch));
+    if (sumq2 > 0) y->d = GGML_FP32_TO_FP16(sumqx/sumq2);
+
+    for (int i = 0; i < QK_K/32; ++i) {
+        for (int j = 0; j < 16; ++j) {
+            y->qs[16*i + j] = (uint8_t) (L[32*i + j] | (L[32*i + 16 + j] << 4));
+        }
+    }
+}
+
+size_t quantize_iq4_k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iq4ks_init_lower();
+    const int64_t nblock = n_per_row/QK_K;
+    float * qw = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(qw || !quant_weights);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 16, src, quant_weights, qw);
+        }
+        block_iq4_k * iq4 = (block_iq4_k *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_iq4_k_impl(src + QK_K*ibl, iq4 + ibl, qw ? qw + QK_K*ibl : NULL, 7);
+        }
+        src  += n_per_row;
+        qrow += nblock*sizeof(block_iq4_k);
+    }
+    free(qw);
+    return nrow * nblock * sizeof(block_iq4_k);
+}
+
+void quantize_row_iq4_k_ref(const float * GGML_RESTRICT x, block_iq4_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq4_k(x, y, 1, k, NULL);
+}
+
+// =============================== iq5_ks, 5.25 bpw + 32 bits per row
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq5_ks. The functions below
+// take one whole row (scale included), never a part of one.
+
+void dequantize_row_iq5_ks(const void * GGML_RESTRICT row, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    float d;
+    memcpy(&d, row, sizeof(float));
+    const block_iq5_ks * x = (const block_iq5_ks *) ((const char *) row + sizeof(float));
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * qh = x[i].qh;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const uint8_t * qs = x[i].qs + 32*(ib/2);
+            const float dl = d * ((int) (x[i].scales[ib] & 254) - 127);
+            const int   sh = 2 * (x[i].scales[ib] & 1);
+            for (int j = 0; j < 32; ++j) {
+                const int idx = ((qs[j] >> 4*(ib%2)) & 0xf) | (((qh[j] >> ib) & 1) << 4);
+                y[j] = dl * (kvalues_iq5nl[idx] + sh);
+            }
+            y += 32;
+        }
+    }
+}
+
+// value tables with nv ascending integer values (as floats); lower[t]: the largest k <= nv - 2 with fv[k] <= fv[0] + t.
+// A table shifted by a constant has the same lower[].
+static uint8_t iqk5_lower[256];
+static void iqk5_init_lower(void) {
+    static bool done = false;       // the values written are always the same, a second writer does no harm
+    if (done) return;
+    for (int t = 0; t < 256; ++t) {
+        int k = 0;
+        while (k < 30 && kvalues_iq5nl[k + 1] <= kvalues_iq5nl[0] + t) ++k;
+        iqk5_lower[t] = (uint8_t) k;
+    }
+    done = true;
+}
+
+// index of the value nearest to x in fv[0..nv-1]
+static inline int iqk_best_index(const float * fv, const uint8_t * lower, float x) {
+    int t = (int) floorf(x - fv[0]);
+    t = t < 0 ? 0 : t > 255 ? 255 : t;
+    const int k = lower[t];
+    return (x - fv[k] < fv[k + 1] - x) ? k : k + 1;
+}
+
+// the weighted fit of the n values with the table fv, for x * id and for -x * id; keeps the better scale in (*d, *best)
+static bool iqk_eval(int n, float id, const float * fv, const uint8_t * lower, const float * xb, const float * w, float * d, float * best) {
+    float sqx_p = 0, sq2_p = 0, sqx_m = 0, sq2_m = 0;
+    for (int j = 0; j < n; ++j) {
+        const float al = id * xb[j];
+        const float qp = fv[iqk_best_index(fv, lower,  al)];
+        const float qm = fv[iqk_best_index(fv, lower, -al)];
+        const float wp = w[j] * qp;
+        const float wm = w[j] * qm;
+        sqx_p += wp * xb[j];
+        sq2_p += wp * qp;
+        sqx_m += wm * xb[j];
+        sq2_m += wm * qm;
+    }
+    bool updated = false;
+    if (sq2_p > 0 && sqx_p*sqx_p > sq2_p * *best) {
+        *d = sqx_p/sq2_p; *best = *d * sqx_p; updated = true;
+    }
+    if (sq2_m > 0 && sqx_m*sqx_m > sq2_m * *best) {
+        *d = sqx_m/sq2_m; *best = *d * sqx_m; updated = true;
+    }
+    return updated;
+}
+
+// the scale and the value table (fv0 or fv1) of one sub-block of n values; returns false for an all-zero sub-block
+static bool iqk_search_step(int n, const float * fv0, const float * fv1, const uint8_t * lower, const float * xb, const float * weight,
+        int ntry, float step, float * d_out, bool * shifted) {
+    float amax = 0, max = 0;
+    for (int j = 0; j < n; ++j) {
+        const float ax = fabsf(xb[j]);
+        if (ax > amax) {
+            amax = ax; max = xb[j];
+        }
+    }
+    if (amax < 1e-16f) {
+        return false;
+    }
+    float d = ntry > 0 ? -max/fv0[0] : max/fv0[0];
+    float best = 0;
+    bool is_shifted = false;
+    (void) iqk_eval(n, 1/d, fv0, lower, xb, weight, &d, &best);
+    for (int itry = -ntry; itry <= ntry; ++itry) {
+        if (iqk_eval(n, (step*itry + fv0[0])/max, fv0, lower, xb, weight, &d, &best)) {
+            is_shifted = false;
+        }
+        if (iqk_eval(n, (step*itry + fv1[0])/max, fv1, lower, xb, weight, &d, &best)) {
+            is_shifted = true;
+        }
+    }
+    *d_out = d;
+    *shifted = is_shifted;
+    return true;
+}
+
+static bool iqk_search(int n, const float * fv0, const float * fv1, const uint8_t * lower, const float * xb, const float * weight,
+        int ntry, float * d_out, bool * shifted) {
+    return iqk_search_step(n, fv0, fv1, lower, xb, weight, ntry, 1.0f, d_out, shifted);
+}
+
+// row: n_per_row values -> 4 + n_per_row/256 * sizeof(block_iq5_ks) bytes. quant_weights: n_per_row importances or NULL.
+// scales: n_per_row/32 floats of scratch.
+static void quantize_row_iq5_ks_impl(int64_t n_per_row, const float * GGML_RESTRICT x, char * GGML_RESTRICT cy,
+        float * GGML_RESTRICT scales, const float * GGML_RESTRICT quant_weights, const int ntry) {
+    block_iq5_ks * y = (block_iq5_ks *) (cy + sizeof(float));
+    const int64_t nbl = n_per_row / QK_K;
+    float fv[2][32];
+    for (int k = 0; k < 32; ++k) {
+        fv[0][k] = kvalues_iq5nl[k];
+        fv[1][k] = kvalues_iq5nl[k] + 2;
+    }
+    float weight[32];
+    float amax_scale = 0;
+
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq5_ks));
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            float d;
+            bool is_shifted;
+            if (!iqk_search(32, fv[0], fv[1], iqk5_lower, xb, weight, ntry, &d, &is_shifted)) {
+                scales[ibl*(QK_K/32) + ib] = 0;
+                continue;
+            }
+            if (is_shifted) y[ibl].scales[ib] = 0x01;
+            scales[ibl*(QK_K/32) + ib] = d;
+            amax_scale = MAX(amax_scale, fabsf(d));
+        }
+    }
+
+    float d = amax_scale/127;
+    memcpy(cy, &d, sizeof(float));
+    if (!d) return;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * bv = fv[y[ibl].scales[ib] & 1];
+            int l = nearest_int(0.5f*(id*scales[ibl*(QK_K/32) + ib] + 127.f));
+            l = MAX(0, MIN(127, l)) << 1;
+            y[ibl].scales[ib] |= l;
+            l -= 127;
+            const float dl  = d * l;
+            const float idl = dl ? 1/dl : 0.f;
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            uint8_t * qs = y[ibl].qs + 32*(ib/2);
+            uint8_t * qh = y[ibl].qh;
+            for (int j = 0; j < 32; ++j) {
+                const int idx = iqk_best_index(bv, iqk5_lower, idl*xb[j]);
+                qs[j] |= (uint8_t) ((idx & 0xf) << 4*(ib%2));
+                qh[j] |= (uint8_t) ((idx >> 4) << ib);
+                const float q = bv[idx]*l;
+                sumqx += weight[j]*q*xb[j];
+                sumq2 += weight[j]*q*q;
+            }
+        }
+    }
+    if (sumq2 > 0) {
+        d = sumqx/sumq2;
+        memcpy(cy, &d, sizeof(float));
+    }
+}
+
+size_t quantize_iq5_ks(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iqk5_init_lower();
+    const size_t row_size = sizeof(float) + n_per_row/QK_K*sizeof(block_iq5_ks);
+    float * scales = (float *) malloc(n_per_row/32*sizeof(float));
+    float * qw     = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(scales && (qw || !quant_weights));
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 32, src, quant_weights, qw);
+        }
+        quantize_row_iq5_ks_impl(n_per_row, src, qrow, scales, qw, 5);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    free(scales);
+    free(qw);
+    return nrow * row_size;
+}
+
+void quantize_row_iq5_ks_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT row, int64_t k) {
+    quantize_iq5_ks(x, row, 1, k, NULL);
+}
+
+// =============================== iq3_ks (3.1875 bpw + 16 bits per row), iq3_k (3.4375 bpw)
+//
+// modchip: the formats and the searches of ik_llama.cpp (MIT license), in plain C; see block_iq3_ks and block_iq3_k.
+// The functions of iq3_ks take one whole row (scale included), never a part of one.
+
+// lower[t]: the largest k <= nv - 2 with v[k] <= v[0] + t (see iqk_best_index)
+static void iqk_build_lower(const int8_t * v, int nv, uint8_t * lower) {
+    for (int t = 0; t < 256; ++t) {
+        int k = 0;
+        while (k < nv - 2 && v[k + 1] <= v[0] + t) ++k;
+        lower[t] = (uint8_t) k;
+    }
+}
+
+static uint8_t iqk3_lower[256];
+static void iqk3_init_lower(void) {
+    static bool done = false;       // the values written are always the same, a second writer does no harm
+    if (done) return;
+    iqk_build_lower(kvalues_iq3nl, 8, iqk3_lower);
+    done = true;
+}
+
+// the weights of a sub-block for the fits; without importances sigma2/4 + x^2
+static void iqk_weights(int n, const float * xb, const float * qw, float sigma2, float * weight) {
+    if (qw) {
+        for (int j = 0; j < n; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+    } else {
+        for (int j = 0; j < n; ++j) weight[j] = 0.25f*sigma2 + xb[j]*xb[j];
+    }
+}
+
+void dequantize_row_iq3_ks(const void * GGML_RESTRICT row, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    ggml_half dh;
+    memcpy(&dh, row, sizeof(dh));
+    const float d = GGML_FP16_TO_FP32(dh);
+    const block_iq3_ks * x = (const block_iq3_ks *) ((const char *) row + sizeof(ggml_half));
+    for (int64_t i = 0; i < nb; i++) {
+        const uint16_t extra = x[i].extra;
+        const uint8_t * qh = x[i].qh;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const uint8_t * qs = x[i].qs + 32*(ib/4);
+            const int ls = (int) (((x[i].scales[ib%4] >> 4*(ib/4)) & 0xf) | (((extra >> ib) & 1) << 4)) - 16;
+            const int8_t * values = kvalues_iq3nl + 8*((extra >> (8 + ib)) & 1);
+            const float dl = d * ls;
+            for (int j = 0; j < 32; ++j) {
+                y[j] = dl * values[((qs[j] >> 2*(ib%4)) & 3) | (((qh[j] >> ib) & 1) << 2)];
+            }
+            y += 32;
+        }
+    }
+}
+
+// row: n_per_row values -> 2 + n_per_row/256 * sizeof(block_iq3_ks) bytes. quant_weights: n_per_row importances or NULL.
+// scales: n_per_row/32 floats of scratch.
+static void quantize_row_iq3_ks_impl(int64_t n_per_row, const float * GGML_RESTRICT x, char * GGML_RESTRICT cy,
+        float * GGML_RESTRICT scales, const float * GGML_RESTRICT quant_weights, const int ntry) {
+    block_iq3_ks * y = (block_iq3_ks *) (cy + sizeof(ggml_half));
+    const int64_t nbl = n_per_row / QK_K;
+    float fv[2][8];
+    for (int k = 0; k < 8; ++k) {
+        fv[0][k] = kvalues_iq3nl[k];
+        fv[1][k] = kvalues_iq3nl[k + 8];
+    }
+    float weight[32];
+    float amax_scale = 0, max_scale = 0;
+
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq3_ks));
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            float d;
+            bool is_shifted;
+            if (!iqk_search(32, fv[0], fv[1], iqk3_lower, xb, weight, ntry, &d, &is_shifted)) {
+                scales[ibl*(QK_K/32) + ib] = 0;
+                continue;
+            }
+            if (is_shifted) y[ibl].extra |= (uint16_t) (1 << (8 + ib));
+            scales[ibl*(QK_K/32) + ib] = d;
+            if (fabsf(d) > amax_scale) {
+                amax_scale = fabsf(d); max_scale = d;
+            }
+        }
+    }
+
+    float d = -max_scale/16;
+    ggml_half dh = GGML_FP32_TO_FP16(d);
+    memcpy(cy, &dh, sizeof(dh));
+    if (!d) return;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= 2.f/QK_K;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const float * bv = fv[(y[ibl].extra >> (8 + ib)) & 1];
+            int l = nearest_int(id*scales[ibl*(QK_K/32) + ib]);
+            l = MAX(-16, MIN(15, l));
+            const int ul = l + 16;
+            y[ibl].scales[ib%4] |= (uint8_t) ((ul & 0xf) << 4*(ib/4));
+            y[ibl].extra |= (uint16_t) ((ul >> 4) << ib);
+            const float dl  = d * l;
+            const float idl = dl ? 1/dl : 0.f;
+            const float * xb = xbl + 32*ib;
+            iq4ks_weights(32, xb, quant_weights ? quant_weights + ibl*QK_K + 32*ib : NULL, sigma2, weight);
+            uint8_t * qs = y[ibl].qs + 32*(ib/4);
+            uint8_t * qh = y[ibl].qh;
+            for (int j = 0; j < 32; ++j) {
+                const int idx = iqk_best_index(bv, iqk3_lower, idl*xb[j]);
+                qs[j] |= (uint8_t) ((idx & 3) << 2*(ib%4));
+                qh[j] |= (uint8_t) ((idx >> 2) << ib);
+                const float q = bv[idx]*l;
+                sumqx += weight[j]*q*xb[j];
+                sumq2 += weight[j]*q*q;
+            }
+        }
+    }
+    if (sumq2 > 0) {
+        dh = GGML_FP32_TO_FP16(sumqx/sumq2);
+        memcpy(cy, &dh, sizeof(dh));
+    }
+}
+
+size_t quantize_iq3_ks(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iqk3_init_lower();
+    const size_t row_size = sizeof(ggml_half) + n_per_row/QK_K*sizeof(block_iq3_ks);
+    float * scales = (float *) malloc(n_per_row/32*sizeof(float));
+    float * qw     = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(scales && (qw || !quant_weights));
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 32, src, quant_weights, qw);
+        }
+        quantize_row_iq3_ks_impl(n_per_row, src, qrow, scales, qw, 5);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    free(scales);
+    free(qw);
+    return nrow * row_size;
+}
+
+void quantize_row_iq3_ks_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT row, int64_t k) {
+    quantize_iq3_ks(x, row, 1, k, NULL);
+}
+
+void dequantize_row_iq3_k(const block_iq3_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint16_t extra = x[i].extra, sh = x[i].scales_h;
+        const uint8_t * qh = x[i].qh;
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            const uint8_t * qs = x[i].qs + 32*(ib32/4);
+            const float dl1 = d * ((2*(x[i].scales_l[ib32] & 0xf) + 1) * (((sh >> (2*ib32    )) & 1) ? -1 : 1));
+            const float dl2 = d * ((2*(x[i].scales_l[ib32] >>  4) + 1) * (((sh >> (2*ib32 + 1)) & 1) ? -1 : 1));
+            const int8_t * v1 = kvalues_iq3nl + 8*((extra >> (2*ib32    )) & 1);
+            const int8_t * v2 = kvalues_iq3nl + 8*((extra >> (2*ib32 + 1)) & 1);
+            const int shift_l = 2*(ib32%4);
+            for (int j = 0; j < 16; ++j) {
+                y[j+ 0] = dl1 * v1[((qs[j+ 0] >> shift_l) & 3) | (((qh[j+ 0] >> ib32) & 1) << 2)];
+                y[j+16] = dl2 * v2[((qs[j+16] >> shift_l) & 3) | (((qh[j+16] >> ib32) & 1) << 2)];
+            }
+            y += 32;
+        }
+    }
+}
+
+static void quantize_row_iq3_k_impl(const float * GGML_RESTRICT x, block_iq3_k * GGML_RESTRICT y, const float * GGML_RESTRICT quant_weights) {
+    const int ntry = 3;
+    float fv[2][8];
+    for (int k = 0; k < 8; ++k) {
+        fv[0][k] = kvalues_iq3nl[k];
+        fv[1][k] = kvalues_iq3nl[k + 8];
+    }
+    float weight[16];
+    float scales[QK_K/16];
+
+    float sigma2 = 0;
+    for (int j = 0; j < QK_K; ++j) sigma2 += x[j]*x[j];
+    sigma2 *= 1.5f/QK_K;
+
+    memset(y, 0, sizeof(block_iq3_k));
+    y->d = GGML_FP32_TO_FP16(0.f);
+
+    uint16_t extra = 0;
+    float max_abs_scale = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const float * xb = x + 16*ib;
+        iqk_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        float d;
+        bool is_shifted;
+        if (!iqk_search_step(16, fv[0], fv[1], iqk3_lower, xb, weight, ntry, 2.0f, &d, &is_shifted)) {
+            scales[ib] = 0;
+            continue;
+        }
+        scales[ib] = d;
+        if (is_shifted) extra |= (uint16_t) (1 << ib);
+        max_abs_scale = MAX(max_abs_scale, fabsf(d));
+    }
+    if (!max_abs_scale) return;
+
+    const float d = max_abs_scale/31;
+    y->extra = extra;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    uint16_t sh = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        int ls = nearest_int(0.5f*(id*fabsf(scales[ib]) - 1));
+        ls = MAX(0, MIN(15, ls));
+        y->scales_l[ib/2] |= (uint8_t) (ls << 4*(ib%2));
+        if (scales[ib] < 0) sh |= (uint16_t) (1 << ib);
+        ls = (2*ls + 1) * (scales[ib] < 0 ? -1 : 1);
+        const float dl  = d * ls;
+        const float idl = 1/dl;
+        const float * bv = fv[(extra >> ib) & 1];
+        const float * xb = x + 16*ib;
+        iqk_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        const int ib32 = ib/2;
+        uint8_t * qs = y->qs + 32*(ib32/4) + 16*(ib%2);
+        uint8_t * qh = y->qh + 16*(ib%2);
+        for (int j = 0; j < 16; ++j) {
+            const int idx = iqk_best_index(bv, iqk3_lower, idl*xb[j]);
+            qs[j] |= (uint8_t) ((idx & 3) << 2*(ib32%4));
+            qh[j] |= (uint8_t) ((idx >> 2) << ib32);
+            const float q = bv[idx]*ls;
+            sumqx += weight[j]*q*xb[j];
+            sumq2 += weight[j]*q*q;
+        }
+    }
+    y->scales_h = sh;
+    y->d = GGML_FP32_TO_FP16(1.01f * (sumq2 > 0 ? sumqx/sumq2 : d));   // 1.01: the factor of ik_llama.cpp for this type
+}
+
+size_t quantize_iq3_k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iqk3_init_lower();
+    const int64_t nblock = n_per_row/QK_K;
+    float * qw = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(qw || !quant_weights);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 16, src, quant_weights, qw);
+        }
+        block_iq3_k * iq3 = (block_iq3_k *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_iq3_k_impl(src + QK_K*ibl, iq3 + ibl, qw ? qw + QK_K*ibl : NULL);
+        }
+        src  += n_per_row;
+        qrow += nblock*sizeof(block_iq3_k);
+    }
+    free(qw);
+    return nrow * nblock * sizeof(block_iq3_k);
+}
+
+void quantize_row_iq3_k_ref(const float * GGML_RESTRICT x, block_iq3_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq3_k(x, y, 1, k, NULL);
+}
+
+// =============================== iq5_k, 5.5 bpw
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq5_k.
+
+void dequantize_row_iq5_k(const block_iq5_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint16_t extra = x[i].extra;
+        uint32_t sch;
+        memcpy(&sch, x[i].scales_h, sizeof(sch));
+        const uint8_t * qh = x[i].qh;
+        for (int g = 0; g < QK_K/32; ++g) {
+            const uint8_t * qs = x[i].qs + 32*(g/2);
+            for (int half = 0; half < 2; ++half) {
+                const int t  = 2*g + half;
+                const int ls = (int) (((x[i].scales_l[t/2] >> 4*(t%2)) & 0xf) | (((sch >> 2*t) & 3) << 4)) - 32;
+                const int sh = 2 * ((extra >> t) & 1);
+                const float dl = d * ls;
+                for (int j = 16*half; j < 16*half + 16; ++j) {
+                    const int idx = ((qs[j] >> 4*(g%2)) & 0xf) | (((qh[j] >> g) & 1) << 4);
+                    y[j] = dl * (kvalues_iq5nl[idx] + sh);
+                }
+            }
+            y += 32;
+        }
+    }
+}
+
+static void quantize_row_iq5_k_impl(const float * GGML_RESTRICT x, block_iq5_k * GGML_RESTRICT y, const float * GGML_RESTRICT quant_weights) {
+    const int ntry = 5;
+    float fv[2][32];
+    for (int k = 0; k < 32; ++k) {
+        fv[0][k] = kvalues_iq5nl[k];
+        fv[1][k] = kvalues_iq5nl[k] + 2;
+    }
+    float weight[16];
+    float scales[QK_K/16];
+
+    float sigma2 = 0;
+    for (int j = 0; j < QK_K; ++j) sigma2 += x[j]*x[j];
+    sigma2 *= 2.f/QK_K;
+
+    memset(y, 0, sizeof(block_iq5_k));
+    y->d = GGML_FP32_TO_FP16(0.f);
+
+    float max_scale = 0, max_abs_scale = 0;
+    uint16_t extra = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const float * xb = x + 16*ib;
+        iq4ks_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        float d;
+        bool is_shifted;
+        if (!iqk_search(16, fv[0], fv[1], iqk5_lower, xb, weight, ntry, &d, &is_shifted)) {
+            scales[ib] = 0;
+            continue;
+        }
+        scales[ib] = d;
+        if (is_shifted) extra |= (uint16_t) (1 << ib);
+        if (fabsf(d) > max_abs_scale) {
+            max_abs_scale = fabsf(d); max_scale = d;
+        }
+    }
+    if (!max_abs_scale) return;
+
+    const float d = -max_scale/32;
+    y->d = GGML_FP32_TO_FP16(d);
+    y->extra = extra;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    uint32_t sch = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        int ls = nearest_int(id*scales[ib]);
+        ls = MAX(-32, MIN(31, ls));
+        const int uls = ls + 32;
+        y->scales_l[ib/2] |= (uint8_t) ((uls & 0xf) << 4*(ib%2));
+        sch |= (uint32_t) (uls >> 4) << 2*ib;
+        const float dl = d * ls;
+        if (!dl) continue;
+        const float idl = 1/dl;
+        const float * bv = fv[(extra >> ib) & 1];
+        const float * xb = x + 16*ib;
+        iqk_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        const int g = ib/2;
+        uint8_t * qs = y->qs + 32*(g/2) + 16*(ib%2);
+        uint8_t * qh = y->qh + 16*(ib%2);
+        for (int j = 0; j < 16; ++j) {
+            const int idx = iqk_best_index(bv, iqk5_lower, idl*xb[j]);
+            qs[j] |= (uint8_t) ((idx & 0xf) << 4*(g%2));
+            qh[j] |= (uint8_t) ((idx >> 4) << g);
+            const float q = bv[idx]*ls;
+            sumqx += weight[j]*q*xb[j];
+            sumq2 += weight[j]*q*q;
+        }
+    }
+    memcpy(y->scales_h, &sch, sizeof(sch));
+    if (sumq2 > 0) y->d = GGML_FP32_TO_FP16(sumqx/sumq2);
+}
+
+size_t quantize_iq5_k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iqk5_init_lower();
+    const int64_t nblock = n_per_row/QK_K;
+    float * qw = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(qw || !quant_weights);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 16, src, quant_weights, qw);
+        }
+        block_iq5_k * iq5 = (block_iq5_k *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_iq5_k_impl(src + QK_K*ibl, iq5 + ibl, qw ? qw + QK_K*ibl : NULL);
+        }
+        src  += n_per_row;
+        qrow += nblock*sizeof(block_iq5_k);
+    }
+    free(qw);
+    return nrow * nblock * sizeof(block_iq5_k);
+}
+
+void quantize_row_iq5_k_ref(const float * GGML_RESTRICT x, block_iq5_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq5_k(x, y, 1, k, NULL);
+}
+
+// =============================== iq6_k, 6.625 bpw
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq6_k.
+
+void dequantize_row_iq6_k(const block_iq6_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint16_t extra = x[i].extra;
+        for (int g = 0; g < QK_K/32; ++g) {
+            const uint8_t * qs = x[i].qs + 32*(g/2);
+            const uint8_t * qh = x[i].qh + 32*(g/4);
+            for (int half = 0; half < 2; ++half) {
+                const int t  = 2*g + half;
+                const int sh = (extra >> t) & 1;
+                const float dl = d * x[i].scales[t];
+                for (int j = 16*half; j < 16*half + 16; ++j) {
+                    const int idx = ((qs[j] >> 4*(g%2)) & 0xf) | (((qh[j] >> 2*(g%4)) & 3) << 4);
+                    y[j] = dl * (kvalues_iq6nl[idx] + sh);
+                }
+            }
+            y += 32;
+        }
+    }
+}
+
+static uint8_t iqk6_lower[256];
+static void iqk6_init_lower(void) {
+    static bool done = false;
+    if (done) return;
+    iqk_build_lower(kvalues_iq6nl, 64, iqk6_lower);
+    done = true;
+}
+
+static void quantize_row_iq6_k_impl(const float * GGML_RESTRICT x, block_iq6_k * GGML_RESTRICT y, const float * GGML_RESTRICT quant_weights) {
+    const int ntry = 5;
+    float fv[2][64];
+    for (int k = 0; k < 64; ++k) {
+        fv[0][k] = kvalues_iq6nl[k];
+        fv[1][k] = kvalues_iq6nl[k] + 1;
+    }
+    float weight[16];
+    float scales[QK_K/16];
+
+    float sigma2 = 0;
+    for (int j = 0; j < QK_K; ++j) sigma2 += x[j]*x[j];
+    sigma2 *= 2.f/QK_K;
+
+    memset(y, 0, sizeof(block_iq6_k));
+    y->d = GGML_FP32_TO_FP16(0.f);
+
+    float max_scale = 0, max_abs_scale = 0;
+    uint16_t extra = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        const float * xb = x + 16*ib;
+        iq4ks_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        float d;
+        bool is_shifted;
+        if (!iqk_search(16, fv[0], fv[1], iqk6_lower, xb, weight, ntry, &d, &is_shifted)) {
+            scales[ib] = 0;
+            continue;
+        }
+        scales[ib] = d;
+        if (is_shifted) extra |= (uint16_t) (1 << ib);
+        if (fabsf(d) > max_abs_scale) {
+            max_abs_scale = fabsf(d); max_scale = d;
+        }
+    }
+    if (!max_abs_scale) return;
+
+    const float d = -max_scale/127;
+    y->d = GGML_FP32_TO_FP16(d);
+    y->extra = extra;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    for (int ib = 0; ib < QK_K/16; ++ib) {
+        int ls = nearest_int(id*scales[ib]);
+        ls = MAX(-127, MIN(127, ls));
+        y->scales[ib] = (int8_t) ls;
+        const float dl = d * ls;
+        if (!dl) continue;
+        const float idl = 1/dl;
+        const float * bv = fv[(extra >> ib) & 1];
+        const float * xb = x + 16*ib;
+        iqk_weights(16, xb, quant_weights ? quant_weights + 16*ib : NULL, sigma2, weight);
+        const int g = ib/2;
+        uint8_t * qs = y->qs + 32*(g/2) + 16*(ib%2);
+        uint8_t * qh = y->qh + 32*(g/4) + 16*(ib%2);
+        for (int j = 0; j < 16; ++j) {
+            const int idx = iqk_best_index(bv, iqk6_lower, idl*xb[j]);
+            qs[j] |= (uint8_t) ((idx & 0xf) << 4*(g%2));
+            qh[j] |= (uint8_t) ((idx >> 4) << 2*(g%4));
+            const float q = bv[idx]*ls;
+            sumqx += weight[j]*q*xb[j];
+            sumq2 += weight[j]*q*q;
+        }
+    }
+    if (sumq2 > 0) y->d = GGML_FP32_TO_FP16(sumqx/sumq2);
+}
+
+size_t quantize_iq6_k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    iqk6_init_lower();
+    const int64_t nblock = n_per_row/QK_K;
+    float * qw = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(qw || !quant_weights);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 16, src, quant_weights, qw);
+        }
+        block_iq6_k * iq6 = (block_iq6_k *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_iq6_k_impl(src + QK_K*ibl, iq6 + ibl, qw ? qw + QK_K*ibl : NULL);
+        }
+        src  += n_per_row;
+        qrow += nblock*sizeof(block_iq6_k);
+    }
+    free(qw);
+    return nrow * nblock * sizeof(block_iq6_k);
+}
+
+void quantize_row_iq6_k_ref(const float * GGML_RESTRICT x, block_iq6_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq6_k(x, y, 1, k, NULL);
+}
+
+// =============================== iq2_ks, 2.1875 bpw + a 16-bit scale per row
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq2_ks. The functions take
+// one whole row (scale included), never a part of one.
+
+void dequantize_row_iq2_ks(const void * GGML_RESTRICT row, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    ggml_half dh;
+    memcpy(&dh, row, sizeof(dh));
+    const float d = GGML_FP16_TO_FP32(dh);
+    const block_iq2_ks * x = (const block_iq2_ks *) ((const char *) row + sizeof(ggml_half));
+    for (int64_t i = 0; i < nb; i++) {
+        const uint16_t extra = x[i].extra;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const int ls = (int) (((x[i].scales[ib/2] >> 4*(ib%2)) & 0xf) | (((extra >> (8 + ib)) & 1) << 4)) - 16;
+            const float dl = d * ls;
+            const int8_t * values = kvalues_iq2nl + 4*((extra >> ib) & 1);
+            const uint8_t * qs = x[i].qs + 32*(ib/4);
+            for (int j = 0; j < 32; ++j) {
+                y[j] = dl * values[(qs[j] >> 2*(ib%4)) & 3];
+            }
+            y += 32;
+        }
+    }
+}
+
+static inline int iqk2_best_index(const int8_t * values, float x) {
+    const int idx = x < values[1] ? 0 : x > values[2] ? 2 : 1;
+    return x - values[idx] < values[idx+1] - x ? idx : idx + 1;
+}
+
+// make_qx_quants of ik_llama.cpp: the n values x as scale * (L - nmax), L in [0, 2 * nmax - 1], weights qw
+static float iqk_make_qx_quants(int n, int nmax, const float * x, int8_t * L, const float * qw) {
+    float max = 0;
+    float amax = 0;
+    for (int i = 0; i < n; ++i) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; max = x[i]; }
+    }
+    if (!amax) {
+        for (int i = 0; i < n; ++i) L[i] = 0;
+        return 0.f;
+    }
+    float iscale = -nmax / max;
+    float sumlx = 0;
+    float suml2 = 0;
+    for (int i = 0; i < n; ++i) {
+        int l = nearest_int(iscale * x[i]);
+        l = MAX(-nmax, MIN(nmax-1, l));
+        L[i] = (int8_t) (l + nmax);
+        sumlx += qw[i]*x[i]*l;
+        suml2 += qw[i]*l*l;
+    }
+    float scale = suml2 ? sumlx/suml2 : 0.0f;
+    float best = scale * sumlx;
+    for (int is = -9; is <= 9; ++is) {
+        if (is == 0) continue;
+        iscale = -(nmax + 0.1f*is) / max;
+        sumlx = suml2 = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = nearest_int(iscale * x[i]);
+            l = MAX(-nmax, MIN(nmax-1, l));
+            sumlx += qw[i]*x[i]*l;
+            suml2 += qw[i]*l*l;
+        }
+        if (suml2 > 0 && sumlx*sumlx > best*suml2) {
+            for (int i = 0; i < n; ++i) {
+                const int l = nearest_int(iscale * x[i]);
+                L[i] = (int8_t) (nmax + MAX(-nmax, MIN(nmax-1, l)));
+            }
+            scale = sumlx/suml2; best = scale*sumlx;
+        }
+    }
+    return scale;
+}
+
+// The search of ik_llama.cpp for the 4-value tables of iq2_ks / iq2_k: the n (16 or 32) values of a sub-block sorted,
+// every split into 4 runs (i1 <= i2 <= i3, i1 < max_i1, i3 >= min_i3), the runs taking the 4 values in ascending or in
+// descending order, both tables; the weighted fit of each from prefix sums. Returns the scale (0: nothing found).
+static float iqk2_search(int n, int max_i1, int min_i3, const float * xb, const float * weight, bool * shifted) {
+    int   order[32];
+    float sumx[33], sumw[33];
+    // ascending values, equal values by index (the order of std::sort on pairs)
+    for (int j = 0; j < n; ++j) {
+        int k = j;
+        while (k > 0 && xb[order[k-1]] > xb[j]) {
+            order[k] = order[k-1];
+            --k;
+        }
+        order[k] = j;
+    }
+    sumx[0] = sumw[0] = 0;
+    for (int j = 0; j < n; ++j) {
+        const int jj = order[j];
+        sumw[j+1] = sumw[j] + weight[jj];
+        sumx[j+1] = sumx[j] + weight[jj]*xb[jj];
+    }
+    float val[4], sval[4];
+    for (int k = 0; k < 4; ++k) {
+        val[k]  = kvalues_iq2nl[k];
+        sval[k] = kvalues_iq2nl[k + 4];
+    }
+    float best = 0, d = 0;
+    bool is_shifted = false;
+    for (int i1 = 0; i1 < max_i1; ++i1) {
+        for (int i2 = i1; i2 < n; ++i2) {
+            for (int i3 = MAX(i2, min_i3); i3 < n; ++i3) {
+                const float x0 = sumx[i1] - sumx[0], x1 = sumx[i2] - sumx[i1], x2 = sumx[i3] - sumx[i2], x3 = sumx[n] - sumx[i3];
+                const float w0 = sumw[i1] - sumw[0], w1 = sumw[i2] - sumw[i1], w2 = sumw[i3] - sumw[i2], w3 = sumw[n] - sumw[i3];
+                float sumqx, sumq2;
+                sumqx = x0*val[0] + x1*val[1] + x2*val[2] + x3*val[3];
+                sumq2 = w0*val[0]*val[0] + w1*val[1]*val[1] + w2*val[2]*val[2] + w3*val[3]*val[3];
+                if (sumq2 > 0 && sumqx*sumqx > best*sumq2) {
+                    d = sumqx/sumq2; best = d*sumqx; is_shifted = false;
+                }
+                sumqx = x0*sval[0] + x1*sval[1] + x2*sval[2] + x3*sval[3];
+                sumq2 = w0*sval[0]*sval[0] + w1*sval[1]*sval[1] + w2*sval[2]*sval[2] + w3*sval[3]*sval[3];
+                if (sumq2 > 0 && sumqx*sumqx > best*sumq2) {
+                    d = sumqx/sumq2; best = d*sumqx; is_shifted = true;
+                }
+                sumqx = x0*val[3] + x1*val[2] + x2*val[1] + x3*val[0];
+                sumq2 = w0*val[3]*val[3] + w1*val[2]*val[2] + w2*val[1]*val[1] + w3*val[0]*val[0];
+                if (sumq2 > 0 && sumqx*sumqx > best*sumq2) {
+                    d = sumqx/sumq2; best = d*sumqx; is_shifted = false;
+                }
+                sumqx = x0*sval[3] + x1*sval[2] + x2*sval[1] + x3*sval[0];
+                sumq2 = w0*sval[3]*sval[3] + w1*sval[2]*sval[2] + w2*sval[1]*sval[1] + w3*sval[0]*sval[0];
+                if (sumq2 > 0 && sumqx*sumqx > best*sumq2) {
+                    d = sumqx/sumq2; best = d*sumqx; is_shifted = true;
+                }
+            }
+        }
+    }
+    *shifted = is_shifted;
+    return d;
+}
+
+// row: n_per_row values -> 2 + n_per_row/256 * sizeof(block_iq2_ks) bytes. quant_weights: n_per_row importances or NULL.
+// all_scales, all_sw, all_Ls: n_per_row/32 entries of work space
+static void quantize_row_iq2_ks_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * GGML_RESTRICT quant_weights,
+        float * all_scales, float * all_sw, int8_t * all_Ls) {
+    const int bs = 32;
+    ggml_half d16 = GGML_FP32_TO_FP16(0.f);
+    memcpy(vy, &d16, sizeof(d16));
+    block_iq2_ks * y = (block_iq2_ks *) ((char *) vy + sizeof(ggml_half));
+    const int nblock = n_per_row/QK_K;
+    float weight[32];
+
+    for (int ibl = 0; ibl < nblock; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq2_ks));
+        float * scales = all_scales + ibl*(QK_K/bs);
+        float * sw = all_sw + ibl*(QK_K/bs);
+        const float * xbl = x + ibl*QK_K;
+        float sumx2 = 0;
+        for (int j = 0; j < QK_K; ++j) sumx2 += xbl[j]*xbl[j];
+        const float sigma2 = 1.5f*sumx2/QK_K;
+        uint16_t extra = 0;
+        for (int ib = 0; ib < QK_K/bs; ++ib) {
+            const float * xb = xbl + bs*ib;
+            iqk_weights(bs, xb, quant_weights ? quant_weights + ibl*QK_K + ib*bs : NULL, sigma2, weight);
+            sw[ib] = 0;
+            float amax = 0;
+            for (int j = 0; j < bs; ++j) {
+                sw[ib] += weight[j];
+                amax = MAX(amax, fabsf(xb[j]));
+            }
+            if (amax < 1e-16f) {
+                scales[ib] = 0;
+                continue;
+            }
+            bool is_shifted;
+            scales[ib] = iqk2_search(bs, 3*bs/4, bs/4, xb, weight, &is_shifted);
+            if (is_shifted) extra |= (uint16_t) (1 << ib);
+        }
+        y[ibl].extra = extra;
+    }
+
+    const float d = iqk_make_qx_quants(nblock*(QK_K/bs), 16, all_scales, all_Ls, all_sw);
+    if (!d) return;
+
+    float sumqx = 0, sumq2 = 0;
+    for (int ibl = 0; ibl < nblock; ++ibl) {
+        const float * xbl = x + ibl*QK_K;
+        float sumx2 = 0;
+        for (int j = 0; j < QK_K; ++j) sumx2 += xbl[j]*xbl[j];
+        const float sigma2 = 1.5f*sumx2/QK_K;
+        const int8_t * Ls = all_Ls + ibl*(QK_K/bs);
+        for (int ib = 0; ib < QK_K/bs; ++ib) {
+            int ls = Ls[ib];
+            y[ibl].scales[ib/2] |= (uint8_t) ((ls & 0xf) << 4*(ib%2));
+            y[ibl].extra |= (uint16_t) ((ls >> 4) << (8 + ib));
+            ls -= 16;
+            const float dl = d * ls;
+            if (!dl) continue;
+            const int8_t * block_values = kvalues_iq2nl + 4*((y[ibl].extra >> ib) & 1);
+            const float * xb = xbl + bs*ib;
+            iqk_weights(bs, xb, quant_weights ? quant_weights + ibl*QK_K + ib*bs : NULL, sigma2, weight);
+            const float idl = 1/dl;
+            uint8_t * qs = y[ibl].qs + 32*(ib/4);
+            for (int j = 0; j < 32; ++j) {
+                const int ibest = iqk2_best_index(block_values, idl*xb[j]);
+                qs[j] |= (uint8_t) (ibest << 2*(ib%4));
+                const float q = block_values[ibest]*ls;
+                sumqx += weight[j]*q*xb[j];
+                sumq2 += weight[j]*q*q;
+            }
+        }
+    }
+    d16 = GGML_FP32_TO_FP16(1.030f*(sumq2 > 0 ? sumqx/sumq2 : d));
+    memcpy(vy, &d16, sizeof(d16));
+}
+
+size_t quantize_iq2_ks(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    const int64_t nblock   = n_per_row/QK_K;
+    const size_t  row_size = sizeof(ggml_half) + nblock*sizeof(block_iq2_ks);
+    float  * qw  = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    float  * wsp = (float *) malloc(2*nblock*(QK_K/32)*sizeof(float));
+    int8_t * Ls  = (int8_t *) malloc(nblock*(QK_K/32));
+    GGML_ASSERT((qw || !quant_weights) && wsp && Ls);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 32, src, quant_weights, qw);
+        }
+        quantize_row_iq2_ks_impl(src, qrow, (int) n_per_row, qw, wsp, wsp + nblock*(QK_K/32), Ls);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    free(Ls);
+    free(wsp);
+    free(qw);
+    return nrow * row_size;
+}
+
+void quantize_row_iq2_ks_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT row, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq2_ks(x, row, 1, k, NULL);
+}
+
+// =============================== iq2_k, 2.375 bpw
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq2_k.
+
+void dequantize_row_iq2_k(const block_iq2_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint16_t extra = x[i].extra;
+        for (int ib = 0; ib < QK_K/16; ++ib) {
+            const int g = ib/2;
+            const float dl = d * (((x[i].scales[ib/2] >> 4*(ib%2)) & 0xf) - 8);
+            const int8_t * values = kvalues_iq2nl + 4*((extra >> ib) & 1);
+            const uint8_t * qs = x[i].qs + 32*(g/4) + 16*(ib%2);
+            for (int j = 0; j < 16; ++j) {
+                y[j] = dl * values[(qs[j] >> 2*(g%4)) & 3];
+            }
+            y += 16;
+        }
+    }
+}
+
+static void quantize_row_iq2_k_impl(const float * GGML_RESTRICT x, block_iq2_k * GGML_RESTRICT y, const float * GGML_RESTRICT quant_weights) {
+    const int bs = 16;
+    float  scales[QK_K/16];
+    float  weight[16];
+    float  sw[QK_K/16];
+    int8_t Ls[QK_K/16];
+
+    memset(y, 0, sizeof(block_iq2_k));
+    y->d = GGML_FP32_TO_FP16(0.f);
+
+    float sumx2 = 0;
+    for (int j = 0; j < QK_K; ++j) sumx2 += x[j]*x[j];
+    const float sigma2 = 1.5f*sumx2/QK_K;
+
+    uint16_t extra = 0;
+    float max_abs_scale = 0;
+    for (int ib = 0; ib < QK_K/bs; ++ib) {
+        const float * xb = x + bs*ib;
+        iqk_weights(bs, xb, quant_weights ? quant_weights + ib*bs : NULL, sigma2, weight);
+        sw[ib] = 0;
+        float amax = 0;
+        for (int j = 0; j < bs; ++j) {
+            sw[ib] += weight[j];
+            amax = MAX(amax, fabsf(xb[j]));
+        }
+        if (amax < 1e-16f) {
+            scales[ib] = 0;
+            continue;
+        }
+        bool is_shifted;
+        scales[ib] = iqk2_search(bs, bs, 0, xb, weight, &is_shifted);
+        if (is_shifted) extra |= (uint16_t) (1 << ib);
+        max_abs_scale = MAX(max_abs_scale, fabsf(scales[ib]));
+    }
+    if (!max_abs_scale) return;
+    const float d = iqk_make_qx_quants(QK_K/bs, 8, scales, Ls, sw);
+    if (!d) return;
+
+    y->extra = extra;
+    const float id = 1/d;
+    float sumqx = 0, sumq2 = 0;
+    for (int ib = 0; ib < QK_K/bs; ++ib) {
+        int ls = nearest_int(id*scales[ib]);
+        ls = MAX(-8, MIN(7, ls));
+        y->scales[ib/2] |= (uint8_t) ((ls + 8) << 4*(ib%2));
+        const float dl = d * ls;
+        if (!dl) continue;
+        const int8_t * block_values = kvalues_iq2nl + 4*((extra >> ib) & 1);
+        const float * xb = x + bs*ib;
+        iqk_weights(bs, xb, quant_weights ? quant_weights + ib*bs : NULL, sigma2, weight);
+        const float idl = 1/dl;
+        const int g = ib/2;
+        uint8_t * qs = y->qs + 32*(g/4) + 16*(ib%2);
+        for (int j = 0; j < 16; ++j) {
+            const int ibest = iqk2_best_index(block_values, idl*xb[j]);
+            qs[j] |= (uint8_t) (ibest << 2*(g%4));
+            const float q = block_values[ibest]*ls;
+            sumqx += weight[j]*q*xb[j];
+            sumq2 += weight[j]*q*q;
+        }
+    }
+    y->d = GGML_FP32_TO_FP16(1.03f*(sumq2 > 0 ? sumqx/sumq2 : d));
+}
+
+size_t quantize_iq2_k(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    const int64_t nblock = n_per_row/QK_K;
+    float * qw = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    GGML_ASSERT(qw || !quant_weights);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 16, src, quant_weights, qw);
+        }
+        block_iq2_k * iq2 = (block_iq2_k *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_iq2_k_impl(src + QK_K*ibl, iq2 + ibl, qw ? qw + QK_K*ibl : NULL);
+        }
+        src  += n_per_row;
+        qrow += nblock*sizeof(block_iq2_k);
+    }
+    free(qw);
+    return nrow * nblock * sizeof(block_iq2_k);
+}
+
+void quantize_row_iq2_k_ref(const float * GGML_RESTRICT x, block_iq2_k * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq2_k(x, y, 1, k, NULL);
+}
+
+// =============================== iq2_kl, 2.6875 bpw + a 16-bit scale per row
+//
+// modchip: the format and the search of ik_llama.cpp (MIT license), in plain C; see block_iq2_kl. The functions take
+// one whole row (scale included), never a part of one.
+
+void dequantize_row_iq2_kl(const void * GGML_RESTRICT row, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    ggml_half dh;
+    memcpy(&dh, row, sizeof(dh));
+    const float d = GGML_FP16_TO_FP32(dh);
+    const block_iq2_kl * x = (const block_iq2_kl *) ((const char *) row + sizeof(ggml_half));
+    for (int64_t i = 0; i < nb; i++) {
+        const uint16_t sh = x[i].scales_h;
+        for (int ib = 0; ib < QK_K/32; ++ib) {
+            const int ls = (int) (((x[i].scales_l[ib%4] >> 4*(ib/4)) & 0xf) | (((sh >> 2*ib) & 3) << 4)) - 32;
+            const float dl = d * ls;
+            const uint8_t * qs = x[i].qs + 16*(ib/2);
+            for (int j = 0; j < 16; ++j) {
+                const int idx = ((qs[j] >> 4*(ib%2)) & 0xf) | (((x[i].qh[j] >> ib) & 1) << 4);
+                y[2*j+0] = dl * kvalues_iq2kl[idx];
+                y[2*j+1] = dl * kvalues_iq2kl[32 + idx];
+            }
+            y += 32;
+        }
+    }
+}
+
+// the tables of the search of ik_llama.cpp
+// nearest of the 8 values of kvalues_iq3nl: by x + 63 truncated; 8 + k: k or k + 1
+static const int8_t iqk_kl_near[111] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  8,  8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  9,
+     9,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2, 10, 10,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3, 11, 11,  4,  4,  4,  4,
+     4,  4,  4,  4,  4,  4, 12,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5,  5, 13, 13,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,
+     6,  6,  6,  6, 14, 14,  7,  7,  7,  7,  7,  7,  7,  7,  7,
+};
+// (index of the first value) * 8 + (index of the second): the code of the pair, or -(1 + row of iqk_kl_neigh)
+static const int8_t iqk_kl_index[64] = {
+     -1,  -2,   0,  -3,  -4,   1,  -5,  -6,   2,  -7,  -8,   3,  -9,   4, -10,   5,
+    -11,   6,   7, -12,   8,   9,  10, -13,  11, -14, -15, -16,  12,  13, -17,  14,
+    -18, -19,  15,  16,  17,  18,  19, -20, -21,  20,  21,  22,  23,  24, -22, -23,
+     25, -24,  26, -25,  27, -26,  28,  29, -27, -28,  30, -29, -30,  31, -31, -32,
+};
+// the 8 codes to try for a pair of values that is not one of the 32
+static const int8_t iqk_kl_neigh[32][8] = {
+    {  2,  0,  6, 11,  7,  3,  8, 15, },
+    {  0,  2,  3,  6,  7,  1,  8,  4, },
+    {  0,  1,  3,  4,  8,  7,  9,  6, },
+    {  1,  0,  3,  4,  8,  9,  7, 10, },
+    {  1,  4,  5, 10,  9,  3,  8,  0, },
+    {  5,  1,  4, 10,  9, 14,  8,  3, },
+    {  6,  2,  7,  0,  3, 11,  8, 15, },
+    {  3,  7,  0,  6,  8,  4, 12,  9, },
+    {  3,  4,  8,  9,  1,  7, 12, 10, },
+    {  4, 10,  5,  9,  1,  8, 13, 14, },
+    { 11,  2,  6,  7, 20, 15, 25, 21, },
+    {  8,  7,  3, 12,  9, 16, 17, 13, },
+    { 14,  5, 10, 19,  9, 13,  4, 18, },
+    {  6, 15,  7, 11, 20, 21, 16,  2, },
+    { 15,  7, 16,  6, 21, 12, 17, 22, },
+    { 12, 16, 17,  8, 15,  7, 13, 22, },
+    { 19, 10, 13, 18, 14,  9, 12, 24, },
+    { 11, 20, 25,  6, 15,  2, 21,  7, },
+    { 20, 15, 21,  6, 11,  7, 16, 26, },
+    { 14, 19, 29, 10, 28, 18, 13, 24, },
+    { 25, 11, 20, 21, 15,  6, 26, 30, },
+    { 19, 24, 28, 18, 29, 23, 13, 17, },
+    { 29, 19, 14, 28, 24, 18, 10, 13, },
+    { 20, 26, 21, 25, 30, 15, 22, 16, },
+    { 27, 26, 22, 23, 21, 30, 16, 24, },
+    { 27, 24, 28, 31, 23, 18, 22, 17, },
+    { 25, 30, 20, 26, 21, 11, 15, 22, },
+    { 30, 26, 25, 20, 21, 27, 22, 15, },
+    { 30, 27, 31, 26, 22, 23, 21, 24, },
+    { 31, 27, 30, 26, 28, 23, 22, 24, },
+    { 31, 28, 29, 27, 24, 23, 19, 18, },
+    { 29, 28, 31, 24, 19, 27, 14, 18, },
+};
+
+static inline int iqk_kl_best3(float x) {
+    if (!(x >= -63.f)) return 0;
+    if (x >= 48.f) return 7;
+    int ix = (int) x + 63;
+    if (ix < 0 || ix >= 111) return ix < 0 ? 0 : 7;
+    ix = iqk_kl_near[ix];
+    return ix < 8 ? ix : x - kvalues_iq3nl[ix-8] < kvalues_iq3nl[ix-7] - x ? ix-8 : ix-7;
+}
+
+// the code of the pair (x1, x2) * id
+static inline int iqk_kl_code(float id, float x1, float x2, float w1, float w2) {
+    const float sx1 = id*x1;
+    const float sx2 = id*x2;
+    const int i = iqk_kl_index[8*iqk_kl_best3(sx1) + iqk_kl_best3(sx2)];
+    if (i >= 0) return i;
+    const int8_t * neigh = iqk_kl_neigh[-i-1];
+    float best = FLT_MAX;
+    int ibest = neigh[0];
+    for (int k = 0; k < 8; ++k) {
+        const int n = neigh[k];
+        const float diff1 = kvalues_iq2kl[n]      - sx1;
+        const float diff2 = kvalues_iq2kl[32 + n] - sx2;
+        const float score = w1*diff1*diff1 + w2*diff2*diff2;
+        if (score < best) {
+            best = score; ibest = n;
+        }
+    }
+    return ibest;
+}
+
+static inline void iqk_kl_weights(const float * xb, const float * qw, float sigma2, float * weight) {
+    if (qw) {
+        for (int j = 0; j < 32; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+    } else {
+        for (int j = 0; j < 32; ++j) weight[j] = fabsf(xb[j]);
+    }
+}
+
+// the fit of the 16 pairs of a sub-block for x * id and for -x * id; keeps the better scale in (*d, *best)
+static void iqk_kl_eval(float id, const float * xb, const float * weight, float * d, float * best, bool first) {
+    float sumqx_p = 0, sumq2_p = 0;
+    float sumqx_m = 0, sumq2_m = 0;
+    for (int j = 0; j < 32; j += 2) {
+        const float w1 = weight[j+0];
+        const float w2 = weight[j+1];
+        int idx = iqk_kl_code(id, xb[j+0], xb[j+1], w1, w2);
+        float q1 = kvalues_iq2kl[idx];
+        float q2 = kvalues_iq2kl[32 + idx];
+        sumqx_p += w1*q1*xb[j] + w2*q2*xb[j+1];
+        sumq2_p += w1*q1*q1 + w2*q2*q2;
+        idx = iqk_kl_code(-id, xb[j+0], xb[j+1], w1, w2);
+        q1 = kvalues_iq2kl[idx];
+        q2 = kvalues_iq2kl[32 + idx];
+        sumqx_m += w1*q1*xb[j] + w2*q2*xb[j+1];
+        sumq2_m += w1*q1*q1 + w2*q2*q2;
+    }
+    if (first) {
+        *d = sumqx_p/sumq2_p;
+        *best = *d * sumqx_p;
+    } else if (sumq2_p > 0 && sumqx_p*sumqx_p > *best*sumq2_p) {
+        *d = sumqx_p/sumq2_p; *best = *d * sumqx_p;
+    }
+    if (sumq2_m > 0 && sumqx_m*sumqx_m > *best*sumq2_m) {
+        *d = sumqx_m/sumq2_m; *best = *d * sumqx_m;
+    }
+}
+
+// row: n_per_row values -> 2 + n_per_row/256 * sizeof(block_iq2_kl) bytes. quant_weights: n_per_row importances or NULL.
+// all_scales: n_per_row/32 floats of work space
+static void quantize_row_iq2_kl_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int n_per_row, const float * GGML_RESTRICT quant_weights,
+        float * all_scales) {
+    const int bs = 32;
+    const int ntry = 5;
+    const float sigma_factor = 2.25f;
+    ggml_half d16 = GGML_FP32_TO_FP16(0.f);
+    block_iq2_kl * y = (block_iq2_kl *) ((char *) vy + sizeof(ggml_half));
+    const int nblock = n_per_row/QK_K;
+    float weight[32];
+
+    float max_scale = 0, max_abs_scale = 0;
+    for (int ibl = 0; ibl < nblock; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq2_kl));
+        float * scales = all_scales + ibl*(QK_K/bs);
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= sigma_factor/QK_K;
+        for (int ib = 0; ib < QK_K/bs; ++ib) {
+            const float * xb = xbl + ib*bs;
+            iqk_kl_weights(xb, quant_weights ? quant_weights + ibl*QK_K + ib*bs : NULL, sigma2, weight);
+            float amax = 0, max = 0;
+            for (int j = 0; j < bs; ++j) {
+                const float ax = fabsf(xb[j]);
+                if (ax > amax) {
+                    amax = ax; max = xb[j];
+                }
+            }
+            if (amax < 1e-16f) {
+                scales[ib] = 0;
+                continue;
+            }
+            float d = -max/kvalues_iq3nl[0];
+            float best = 0;
+            iqk_kl_eval(1/d, xb, weight, &d, &best, true);
+            for (int itry = -ntry; itry <= ntry; ++itry) {
+                iqk_kl_eval((itry + kvalues_iq3nl[0])/max, xb, weight, &d, &best, false);
+            }
+            scales[ib] = d;
+            const float ad = fabsf(d);
+            if (ad > max_abs_scale) {
+                max_abs_scale = ad; max_scale = d;
+            }
+        }
+    }
+
+    if (!max_abs_scale) {
+        memcpy(vy, &d16, sizeof(d16));
+        return;
+    }
+
+    float d = -max_scale/32;
+    const float id = 1/d;
+
+    float sumqx = 0, sumq2 = 0;
+    for (int ibl = 0; ibl < nblock; ++ibl) {
+        const float * scales = all_scales + ibl*(QK_K/bs);
+        const float * xbl = x + ibl*QK_K;
+        float sigma2 = 0;
+        for (int j = 0; j < QK_K; ++j) sigma2 += xbl[j]*xbl[j];
+        sigma2 *= sigma_factor/QK_K;
+        for (int ib = 0; ib < QK_K/bs; ++ib) {
+            const float * xb = xbl + ib*bs;
+            iqk_kl_weights(xb, quant_weights ? quant_weights + ibl*QK_K + ib*bs : NULL, sigma2, weight);
+            int ls = nearest_int(id*scales[ib]);
+            ls = MAX(-32, MIN(31, ls));
+            const int lsmin = MAX(-32, ls-1);
+            const int lsmax = MIN( 31, ls+1);
+            float best_score = FLT_MAX;
+            int best_ls = ls;
+            for (int ils = lsmin; ils <= lsmax; ++ils) {
+                const float dl = d*ils;
+                const float idl = dl ? 1/dl : 0.f;
+                float score = 0;
+                for (int j = 0; j < bs/2; ++j) {
+                    const float w1 = weight[2*j+0];
+                    const float w2 = weight[2*j+1];
+                    const int idx = iqk_kl_code(idl, xb[2*j+0], xb[2*j+1], w1, w2);
+                    const float diff1 = dl*kvalues_iq2kl[idx]      - xb[2*j+0];
+                    const float diff2 = dl*kvalues_iq2kl[32 + idx] - xb[2*j+1];
+                    score += w1*diff1*diff1 + w2*diff2*diff2;
+                }
+                if (score < best_score) {
+                    best_score = score;
+                    best_ls = ils;
+                }
+            }
+            ls = best_ls;
+            const int uls = ls + 32;
+            y[ibl].scales_l[ib%4] |= (uint8_t) ((uls & 0xf) << 4*(ib/4));
+            y[ibl].scales_h |= (uint16_t) ((uls >> 4) << 2*ib);
+            if (ls == 0) continue;
+            const float dl = d*ls;
+            const float idl = 1/dl;
+            for (int j = 0; j < bs/2; ++j) {
+                const float w1 = weight[2*j+0];
+                const float w2 = weight[2*j+1];
+                const int idx = iqk_kl_code(idl, xb[2*j+0], xb[2*j+1], w1, w2);
+                y[ibl].qs[16*(ib/2) + j] |= (uint8_t) ((idx & 0xf) << 4*(ib%2));
+                y[ibl].qh[j] |= (uint8_t) ((idx >> 4) << ib);
+                const float q1 = ls*kvalues_iq2kl[idx];
+                const float q2 = ls*kvalues_iq2kl[32 + idx];
+                sumqx += w1*q1*xb[2*j] + w2*q2*xb[2*j+1];
+                sumq2 += w1*q1*q1 + w2*q2*q2;
+            }
+        }
+    }
+    if (sumq2 > 0) d = sumqx/sumq2;
+    d16 = GGML_FP32_TO_FP16(1.025f * d);
+    memcpy(vy, &d16, sizeof(d16));
+}
+
+size_t quantize_iq2_kl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_ASSERT(n_per_row%QK_K == 0);
+    const int64_t nblock   = n_per_row/QK_K;
+    const size_t  row_size = sizeof(ggml_half) + nblock*sizeof(block_iq2_kl);
+    float * qw  = quant_weights ? (float *) malloc(n_per_row*sizeof(float)) : NULL;
+    float * wsp = (float *) malloc(nblock*(QK_K/32)*sizeof(float));
+    GGML_ASSERT((qw || !quant_weights) && wsp);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        if (quant_weights) {
+            iq4ks_row_importances(n_per_row, 32, src, quant_weights, qw);
+        }
+        quantize_row_iq2_kl_impl(src, qrow, (int) n_per_row, qw, wsp);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    free(wsp);
+    free(qw);
+    return nrow * row_size;
+}
+
+void quantize_row_iq2_kl_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT row, int64_t k) {
+    assert(k % QK_K == 0);
+    quantize_iq2_kl(x, row, 1, k, NULL);
+}
+
+// MC_IK_NEW_QUANTIZERS
+
 // =============================== 2.5625 bpw
 
 static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n, const float * GGML_RESTRICT quant_weights) {
@@ -5827,6 +7661,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         return false;
     }
 
+    if (type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ5_KS || type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ2_KS || type == GGML_TYPE_IQ2_KL) {
+        return true;    // modchip: f32 row scales between the blocks, no fp16 fields and the row length is not known here
+    }
+
     if (nbytes % ggml_type_size(type) != 0) {
         fprintf(stderr, "%s: invalid size %zu for type %s (type size = %zu)\n", __func__, nbytes, ggml_type_name(type), ggml_type_size(type));
         return false;
@@ -6077,6 +7915,26 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_XS:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_xs, data, nb);
+            } break;
+        case GGML_TYPE_IQ4_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ2_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq2_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ6_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq6_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ5_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq5_k, data, nb);
+            } break;
+        case GGML_TYPE_IQ3_K:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq3_k, data, nb);
             } break;
         case GGML_TYPE_IQ4_NL:
             {

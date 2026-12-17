@@ -439,6 +439,66 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IQ4_K] = {
+        .from_float               = quantize_row_iq4_k,
+        .vec_dot                  = ggml_vec_dot_iq4_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ5_KS] = {
+        .from_float               = quantize_row_iq5_ks,
+        .vec_dot                  = ggml_vec_dot_iq5_ks_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ4_KS] = {
+        .from_float               = quantize_row_iq4_ks,
+        .vec_dot                  = ggml_vec_dot_iq4_ks_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ3_K] = {
+        .from_float               = quantize_row_iq3_k,
+        .vec_dot                  = ggml_vec_dot_iq3_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ3_KS] = {
+        .from_float               = quantize_row_iq3_ks,
+        .vec_dot                  = ggml_vec_dot_iq3_ks_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ5_K] = {
+        .from_float               = quantize_row_iq5_k,
+        .vec_dot                  = ggml_vec_dot_iq5_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ6_K] = {
+        .from_float               = quantize_row_iq6_k,
+        .vec_dot                  = ggml_vec_dot_iq6_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ2_KS] = {
+        .from_float               = quantize_row_iq2_ks,
+        .vec_dot                  = ggml_vec_dot_iq2_ks_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ2_K] = {
+        .from_float               = quantize_row_iq2_k,
+        .vec_dot                  = ggml_vec_dot_iq2_k_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ2_KL] = {
+        .from_float               = quantize_row_iq2_kl,
+        .vec_dot                  = ggml_vec_dot_iq2_kl_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q8_K] = {
         .from_float               = quantize_row_q8_K,
     },
@@ -1549,6 +1609,76 @@ static inline void ggml_get_vec_dot_multi(
             *out_1x2 = ggml_vec_dot_iq4_xs_q8_K_1x2;
 #endif
             break;
+        case GGML_TYPE_IQ4_KS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq4_ks_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq4_ks_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq4_ks_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ4_K:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq4_k_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq4_k_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq4_k_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ5_KS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq5_ks_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq5_ks_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq5_ks_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ2_KL:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq2_kl_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq2_kl_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq2_kl_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ2_K:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq2_k_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq2_k_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq2_k_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ2_KS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq2_ks_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq2_ks_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq2_ks_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ6_K:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq6_k_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq6_k_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq6_k_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ5_K:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq5_k_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq5_k_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq5_k_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ3_K:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq3_k_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq3_k_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq3_k_q8_K_1x2;
+#endif
+            break;
+        case GGML_TYPE_IQ3_KS:
+#if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
+            *out_1x4 = ggml_vec_dot_iq3_ks_q8_K_1x4;
+            *out_1x3 = ggml_vec_dot_iq3_ks_q8_K_1x3;
+            *out_1x2 = ggml_vec_dot_iq3_ks_q8_K_1x2;
+#endif
+            break;
         case GGML_TYPE_IQ3_S:
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
             if (modchip_iq3_multi_enabled()) {
@@ -1677,6 +1807,16 @@ static inline ggml_gemm_panel_t ggml_get_gemm_panel(enum ggml_type type) {
         case GGML_TYPE_Q4_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q4_K_q8_K   : NULL;
         case GGML_TYPE_Q5_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q5_K_q8_K   : NULL;
         case GGML_TYPE_IQ4_XS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_xs_q8_K : NULL;
+        case GGML_TYPE_IQ4_KS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_ks_q8_K : NULL;
+        case GGML_TYPE_IQ4_K:  return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_k_q8_K  : NULL;
+        case GGML_TYPE_IQ5_KS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq5_ks_q8_K : NULL;
+        case GGML_TYPE_IQ2_KL: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq2_kl_q8_K : NULL;
+        case GGML_TYPE_IQ2_K:  return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq2_k_q8_K : NULL;
+        case GGML_TYPE_IQ2_KS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq2_ks_q8_K : NULL;
+        case GGML_TYPE_IQ6_K:  return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq6_k_q8_K : NULL;
+        case GGML_TYPE_IQ5_K:  return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq5_k_q8_K : NULL;
+        case GGML_TYPE_IQ3_K:  return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq3_k_q8_K : NULL;
+        case GGML_TYPE_IQ3_KS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq3_ks_q8_K : NULL;
         case GGML_TYPE_Q6_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q6_K_q8_K   : NULL;
         case GGML_TYPE_IQ3_S:   return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq3_s_q8_K   : NULL;
         case GGML_TYPE_IQ3_XXS: return modchip_iq3_panel_enabled() && modchip_iq3_multi_enabled() ? ggml_gemm_panel_iq3_xxs_q8_K : NULL;
@@ -1766,7 +1906,17 @@ static inline int modchip_panel_min_cols_ev(enum ggml_type type, int64_t ne00, i
         case GGML_TYPE_Q6_K:   return ev >= 2 ? ev : ev == 1 ? 9 : (ne00 <= 1024 ? 2 : 5);
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_IQ4_XS: return ev >= 2 ? ev : ev == 1 ? 5 : 2;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_KS:
+        case GGML_TYPE_IQ3_K:
+        case GGML_TYPE_IQ3_KS:
+        case GGML_TYPE_IQ5_K:
+        case GGML_TYPE_IQ6_K:
+        case GGML_TYPE_IQ2_KS:
+        case GGML_TYPE_IQ2_K:
+        case GGML_TYPE_IQ2_KL:
+        case GGML_TYPE_IQ5_KS:
+        case GGML_TYPE_IQ4_K:  return ev >= 2 ? ev : ev == 1 ? 5 : 2;
 #if MC_KQUANT_PANEL_BUILT
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ3_XXS:
@@ -1875,7 +2025,14 @@ static inline bool modchip_mul_mat_prefer_kq_panel(const struct ggml_tensor * ds
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     if (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
-        src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ3_XXS &&
+        src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_IQ4_KS && src0->type != GGML_TYPE_IQ4_K && src0->type != GGML_TYPE_IQ5_KS &&
+        src0->type != GGML_TYPE_IQ2_KL &&
+        src0->type != GGML_TYPE_IQ2_K &&
+        src0->type != GGML_TYPE_IQ2_KS &&
+        src0->type != GGML_TYPE_IQ6_K &&
+        src0->type != GGML_TYPE_IQ5_K &&
+        src0->type != GGML_TYPE_IQ3_K && src0->type != GGML_TYPE_IQ3_KS &&
+        src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ3_XXS &&
         src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ2_S &&
         src0->type != GGML_TYPE_IQ1_M) {
         return false;

@@ -477,6 +477,129 @@ typedef struct {
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2, "wrong iq4_xs block size/padding");
 
+// modchip: iq4_ks of ik_llama.cpp. A row is one f32 scale d, then its blocks. A sub-block of 32 weights has one byte:
+// ls = (byte & 254) - 127 (odd, -127..127) and bit 0 picks the value table, kvalues_iq4nl or kvalues_iq4nl + 4.
+// weight = d * ls * value
+typedef struct {
+    uint8_t  scales[QK_K/32];
+    uint8_t  qs[QK_K/2];
+} block_iq4_ks;
+static_assert(sizeof(block_iq4_ks) == QK_K/32 + QK_K/2, "wrong iq4_ks block size/padding");
+
+// modchip: iq5_ks of ik_llama.cpp. As iq4_ks (row scale, one byte per sub-block of 32 weights), with 5-bit codes packed
+// as in q5_K: the 32 bytes at qs + 32c hold the low 4 bits of sub-block 2c (low nibbles) and 2c + 1 (high nibbles),
+// bit s of qh[j] is the 5th bit of weight j of sub-block s. The value table is kvalues_iq5nl or kvalues_iq5nl + 2.
+typedef struct {
+    uint8_t  scales[QK_K/32];
+    uint8_t  qs[QK_K/2];
+    uint8_t  qh[QK_K/8];
+} block_iq5_ks;
+static_assert(sizeof(block_iq5_ks) == QK_K/32 + QK_K/2 + QK_K/8, "wrong iq5_ks block size/padding");
+
+// modchip: iq4_k of ik_llama.cpp. 16 sub-blocks of 16 weights, each with a 6-bit scale (ls - 32: low 4 bits in the
+// nibbles of scales_l, high 2 bits in scales_h, 2 per sub-block) and one bit of extra that picks the value table,
+// kvalues_iq4nl or kvalues_iq4nl + 4. Byte j of the 32-group g holds weight 32g + j (low nibble, sub-block 2g) and
+// weight 32g + 16 + j (high nibble, sub-block 2g + 1). weight = d * (ls - 32) * value
+typedef struct {
+    ggml_half d;
+    uint16_t extra;
+    uint8_t  scales_h[QK_K/64];
+    uint8_t  scales_l[QK_K/32];
+    uint8_t  qs[QK_K/2];
+} block_iq4_k;
+static_assert(sizeof(block_iq4_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/32 + QK_K/2, "wrong iq4_k block size/padding");
+
+// modchip: iq3_k of ik_llama.cpp. 16 sub-blocks of 16 weights, 3-bit codes: the 32 bytes at qs + 32p hold 2 bits of the
+// 32-groups 4p..4p+3 (field g % 4 of byte j is weight j of group g; j < 16 is sub-block 2g, the rest 2g + 1), bit g of
+// qh[j] is the 3rd bit of weight j of group g. Sub-block t: scale 2 * (nibble t of scales_l) + 1, negative when bit t of
+// scales_h is set; bit t of extra picks the value table, kvalues_iq3nl or kvalues_iq3nl + 8 (the first + 4).
+// weight = d * scale * value
+typedef struct {
+    ggml_half d;
+    uint16_t extra;
+    uint16_t scales_h;
+    uint8_t  scales_l[QK_K/32];
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/8];
+} block_iq3_k;
+static_assert(sizeof(block_iq3_k) == sizeof(ggml_half) + 2*sizeof(uint16_t) + QK_K/32 + QK_K/4 + QK_K/8, "wrong iq3_k block size/padding");
+
+// modchip: iq3_ks of ik_llama.cpp. A row is one f16 scale d, then its blocks. 8 sub-blocks of 32 weights with the codes
+// of iq3_k (sub-block s = 32-group s). Scale of sub-block s: ((nibble s / 4 of scales[s % 4]) | bit s of extra << 4) - 16;
+// bit 8 + s of extra picks the value table. weight = d * scale * value
+typedef struct {
+    uint16_t extra;
+    uint8_t  scales[QK_K/64];
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/8];
+} block_iq3_ks;
+static_assert(sizeof(block_iq3_ks) == sizeof(uint16_t) + QK_K/64 + QK_K/4 + QK_K/8, "wrong iq3_ks block size/padding");
+
+// modchip: iq5_k of ik_llama.cpp. The head of iq4_k (16 sub-blocks of 16 weights: 6-bit scales, a bit of extra for the
+// value table) and the codes of iq5_ks: nibble g % 2 of qs[32 * (g / 2) + j] and bit g of qh[j] are weight j of the
+// 32-group g (j < 16 is sub-block 2g, the rest 2g + 1). The value table is kvalues_iq5nl or kvalues_iq5nl + 2.
+// weight = d * (ls - 32) * value
+typedef struct {
+    ggml_half d;
+    uint16_t extra;
+    uint8_t  scales_h[QK_K/64];
+    uint8_t  scales_l[QK_K/32];
+    uint8_t  qs[QK_K/2];
+    uint8_t  qh[QK_K/8];
+} block_iq5_k;
+static_assert(sizeof(block_iq5_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/32 + QK_K/2 + QK_K/8, "wrong iq5_k block size/padding");
+
+// modchip: iq6_k of ik_llama.cpp. 16 sub-blocks of 16 weights with a signed 8-bit scale each; bit t of extra picks the
+// value table of sub-block t (kvalues_iq6nl or kvalues_iq6nl + 1). 6-bit codes: for the 32-group g and j < 32 (j < 16 is
+// sub-block 2g, the rest 2g + 1) the low 4 bits are nibble g % 2 of qs[32 * (g / 2) + j], the high 2 bits are bits
+// 2 * (g % 4), 2 * (g % 4) + 1 of qh[32 * (g / 4) + j]. weight = d * scales[t] * value.
+// The values are the integers of kvalues_iq6nl everywhere here (quantizer, dequantizer, dot products, panels).
+// ik_llama.cpp: its quantizer and its SIMD kernels use the same integers, its scalar dequantizer uses the cubic these
+// integers are the rounding of (up to 0.49 away from them).
+typedef struct {
+    ggml_half d;
+    uint16_t extra;
+    int8_t   scales[QK_K/16];
+    uint8_t  qs[QK_K/2];
+    uint8_t  qh[QK_K/4];
+} block_iq6_k;
+static_assert(sizeof(block_iq6_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/16 + QK_K/2 + QK_K/4, "wrong iq6_k block size/padding");
+
+// modchip: iq2_ks of ik_llama.cpp. A row is its scale d (16-bit float) followed by these blocks. 8 sub-blocks of 32
+// weights. Sub-block s: the 5-bit scale is nibble s % 2 of scales[s / 2] with bit 8 + s of extra on top, bit s of
+// extra picks the value table (kvalues_iq2nl or kvalues_iq2nl + 4, the first + 5); the 2-bit code of weight j is field
+// s % 4 of qs[32 * (s / 4) + j]. weight = d * (ls - 16) * value
+typedef struct {
+    uint16_t extra;
+    uint8_t  scales[QK_K/64];
+    uint8_t  qs[QK_K/4];
+} block_iq2_ks;
+static_assert(sizeof(block_iq2_ks) == sizeof(uint16_t) + QK_K/64 + QK_K/4, "wrong iq2_ks block size/padding");
+
+// modchip: iq2_k of ik_llama.cpp. 16 sub-blocks of 16 weights. Sub-block t: the scale is nibble t % 2 of scales[t / 2]
+// minus 8, bit t of extra picks the value table (kvalues_iq2nl or kvalues_iq2nl + 4); with g = t / 2 the 2-bit code of
+// weight j (0..15) is field g % 4 of qs[32 * (g / 4) + 16 * (t % 2) + j]. weight = d * (nibble - 8) * value
+typedef struct {
+    ggml_half d;
+    uint16_t extra;
+    uint8_t  scales[QK_K/32];
+    uint8_t  qs[QK_K/4];
+} block_iq2_k;
+static_assert(sizeof(block_iq2_k) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/32 + QK_K/4, "wrong iq2_k block size/padding");
+
+// modchip: iq2_kl of ik_llama.cpp. A row is its scale d (16-bit float) followed by these blocks. 8 sub-blocks of 32
+// weights; a 5-bit code per pair of weights picks one of 32 pairs of values (kvalues_iq2kl: 32 of the 64 pairs of the 8
+// values of iq3_ks). Sub-block s: the 6-bit scale is nibble s / 4 of scales_l[s % 4] with bits 2s, 2s + 1 of scales_h on
+// top; the code of the weights 2j, 2j + 1 (j < 16) is nibble s % 2 of qs[16 * (s / 2) + j] with bit s of qh[j] on top.
+// weights 2j, 2j + 1 = d * (ls - 32) * (kvalues_iq2kl[code], kvalues_iq2kl[32 + code])
+typedef struct {
+    uint16_t scales_h;
+    uint8_t  scales_l[QK_K/64];
+    uint8_t  qs[QK_K/4];
+    uint8_t  qh[QK_K/16];
+} block_iq2_kl;
+static_assert(sizeof(block_iq2_kl) == sizeof(uint16_t) + QK_K/64 + QK_K/4 + QK_K/16, "wrong iq2_kl block size/padding");
+
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
 
@@ -1132,6 +1255,39 @@ GGML_TABLE_BEGIN(uint32_t, iq3s_grid, 512)
     0x0f030509, 0x0f030907, 0x0f03090b, 0x0f050103, 0x0f050109, 0x0f050301, 0x0f05030d, 0x0f050503,
     0x0f050701, 0x0f050b03, 0x0f070105, 0x0f070705, 0x0f07070b, 0x0f070b07, 0x0f090103, 0x0f09010b,
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
+GGML_TABLE_END()
+
+// modchip: the 32 values of the 5-bit formats of ik_llama.cpp (its iq5nl_values; the second table is this one + 2)
+GGML_TABLE_BEGIN(int8_t, kvalues_iq5nl, 32)
+    -126, -114, -103, -92, -83, -74, -65, -57, -50, -43, -36, -30, -24, -18, -12, -6,
+      -1,    5,   11,  17,  23,  29,  36,  43,  51,  59,  68,  77,  87,  97, 109, 121,
+GGML_TABLE_END()
+
+// modchip: the 8 values of the 3-bit formats of ik_llama.cpp and the same + 4 (its iq3nl_values)
+// modchip: the values of iq6_k (ik_llama.cpp, iq6nl_values): round(-127 + q * (6.2568 + q * (-0.11218 + q * 0.0011972)))
+GGML_TABLE_BEGIN(int8_t, kvalues_iq6nl, 64)
+    -127, -121, -115, -109, -104,  -98,  -93,  -88,  -84,  -79,  -74,  -70,  -66,  -62,  -58,  -54,
+     -51,  -47,  -44,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -13,  -11,   -8,   -5,
+      -2,    0,    3,    6,    9,   12,   14,   17,   20,   23,   27,   30,   33,   36,   40,   44,
+      47,   51,   55,   59,   63,   68,   72,   77,   82,   87,   92,   98,  103,  109,  115,  121,
+GGML_TABLE_END()
+
+// modchip: the values of iq2_ks and iq2_k (ik_llama.cpp, iq2nl_values): 4 values, then the same + 5
+GGML_TABLE_BEGIN(int8_t, kvalues_iq2nl, 8)
+    -31, -13, 1, 17, -26, -8, 6, 22,
+GGML_TABLE_END()
+
+// modchip: the pairs of values of iq2_kl (ik_llama.cpp, the two bytes of iq2kl_values): the first value of the 32
+// pairs, then the second value
+GGML_TABLE_BEGIN(int8_t, kvalues_iq2kl, 64)
+    -63, -63, -40, -40, -40, -40, -23, -23, -23, -23, -23, -10, -10, -10, -10,   1,
+      1,   1,   1,   1,  13,  13,  13,  13,  13,  28,  28,  28,  28,  28,  47,  47,
+    -23,  13, -63, -10,  13,  47, -40, -23,   1,  13,  28, -63,   1,  13,  47, -23,
+    -10,   1,  13,  28, -40, -23, -10,   1,  13, -63, -23,   1,  28,  47, -23,  13,
+GGML_TABLE_END()
+
+GGML_TABLE_BEGIN(int8_t, kvalues_iq3nl, 16)
+    -63, -40, -23, -10, 1, 13, 28, 47,   -59, -36, -19, -6, 5, 17, 32, 51,
 GGML_TABLE_END()
 
 // TODO: fix name to kvalues_iq4_nl
