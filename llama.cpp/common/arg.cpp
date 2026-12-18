@@ -286,6 +286,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
+    GGML_TYPE_NVFP4,   // the KV format Qwen4 was trained for (QSA layers; with MODCHIP_IDX_TYPE=q8_0 and LLAMA_ATTN_ROT_DISABLE=1)
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,

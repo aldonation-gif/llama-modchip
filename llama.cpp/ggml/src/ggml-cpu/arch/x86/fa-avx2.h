@@ -175,27 +175,75 @@ static inline void fa_avx2_scale_f32(int64_t n, float * GGML_RESTRICT y, float s
     }
 }
 
-// Shared K-row dot product across G (1..4) Q8_0 query heads for GQA decode.
-template <int G>
+// modchip: the UE4M3 scales of NVFP4 as ggml_ue4m3_to_fp32 gives them, from a table (that one calls ldexpf)
+static inline const float * fa_ue4m3_lut() {
+    static const struct lut_t {
+        float v[256];
+        lut_t() {
+            for (int i = 0; i < 256; ++i) {
+                v[i] = ggml_ue4m3_to_fp32((uint8_t) i);
+            }
+        }
+    } t;
+    return t.v;
+}
+
+// modchip: the K/V cache types with int8 paths: 0 q8_0, 1 q4_0, 2 nvfp4; -1 none
+static inline int fa_avx2_kv_i8_kind(ggml_type t) {
+    return t == GGML_TYPE_Q8_0 ? 0 : t == GGML_TYPE_Q4_0 ? 1 : t == GGML_TYPE_NVFP4 ? 2 : -1;
+}
+
+// modchip: the 32 values ib*32.. of a q8_0 / q4_0 / nvfp4 (KT 0/1/2) row as int8 in value order, exact, and their scales
+// per int32 lane of a vpdpbusd over them: lanes 0-3 hold values 0-15, lanes 4-7 values 16-31 (the two NVFP4 groups of
+// 16). q4_0: nibble - 8. NVFP4: 2 x E2M1 in -12..12; with the scale of ggml_ue4m3_to_fp32 (which has the 0.5)
+template <int KT>
+static inline __m256i fa_avx2_row_chunk_i8(const void * vx, int64_t ib, __m256 * dv, const float * ue) {
+    if (KT == 0) {
+        const block_q8_0 * b = (const block_q8_0 *) vx + ib;
+        *dv = _mm256_set1_ps(fa_fp16_to_fp32(b->d));
+        return _mm256_loadu_si256((const __m256i *) b->qs);
+    }
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    if (KT == 1) {
+        const block_q4_0 * b = (const block_q4_0 *) vx + ib;
+        *dv = _mm256_set1_ps(fa_fp16_to_fp32(b->d));
+        const __m128i x = _mm_loadu_si128((const __m128i *) b->qs);
+        const __m256i u = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(x, 4), m4), _mm_and_si128(x, m4));
+        return _mm256_sub_epi8(u, _mm256_set1_epi8(8));
+    }
+    const block_nvfp4 * b = (const block_nvfp4 *) vx + ib/2;
+    const int c = (int) (ib & 1);
+    *dv = _mm256_set_m128(_mm_set1_ps(ue[b->d[2*c + 1]]), _mm_set1_ps(ue[b->d[2*c]]));
+    const __m128i x  = _mm_loadu_si128((const __m128i *) (b->qs + 16*c));
+    const __m128i lo = _mm_and_si128(x, m4);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(x, 4), m4);
+    const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+                                         0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    return _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi)));
+}
+
+// Shared K-row dot product across G (1..4) Q8_0 query heads for GQA decode. modchip: the K row q8_0, q4_0 or nvfp4 (KT),
+// converted to int8 once per 32 values for all the heads; per int32 lane the K scale (two per 32 values for nvfp4)
+template <int G, int KT>
 static inline void fa_avx2_kq_vec_dot_q8_0_gqa_t(
         int64_t DK,
         const void * GGML_RESTRICT vk,
         const void * const * q_ptrs,
         float * GGML_RESTRICT s_out) {
-    const block_q8_0 * GGML_RESTRICT bk = (const block_q8_0 *) vk;
     const block_q8_0 * bq[G];
     __m256 acc[G];
     for (int g = 0; g < G; ++g) {
         bq[g] = (const block_q8_0 *) q_ptrs[g];
         acc[g] = _mm256_setzero_ps();
     }
+    const float * ue = KT == 2 ? fa_ue4m3_lut() : nullptr;
     const int64_t nb = DK / QK8_0;
 #if !defined(__AVXVNNI__)
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     for (int64_t ib = 0; ib < nb; ++ib) {
-        const float dk = fa_fp16_to_fp32(bk[ib].d);
-        const __m256i qk = _mm256_loadu_si256((const __m256i *) bk[ib].qs);
+        __m256 dk;
+        const __m256i qk = fa_avx2_row_chunk_i8<KT>(vk, ib, &dk, ue);
         const __m256i ak = _mm256_sign_epi8(qk, qk);
         for (int g = 0; g < G; ++g) {
             const float dq = fa_fp16_to_fp32(bq[g][ib].d);
@@ -207,7 +255,7 @@ static inline void fa_avx2_kq_vec_dot_q8_0_gqa_t(
             const __m256i dot16 = _mm256_maddubs_epi16(ak, sq);
             const __m256i dot32 = _mm256_madd_epi16(dot16, ones);
 #endif
-            acc[g] = _mm256_fmadd_ps(_mm256_set1_ps(dk * dq), _mm256_cvtepi32_ps(dot32), acc[g]);
+            acc[g] = _mm256_fmadd_ps(_mm256_mul_ps(dk, _mm256_set1_ps(dq)), _mm256_cvtepi32_ps(dot32), acc[g]);
         }
     }
     for (int g = 0; g < G; ++g) {
@@ -215,17 +263,29 @@ static inline void fa_avx2_kq_vec_dot_q8_0_gqa_t(
     }
 }
 
+template <int KT>
+static inline void fa_avx2_kq_vec_dot_gqa_kt(int64_t DK, const void * vk, const void * const * q_ptrs, int g_cnt, float * s_out) {
+    switch (g_cnt) {
+        case 1: fa_avx2_kq_vec_dot_q8_0_gqa_t<1, KT>(DK, vk, q_ptrs, s_out); return;
+        case 2: fa_avx2_kq_vec_dot_q8_0_gqa_t<2, KT>(DK, vk, q_ptrs, s_out); return;
+        case 3: fa_avx2_kq_vec_dot_q8_0_gqa_t<3, KT>(DK, vk, q_ptrs, s_out); return;
+        case 4: fa_avx2_kq_vec_dot_q8_0_gqa_t<4, KT>(DK, vk, q_ptrs, s_out); return;
+        default: break;
+    }
+}
+
+// kind: fa_avx2_kv_i8_kind of the K type (0..2); the queries are q8_0
 static inline void fa_avx2_kq_vec_dot_q8_0_gqa(
         int64_t DK,
         const void * GGML_RESTRICT vk,
         const void * const * q_ptrs,
         int g_cnt,
-        float * GGML_RESTRICT s_out) {
-    switch (g_cnt) {
-        case 1: fa_avx2_kq_vec_dot_q8_0_gqa_t<1>(DK, vk, q_ptrs, s_out); return;
-        case 2: fa_avx2_kq_vec_dot_q8_0_gqa_t<2>(DK, vk, q_ptrs, s_out); return;
-        case 3: fa_avx2_kq_vec_dot_q8_0_gqa_t<3>(DK, vk, q_ptrs, s_out); return;
-        case 4: fa_avx2_kq_vec_dot_q8_0_gqa_t<4>(DK, vk, q_ptrs, s_out); return;
+        float * GGML_RESTRICT s_out,
+        int kind = 0) {
+    switch (kind) {
+        case 0: fa_avx2_kq_vec_dot_gqa_kt<0>(DK, vk, q_ptrs, g_cnt, s_out); return;
+        case 1: fa_avx2_kq_vec_dot_gqa_kt<1>(DK, vk, q_ptrs, g_cnt, s_out); return;
+        case 2: fa_avx2_kq_vec_dot_gqa_kt<2>(DK, vk, q_ptrs, g_cnt, s_out); return;
         default: break;
     }
 }
@@ -341,6 +401,25 @@ static inline bool fa_avx2_dequant_row(ggml_type type, const void * GGML_RESTRIC
                 _mm256_storeu_ps(y + 8,  _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), vd));
                 _mm256_storeu_ps(y + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), vd));
                 _mm256_storeu_ps(y + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), vd));
+            }
+            return true;
+        }
+        case GGML_TYPE_NVFP4: {
+            // 64 values: 4 groups of 16 E2M1 values (8 low nibbles, then 8 high nibbles), one UE4M3 scale each
+            if ((n % QK_NVFP4) != 0) return false;
+            const block_nvfp4 * GGML_RESTRICT b = (const block_nvfp4 *) src;
+            const __m128i lut  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+            const __m128i m4   = _mm_set1_epi8(0x0F);
+            for (int64_t i = 0; i < n / QK_NVFP4; ++i) {
+                for (int s = 0; s < 4; ++s) {
+                    const __m256  vd = _mm256_set1_ps(fa_ue4m3_lut()[b[i].d[s]]);
+                    const __m128i q  = _mm_loadl_epi64((const __m128i *) (b[i].qs + s * 8));
+                    const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+                    const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+                    float * y = dst + i * 64 + s * 16;
+                    _mm256_storeu_ps(y + 0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), vd));
+                    _mm256_storeu_ps(y + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), vd));
+                }
             }
             return true;
         }
@@ -555,6 +634,29 @@ static inline bool fa_avx2_vec_mad_q_f32_gqa_t(
             }
             return true;
         }
+        case GGML_TYPE_NVFP4: {
+            // 4 groups of 16 E2M1 values per 64-value block (8 low nibbles, then 8 high nibbles), one UE4M3 scale each
+            if ((n % QK_NVFP4) != 0) return false;
+            const block_nvfp4 * GGML_RESTRICT b = (const block_nvfp4 *) vx;
+            const float * ue = fa_ue4m3_lut();
+            const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+            const __m128i m4  = _mm_set1_epi8(0x0F);
+            for (int64_t i = 0; i < n / QK_NVFP4; ++i) {
+                for (int s = 0; s < 4; ++s) {
+                    const float   d  = ue[b[i].d[s]];
+                    const __m128i q  = _mm_loadl_epi64((const __m128i *) (b[i].qs + s * 8));
+                    const __m256  f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(q, m4))));
+                    const __m256  f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4))));
+                    for (int g = 0; g < G; ++g) {
+                        const __m256 va = _mm256_set1_ps(vs[g] * d);
+                        float * yi = y_ptrs[g] + i * 64 + s * 16;
+                        _mm256_storeu_ps(yi + 0, _mm256_fmadd_ps(f0, va, _mm256_loadu_ps(yi + 0)));
+                        _mm256_storeu_ps(yi + 8, _mm256_fmadd_ps(f1, va, _mm256_loadu_ps(yi + 8)));
+                    }
+                }
+            }
+            return true;
+        }
         case GGML_TYPE_Q4_1: {
             if ((n % QK4_1) != 0) return false;
             const block_q4_1 * GGML_RESTRICT b = (const block_q4_1 *) vx;
@@ -687,14 +789,31 @@ static inline bool fa_avx2_vec_mad_q_f32_gqa_t(
 // scale va = vs[m][g] * d and the FMAs of fa_avx2_vec_mad_q_f32_gqa_t, with the 2 x G accumulators of 16 floats kept in
 // registers across the rows. n % 32 == 0, nm <= 8. LD8 (MODCHIP_FA_DEC_VLOAD): each half of 8 int8 is loaded by its
 // vpmovsxbd (no 16-byte load + psrldq) and va is broadcast from memory: same values, fewer shuffle uops.
-template <int G, bool LD8>
+// modchip: VT 1 (q4_0) and 2 (nvfp4) rows the same way, their 16 values of a half converted to int8 and then to float as the
+// q8_0 ones (exact); nvfp4 has one scale per half (group of 16), so va per half.
+template <int G, bool LD8, int VT>
 static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_ptrs, const char * const * vrow,
                                                     const float (*vs)[GGML_FA_GQA_MAX], int nm) {
     const int64_t nb = n / QK8_0;
+    const float * ue = VT == 2 ? fa_ue4m3_lut() : nullptr;
+    const __m128i m4  = _mm_set1_epi8(0x0F);
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     for (int64_t i = 0; i < nb; ++i) {
         float va[8][G];
+        float vb[8][G];      // nvfp4: the second half
         for (int m = 0; m < nm; ++m) {
-            const float d = fa_fp16_to_fp32(((const block_q8_0 *) vrow[m])[i].d);
+            if (VT == 2) {
+                const block_nvfp4 * b = (const block_nvfp4 *) vrow[m] + i/2;
+                const float d0 = ue[b->d[2*(i & 1)]];
+                const float d1 = ue[b->d[2*(i & 1) + 1]];
+                for (int g = 0; g < G; ++g) {
+                    va[m][g] = vs[m][g] * d0;
+                    vb[m][g] = vs[m][g] * d1;
+                }
+                continue;
+            }
+            const float d = VT == 1 ? fa_fp16_to_fp32(((const block_q4_0 *) vrow[m])[i].d)
+                                    : fa_fp16_to_fp32(((const block_q8_0 *) vrow[m])[i].d);
             for (int g = 0; g < G; ++g) {
                 va[m][g] = vs[m][g] * d;
             }
@@ -706,18 +825,29 @@ static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_
                 acc[g][1] = _mm256_loadu_ps(y_ptrs[g] + i*32 + h*16 + 8);
             }
             for (int m = 0; m < nm; ++m) {
-                const int8_t * qs = ((const block_q8_0 *) vrow[m])[i].qs + h*16;
                 __m256 f0, f1;
-                if (LD8) {
+                if (VT == 1) {
+                    const __m128i x = _mm_loadu_si128((const __m128i *) ((const block_q4_0 *) vrow[m])[i].qs);
+                    const __m128i q = _mm_sub_epi8(_mm_and_si128(h ? _mm_srli_epi16(x, 4) : x, m4), _mm_set1_epi8(8));
+                    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
+                } else if (VT == 2) {
+                    const __m128i x = _mm_loadl_epi64((const __m128i *) (((const block_nvfp4 *) vrow[m] + i/2)->qs + (2*(i & 1) + h)*8));
+                    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(x, m4))));
+                    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(x, 4), m4))));
+                } else if (LD8) {
+                    const int8_t * qs = ((const block_q8_0 *) vrow[m])[i].qs + h*16;
                     f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) qs)));
                     f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (qs + 8))));
                 } else {
+                    const int8_t * qs = ((const block_q8_0 *) vrow[m])[i].qs + h*16;
                     const __m128i q = _mm_loadu_si128((const __m128i *) qs);
                     f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
                     f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
                 }
+                const float (*vam)[G] = (VT == 2 && h) ? vb : va;
                 for (int g = 0; g < G; ++g) {
-                    const __m256 vva = LD8 ? _mm256_broadcast_ss(&va[m][g]) : _mm256_set1_ps(va[m][g]);
+                    const __m256 vva = LD8 ? _mm256_broadcast_ss(&vam[m][g]) : _mm256_set1_ps(vam[m][g]);
                     acc[g][0] = _mm256_fmadd_ps(f0, vva, acc[g][0]);
                     acc[g][1] = _mm256_fmadd_ps(f1, vva, acc[g][1]);
                 }
@@ -730,23 +860,35 @@ static inline void fa_avx2_vec_mad_q8_0_gqa_rows_t(int64_t n, float * const * y_
     }
 }
 
-static inline bool fa_avx2_vec_mad_q8_0_gqa_rows(int g_cnt, int64_t n, float * const * y_ptrs, const char * const * vrow,
-                                                 const float (*vs)[GGML_FA_GQA_MAX], int nm, bool ld8) {
-    if ((n % QK8_0) != 0 || nm > 8) return false;
+template <int VT>
+static inline bool fa_avx2_vec_mad_gqa_rows_vt(int g_cnt, int64_t n, float * const * y_ptrs, const char * const * vrow,
+                                               const float (*vs)[GGML_FA_GQA_MAX], int nm, bool ld8) {
     if (ld8) {
         switch (g_cnt) {
-            case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, true>(n, y_ptrs, vrow, vs, nm); return true;
-            case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, true>(n, y_ptrs, vrow, vs, nm); return true;
-            case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, true>(n, y_ptrs, vrow, vs, nm); return true;
-            case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, true>(n, y_ptrs, vrow, vs, nm); return true;
+            case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, true, VT>(n, y_ptrs, vrow, vs, nm); return true;
+            case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, true, VT>(n, y_ptrs, vrow, vs, nm); return true;
+            case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, true, VT>(n, y_ptrs, vrow, vs, nm); return true;
+            case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, true, VT>(n, y_ptrs, vrow, vs, nm); return true;
             default: return false;
         }
     }
     switch (g_cnt) {
-        case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, false>(n, y_ptrs, vrow, vs, nm); return true;
-        case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, false>(n, y_ptrs, vrow, vs, nm); return true;
-        case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, false>(n, y_ptrs, vrow, vs, nm); return true;
-        case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, false>(n, y_ptrs, vrow, vs, nm); return true;
+        case 1: fa_avx2_vec_mad_q8_0_gqa_rows_t<1, false, VT>(n, y_ptrs, vrow, vs, nm); return true;
+        case 2: fa_avx2_vec_mad_q8_0_gqa_rows_t<2, false, VT>(n, y_ptrs, vrow, vs, nm); return true;
+        case 3: fa_avx2_vec_mad_q8_0_gqa_rows_t<3, false, VT>(n, y_ptrs, vrow, vs, nm); return true;
+        case 4: fa_avx2_vec_mad_q8_0_gqa_rows_t<4, false, VT>(n, y_ptrs, vrow, vs, nm); return true;
+        default: return false;
+    }
+}
+
+// kind: fa_avx2_kv_i8_kind of the V type (0..2)
+static inline bool fa_avx2_vec_mad_q8_0_gqa_rows(int g_cnt, int64_t n, float * const * y_ptrs, const char * const * vrow,
+                                                 const float (*vs)[GGML_FA_GQA_MAX], int nm, bool ld8, int kind = 0) {
+    if ((n % (kind == 2 ? 64 : QK8_0)) != 0 || nm > 8) return false;
+    switch (kind) {
+        case 0: return fa_avx2_vec_mad_gqa_rows_vt<0>(g_cnt, n, y_ptrs, vrow, vs, nm, ld8);
+        case 1: return fa_avx2_vec_mad_gqa_rows_vt<1>(g_cnt, n, y_ptrs, vrow, vs, nm, ld8);
+        case 2: return fa_avx2_vec_mad_gqa_rows_vt<2>(g_cnt, n, y_ptrs, vrow, vs, nm, ld8);
         default: return false;
     }
 }

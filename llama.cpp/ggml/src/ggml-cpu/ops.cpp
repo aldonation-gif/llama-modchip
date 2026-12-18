@@ -10731,8 +10731,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
     const char * k_head_base = (const char *) k->data + (ik2*nbk2 + ik3*nbk3);
     const char * v_head_base = (const char *) v->data + (iv2*nbv2 + iv3*nbv3);
 #if GGML_FA_USE_AVX2
-    const bool k_q8_fast = (k->type == GGML_TYPE_Q8_0 && k_vec_dot_type == GGML_TYPE_Q8_0 && (DK % QK8_0) == 0);
-    const bool v_q8_rows = (v->type == GGML_TYPE_Q8_0 && (DV % QK8_0) == 0 && mc_fa_dec_vblock_enabled());
+    // modchip: the int8 K and V paths take q8_0, q4_0 and nvfp4 rows (fa_avx2_kv_i8_kind; nvfp4 needs 64 values a block)
+    const int  k_i8 = fa_avx2_kv_i8_kind(k->type);
+    const int  v_i8 = fa_avx2_kv_i8_kind(v->type);
+    const bool k_q8_fast = (k_i8 >= 0 && k_vec_dot_type == GGML_TYPE_Q8_0 && (DK % (k_i8 == 2 ? 64 : QK8_0)) == 0);
+    const bool v_q8_rows = (v_i8 >= 0 && (DV % (v_i8 == 2 ? 64 : QK8_0)) == 0 && mc_fa_dec_vblock_enabled());
     const bool v_q8_ld8  = mc_fa_dec_vload_enabled();
     const bool exp_nodn  = mc_fa_exp_ninf_enabled();
     const bool mc_fa_dec_exact = mc_fa_exact_exp_enabled();
@@ -10747,7 +10750,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
             const char * k_data = k_head_base + ik1_buf[m]*nbk1;
 #if GGML_FA_USE_AVX2
             if (k_q8_fast) {
-                fa_avx2_kq_vec_dot_q8_0_gqa(DK, k_data, Q_ptrs, g_cnt, s_buf[m]);
+                fa_avx2_kq_vec_dot_q8_0_gqa(DK, k_data, Q_ptrs, g_cnt, s_buf[m], k_i8);
             } else
 #endif
             {
@@ -10902,7 +10905,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
                 }
             }
             if (nm > 0) {
-                fa_avx2_vec_mad_q8_0_gqa_rows(g_cnt, DV, VKQ_ptrs, vrow, vsr, nm, v_q8_ld8);
+                fa_avx2_vec_mad_q8_0_gqa_rows(g_cnt, DV, VKQ_ptrs, vrow, vsr, nm, v_q8_ld8, v_i8);
             }
             return;
         }
@@ -11094,7 +11097,7 @@ static bool mc_fa_dead_skip_enabled(void) {
 }
 
 static inline bool mc_fa_dead_skip_type(ggml_type t) {
-    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0;
+    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_Q4_0;
 }
 
 // bit c set: column c < kv_tile of the packed tile mask is not -inf in some row (NaN counts as visible)
@@ -12303,7 +12306,7 @@ static bool mc_fa_qsa_rows_ok(const ggml_tensor * dst) {
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
-    auto type_ok = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0; };
+    auto type_ok = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_Q4_0; };
     const int64_t DK = k->ne[0];
     const int64_t DV = v->ne[0];
     return q->type == GGML_TYPE_F32 && type_ok(k->type) && type_ok(v->type) &&
@@ -12400,7 +12403,7 @@ static inline void mc_fa_qsa_qk(const float * Qt, const float * Kf, int64_t DK, 
 // unsigned operand: K ^ 0x80 = K + 128, and 128 times the sum of the query values of the block is taken off after. Per
 // 32 values the int32 sums become float once, times the two scales. The K rows are exact, the queries are rounded to 8
 // bits, so the output CHANGES (the logits move by a few 1e-3; KLD against BF16 and the perplexity at 32K tokens of
-// context stay the same). 0: off; unset or 1: on without AVX-512; 2: on everywhere. Needs q8_0 K, DK a multiple of 32
+// context stay the same). 0: off; unset or 1: on without AVX-512; 2: on everywhere. Needs q8_0, q4_0 or nvfp4 K, DK a multiple of 32 (nvfp4: 64)
 // and an AVX-VNNI build.
 #if defined(__AVXVNNI__)
 #define MC_FA_QSA_QK8_BUILT 1
@@ -12426,7 +12429,7 @@ static bool mc_fa_qsa_qk8_enabled(void) {
 // vpdpbusd per 4 cells, with the weights as their memory operand, in int32; once per group it is added to the double
 // sums. In this path the row's QK are all computed first, the softmax is over the whole row (no running max)
 // and its sum is added cell by cell. The V rows are exact; a weight moves by at most 1/32766 of its class's bound, so
-// the output CHANGES; same values and same default as MODCHIP_FA_QSA_QK8. Needs q8_0 V and DV a multiple of 32, up to 256.
+// the output CHANGES; same values and same default as MODCHIP_FA_QSA_QK8. Needs q8_0, q4_0 or nvfp4 V and DV a multiple of 32 (nvfp4: 64), up to 256.
 static bool mc_fa_qsa_pv8_enabled(void) {
     static const bool en = [] {
         const char * e = getenv("MODCHIP_FA_QSA_PV8");
@@ -12449,8 +12452,9 @@ static bool mc_fa_qsa_pv8_1p_enabled(void) {
     return en;
 }
 
-// Qt [DK][8 heads] -> Qi [DK/4][8 heads][4] int8, dq [DK/32][8] scales, qoff [DK/32][8] = 128 * sum of the block
-static inline void mc_fa_qsa_qk8_pack(const float * Qt, int64_t DK, int8_t * Qi, float * dq, int32_t * qoff) {
+// Qt [DK][8 heads] -> Qi [DK/4][8 heads][4] int8, dq [DK/32][8] scales, qoff [DK/32][8] = 128 * sum of the block,
+// qs16 [DK/32][8] = sum of the first 16 values of the block (for the nvfp4 K rows, one scale per 16 values)
+static inline void mc_fa_qsa_qk8_pack(const float * Qt, int64_t DK, int8_t * Qi, float * dq, int32_t * qoff, int32_t * qs16) {
     const __m256  sign = _mm256_set1_ps(-0.0f);
     const __m256i ff   = _mm256_set1_epi32(0xff);
     for (int64_t b = 0; b < DK/32; ++b) {
@@ -12473,42 +12477,101 @@ static inline void mc_fa_qsa_qk8_pack(const float * Qt, int64_t DK, int8_t * Qi,
                     _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(v2, ff), 16), _mm256_slli_epi32(v3, 24)));
             _mm256_storeu_si256((__m256i *) (Qi + (b*8 + st)*32), w);
             sum = _mm256_add_epi32(sum, _mm256_add_epi32(_mm256_add_epi32(v0, v1), _mm256_add_epi32(v2, v3)));
+            if (st == 3) {
+                _mm256_storeu_si256((__m256i *) (qs16 + b*8), sum);
+            }
         }
         _mm256_storeu_si256((__m256i *) (qoff + b*8), _mm256_slli_epi32(sum, 7));
     }
 }
 
-// NC cells: X[j] (8 heads) = the dots of the packed queries with the q8_0 K row kr[j]
-template <int NC>
-static inline void mc_fa_qsa_qk8(const int8_t * Qi, const float * dq, const int32_t * qoff, const char * const * kr,
-                                 int64_t DK, float * X) {
+// NC cells: X[j] (8 heads) = the dots of the packed queries with the K row kr[j], q8_0, (KT 1) q4_0 or (KT 2) nvfp4.
+// A q4_0 block has one fp16 scale per 32 values like q8_0 and the values nibble - 8: the nibbles are the unsigned
+// operand as they are (values 0..15 low nibbles, 16..31 high nibbles of the same 16 bytes) and 8 times the sum of the
+// query values is taken off instead of 128 times. nvfp4: the values 2 x E2M1 + 12 (0..24) in value order, converted once
+// per row and 32 values; one scale per 16 values, so the sums of st 0-3 and 4-7 are kept apart, each less 12 x the sum of
+// its 16 query values (qs16). All exact like the q8_0 rows.
+template <int NC, int KT>
+static inline void mc_fa_qsa_qk8(const int8_t * Qi, const float * dq, const int32_t * qoff, const int32_t * qs16,
+                                 const char * const * kr, int64_t DK, float * X) {
     const __m256i c80 = _mm256_set1_epi8((char) 0x80);
+    const __m256i m4  = _mm256_set1_epi8(0x0F);
+    const float * ue  = KT == 2 ? fa_ue4m3_lut() : nullptr;
+    alignas(32) uint8_t ku[KT == 2 ? NC : 1][32];
     __m256 xf[NC];
     for (int j = 0; j < NC; ++j) {
         xf[j] = _mm256_setzero_ps();
     }
     for (int64_t b = 0; b < DK/32; ++b) {
         __m256i acc[NC];
+        __m256i acc2[KT == 2 ? NC : 1];      // nvfp4: values 16..31
+        __m256  dkv[KT == 2 ? NC : 1];
         for (int j = 0; j < NC; ++j) {
             acc[j] = _mm256_setzero_si256();
+        }
+        if (KT == 2) {
+            for (int j = 0; j < NC; ++j) {
+                acc2[j] = _mm256_setzero_si256();
+                const __m256i k8 = fa_avx2_row_chunk_i8<2>(kr[j], b, &dkv[j], ue);
+                _mm256_store_si256((__m256i *) ku[j], _mm256_add_epi8(k8, _mm256_set1_epi8(12)));
+            }
         }
         for (int st = 0; st < 8; ++st) {
             const __m256i qv = _mm256_loadu_si256((const __m256i *) (Qi + (b*8 + st)*32));
             for (int j = 0; j < NC; ++j) {
                 int32_t w;
-                memcpy(&w, ((const block_q8_0 *) kr[j] + b)->qs + 4*st, sizeof(w));
-                acc[j] = _mm256_dpbusd_avx_epi32(acc[j], _mm256_xor_si256(_mm256_set1_epi32(w), c80), qv);
+                if (KT == 2) {
+                    memcpy(&w, ku[j] + 4*st, sizeof(w));
+                    if (st < 4) {
+                        acc[j] = _mm256_dpbusd_avx_epi32(acc[j], _mm256_set1_epi32(w), qv);
+                    } else {
+                        acc2[j] = _mm256_dpbusd_avx_epi32(acc2[j], _mm256_set1_epi32(w), qv);
+                    }
+                } else if (KT == 1) {
+                    memcpy(&w, ((const block_q4_0 *) kr[j] + b)->qs + 4*(st & 3), sizeof(w));
+                    const __m256i wv = _mm256_set1_epi32(w);
+                    acc[j] = _mm256_dpbusd_avx_epi32(acc[j], st < 4 ? _mm256_and_si256(wv, m4) : _mm256_and_si256(_mm256_srli_epi16(wv, 4), m4), qv);
+                } else {
+                    memcpy(&w, ((const block_q8_0 *) kr[j] + b)->qs + 4*st, sizeof(w));
+                    acc[j] = _mm256_dpbusd_avx_epi32(acc[j], _mm256_xor_si256(_mm256_set1_epi32(w), c80), qv);
+                }
             }
         }
-        const __m256i off = _mm256_loadu_si256((const __m256i *) (qoff + b*8));
+        const __m256i off0 = _mm256_loadu_si256((const __m256i *) (qoff + b*8));
         const __m256  dqv = _mm256_loadu_ps(dq + b*8);
+        if (KT == 2) {
+            // 12 x the sums of the two halves: sum = qoff / 128
+            const __m256i s0 = _mm256_loadu_si256((const __m256i *) (qs16 + b*8));
+            const __m256i s1 = _mm256_sub_epi32(_mm256_srai_epi32(off0, 7), s0);
+            const __m256i o0 = _mm256_add_epi32(_mm256_slli_epi32(s0, 3), _mm256_slli_epi32(s0, 2));
+            const __m256i o1 = _mm256_add_epi32(_mm256_slli_epi32(s1, 3), _mm256_slli_epi32(s1, 2));
+            for (int j = 0; j < NC; ++j) {
+                // the scales of the two groups: lanes 0 and 4 of dkv
+                const __m256 d0 = _mm256_permutevar8x32_ps(dkv[j], _mm256_setzero_si256());
+                const __m256 d1 = _mm256_permutevar8x32_ps(dkv[j], _mm256_set1_epi32(4));
+                xf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc[j], o0)), _mm256_mul_ps(dqv, d0), xf[j]);
+                xf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc2[j], o1)), _mm256_mul_ps(dqv, d1), xf[j]);
+            }
+            continue;
+        }
+        const __m256i off  = KT == 1 ? _mm256_srai_epi32(off0, 4) : off0;     // 8 or 128 x the sum of the block
         for (int j = 0; j < NC; ++j) {
-            const float dk = GGML_CPU_FP16_TO_FP32(((const block_q8_0 *) kr[j] + b)->d);
+            const float dk = GGML_CPU_FP16_TO_FP32(KT == 1 ? ((const block_q4_0 *) kr[j] + b)->d : ((const block_q8_0 *) kr[j] + b)->d);
             xf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc[j], off)), _mm256_mul_ps(dqv, _mm256_set1_ps(dk)), xf[j]);
         }
     }
     for (int j = 0; j < NC; ++j) {
         _mm256_storeu_ps(X + j*8, xf[j]);
+    }
+}
+// kt: fa_avx2_kv_i8_kind of the K type
+template <int NC>
+static inline void mc_fa_qsa_qk8_kt(int kt, const int8_t * Qi, const float * dq, const int32_t * qoff, const int32_t * qs16,
+                                    const char * const * kr, int64_t DK, float * X) {
+    switch (kt) {
+        case 1:  mc_fa_qsa_qk8<NC, 1>(Qi, dq, qoff, qs16, kr, DK, X); return;
+        case 2:  mc_fa_qsa_qk8<NC, 2>(Qi, dq, qoff, qs16, kr, DK, X); return;
+        default: mc_fa_qsa_qk8<NC, 0>(Qi, dq, qoff, qs16, kr, DK, X); return;
     }
 }
 #else
@@ -12549,8 +12612,9 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
     static constexpr int VB = 16;
     const int64_t ks = DK + 16;
     const int64_t vs = DV + 16;
-    // then, for MODCHIP_FA_QSA_QK8: the queries in int8 (DK*8 bytes), their scales and their offsets (DK/32*8 each)
-    const size_t n_buf = (size_t) DK*8 + DV*8 + KB*ks + VB*vs + KV_TILE_SZ*8 + DK*2 + DK/2 + 32;
+    // then, for MODCHIP_FA_QSA_QK8: the queries in int8 (DK*8 bytes), their scales, their offsets and the sums of their
+    // first 16 values of a block (DK/32*8 each)
+    const size_t n_buf = (size_t) DK*8 + DV*8 + KB*ks + VB*vs + KV_TILE_SZ*8 + DK*2 + DK/2 + DK/4 + 32;
     if (tl_buf.size() < n_buf) {
         tl_buf.resize(n_buf);
     }
@@ -12560,11 +12624,17 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
     float * Vf   = Kf   + KB*ks;
     float * X    = Vf   + VB*vs;
 #if MC_FA_QSA_QK8_BUILT
-    const bool qk8 = k->type == GGML_TYPE_Q8_0 && (DK % 32) == 0 && mc_fa_qsa_qk8_enabled();
-    const bool pv8 = v->type == GGML_TYPE_Q8_0 && (DV % 32) == 0 && DV <= 256 && mc_fa_qsa_pv8_enabled();
+    // q8_0, q4_0 and nvfp4 rows in the int8 paths (see mc_fa_qsa_qk8 and the PV sums below)
+    const int  kt  = fa_avx2_kv_i8_kind(k->type);
+    const int  vt8 = fa_avx2_kv_i8_kind(v->type);
+    const bool qk8 = kt >= 0 && (DK % (kt == 2 ? 64 : 32)) == 0 && mc_fa_qsa_qk8_enabled();
+    const bool pv8 = vt8 >= 0 && (DV % (vt8 == 2 ? 64 : 32)) == 0 && DV <= 256 && mc_fa_qsa_pv8_enabled();
+    const bool v4  = vt8 == 1;
+    const bool vnv = vt8 == 2;      // nvfp4: one scale per 16 values, so the weights of a cell per half block
     int8_t  * Qi   = (int8_t *)  (X + KV_TILE_SZ*8);
     float   * Qd   = X + KV_TILE_SZ*8 + DK*2;
     int32_t * Qoff = (int32_t *) (Qd + DK/4);
+    int32_t * Qs16 = Qoff + DK/4;
 #endif
 
     // the visible columns of the row (not -inf), in cell order, with their mask values
@@ -12611,7 +12681,7 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
         static thread_local std::vector<int32_t> tl_ti;
         if ((int64_t) tl_xr.size() < (n_vis + 8)*8) {
             tl_xr.resize((n_vis + 8)*8);
-            tl_dj.resize((n_vis + 8)*8);
+            tl_dj.resize((n_vis + 8)*16);
             tl_pm.resize(n_vis + 8);
             tl_ord.resize(n_vis + 8);
             tl_ex.resize(n_vis + 8);
@@ -12621,7 +12691,7 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
             tl_ti.resize(DV*8);
         }
         float   * XR   = tl_xr.data();
-        float   * DJ   = tl_dj.data();     // the scales of the blocks of every visible cell
+        float   * DJ   = tl_dj.data();     // the scales of the blocks of every visible cell, 16 a cell (nvfp4: of the halves)
         float   * PM   = tl_pm.data();     // the largest probability of a cell, then its size
         double  * VKQd = tl_vd.data();
         int32_t * TI   = tl_ti.data();     // the int32 sums of the groups of a class
@@ -12630,8 +12700,9 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
         const bool one_pass = mc_fa_qsa_pv8_1p_enabled();
         const int nbv = (int) (DV/32);
         uint8_t vt[G/4][256*4];      // [4 cells][value position] one byte of each cell, ^ 0x80
-        uint8_t wh[G/4][32];         // per block, [4 cells][head][4]: the high and the low 7 bits of the weights
-        uint8_t wl[G/4][32];
+        uint8_t wh[2][G/4][32];      // per block (nvfp4: and half), [4 cells][head][4]: the high and the low 7 bits of the weights
+        uint8_t wl[2][G/4][32];
+        const float * ue_lut = vnv ? fa_ue4m3_lut() : nullptr;
         const __m256i c80 = _mm256_set1_epi8((char) 0x80);
 
         for (int64_t ih = 0; ih < n_head_kv; ++ih) {
@@ -12645,7 +12716,7 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                     }
                 }
                 if (qk8) {
-                    mc_fa_qsa_qk8_pack(Qt, DK, Qi, Qd, Qoff);
+                    mc_fa_qsa_qk8_pack(Qt, DK, Qi, Qd, Qoff, Qs16);
                 }
 
                 // QK on all the visible cells
@@ -12657,11 +12728,11 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                             kr[i] = k_base + vis[j + i]*k->nb[1];
                         }
                         if (nc == 8) {
-                            mc_fa_qsa_qk8<8>(Qi, Qd, Qoff, kr, DK, XR + j*8);
+                            mc_fa_qsa_qk8_kt<8>(kt, Qi, Qd, Qoff, Qs16, kr, DK, XR + j*8);
                         } else if (nc == 4) {
-                            mc_fa_qsa_qk8<4>(Qi, Qd, Qoff, kr, DK, XR + j*8);
+                            mc_fa_qsa_qk8_kt<4>(kt, Qi, Qd, Qoff, Qs16, kr, DK, XR + j*8);
                         } else {
-                            mc_fa_qsa_qk8<1>(Qi, Qd, Qoff, kr, DK, XR + j*8);
+                            mc_fa_qsa_qk8_kt<1>(kt, Qi, Qd, Qoff, Qs16, kr, DK, XR + j*8);
                         }
                     } else {
                         for (int i = 0; i < nc; ++i) {
@@ -12700,13 +12771,32 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                 // the scales of every cell's blocks, and the size of a cell: its largest probability x its largest scale
                 float M = 0.0f;
                 for (int64_t j = 0; j < n_vis; ++j) {
-                    const block_q8_0 * r = (const block_q8_0 *) (v_base + vis[j]*v->nb[1]);
-                    uint16_t hd[8] = {};
-                    for (int b = 0; b < nbv; ++b) {
-                        memcpy(hd + b, &r[b].d, sizeof(uint16_t));
+                    const char * r = v_base + vis[j]*v->nb[1];
+                    __m256 d;
+                    if (vnv) {
+                        float dd[16] = {};
+                        for (int g = 0; g < 2*nbv; ++g) {
+                            dd[g] = ue_lut[((const block_nvfp4 *) r)[g/4].d[g % 4]];
+                        }
+                        const __m256 d0 = _mm256_loadu_ps(dd);
+                        const __m256 d1 = _mm256_loadu_ps(dd + 8);
+                        _mm256_storeu_ps(DJ + j*16, d0);
+                        _mm256_storeu_ps(DJ + j*16 + 8, d1);
+                        d = _mm256_max_ps(d0, d1);
+                    } else {
+                        uint16_t hd[8] = {};
+                        for (int b = 0; b < nbv; ++b) {
+                            if (v4) {
+                                // a q4_0 scale can be negative (d = max / -8): |d| here, the values flipped in vrow
+                                memcpy(hd + b, &((const block_q4_0 *) r)[b].d, sizeof(uint16_t));
+                                hd[b] &= 0x7FFF;
+                            } else {
+                                memcpy(hd + b, &((const block_q8_0 *) r)[b].d, sizeof(uint16_t));
+                            }
+                        }
+                        d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) hd));
+                        _mm256_storeu_ps(DJ + j*16, d);
                     }
-                    const __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) hd));
-                    _mm256_storeu_ps(DJ + j*8, d);
                     __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
                     m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
                     m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
@@ -12764,26 +12854,46 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                   for (int64_t g0 = st[e]; g0 < st[e + 1]; g0 += G) {
                     const int n  = (int) std::min<int64_t>(G, st[e + 1] - g0);
                     const int nq = (n + 3)/4;
-                    const block_q8_0 * vr[G];
+                    const char * vr[G];
                     const float * pr[G];
                     const float * dj[G];
                     for (int i = 0; i < n; ++i) {
-                        vr[i] = (const block_q8_0 *) (v_base + vis[ord[g0 + i]]*v->nb[1]);
+                        vr[i] = v_base + vis[ord[g0 + i]]*v->nb[1];
                         pr[i] = XR + (int64_t) ord[g0 + i]*8;
-                        dj[i] = DJ + (int64_t) ord[g0 + i]*8;
+                        dj[i] = DJ + (int64_t) ord[g0 + i]*16;
                     }
                     for (int i = n; i < 4*nq; ++i) {
                         vr[i] = vr[n - 1];
                     }
 
                     // the rows of 4 cells, one value of each per dword; the positions p of a block hold the values
-                    // (p & 4 ? 16 : 0) + (p >> 3)*4 + (p & 3)
+                    // (p & 4 ? 16 : 0) + (p >> 3)*4 + (p & 3). Unsigned values: q8_0 ^ 0x80, or the q4_0 nibbles in
+                    // value order (low nibbles 0..15, high 16..31), offset 8 instead of 128, or nvfp4 2 x E2M1 + 12
+                    // (offset 12)
+                    const __m128i m4x = _mm_set1_epi8(0x0F);
+                    auto vrow = [&](int i, int b) -> __m256i {
+                        if (vnv) {
+                            __m256 dummy;
+                            return _mm256_add_epi8(fa_avx2_row_chunk_i8<2>(vr[i], b, &dummy, ue_lut), _mm256_set1_epi8(12));
+                        }
+                        if (v4) {
+                            // the weights take |d| (they must be >= 0): with d < 0 the value (n - 8) d is (16 - n - 8) |d|
+                            const block_q4_0 * bb = (const block_q4_0 *) vr[i] + b;
+                            const __m128i x = _mm_loadu_si128((const __m128i *) bb->qs);
+                            const __m256i u = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(x, 4), m4x), _mm_and_si128(x, m4x));
+                            uint16_t dh;
+                            memcpy(&dh, &bb->d, sizeof(dh));
+                            const __m256i neg = _mm256_set1_epi8((char) -(int) (dh >> 15));
+                            return _mm256_blendv_epi8(u, _mm256_sub_epi8(_mm256_set1_epi8(16), u), neg);
+                        }
+                        return _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) ((const block_q8_0 *) vr[i] + b)->qs), c80);
+                    };
                     for (int qd = 0; qd < nq; ++qd) {
                         for (int b = 0; b < nbv; ++b) {
-                            const __m256i r0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) vr[4*qd + 0][b].qs), c80);
-                            const __m256i r1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) vr[4*qd + 1][b].qs), c80);
-                            const __m256i r2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) vr[4*qd + 2][b].qs), c80);
-                            const __m256i r3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) vr[4*qd + 3][b].qs), c80);
+                            const __m256i r0 = vrow(4*qd + 0, b);
+                            const __m256i r1 = vrow(4*qd + 1, b);
+                            const __m256i r2 = vrow(4*qd + 2, b);
+                            const __m256i r3 = vrow(4*qd + 3, b);
                             const __m256i t0 = _mm256_unpacklo_epi8(r0, r1);
                             const __m256i t1 = _mm256_unpackhi_epi8(r0, r1);
                             const __m256i t2 = _mm256_unpacklo_epi8(r2, r3);
@@ -12798,67 +12908,79 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
 
                     for (int b = 0; b < nbv; ++b) {
                         if (one) {
-                            // w = round(p * d / bound * 127), the cells past n are 0
+                            // w = round(p * d / bound * 127), the cells past n are 0; nvfp4: per half block
                             const __m256 inv1 = _mm256_set1_ps(127.0f / Be);
-                            __m256i sw1 = _mm256_setzero_si256();
-                            for (int qd = 0; qd < nq; ++qd) {
-                                __m256i lo = _mm256_setzero_si256();
-                                for (int c = 3; c >= 0; --c) {
-                                    const int i = 4*qd + c;
-                                    __m256i w = _mm256_setzero_si256();
-                                    if (i < n) {
-                                        w = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(pr[i]), _mm256_set1_ps(dj[i][b])), inv1));
+                            __m256i corr1[2];
+                            for (int hh = 0; hh < (vnv ? 2 : 1); ++hh) {
+                                const int di = vnv ? 2*b + hh : b;
+                                __m256i sw1 = _mm256_setzero_si256();
+                                for (int qd = 0; qd < nq; ++qd) {
+                                    __m256i lo = _mm256_setzero_si256();
+                                    for (int c = 3; c >= 0; --c) {
+                                        const int i = 4*qd + c;
+                                        __m256i w = _mm256_setzero_si256();
+                                        if (i < n) {
+                                            w = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(pr[i]), _mm256_set1_ps(dj[i][di])), inv1));
+                                        }
+                                        sw1 = _mm256_add_epi32(sw1, w);
+                                        lo = _mm256_or_si256(_mm256_slli_epi32(lo, 8), w);
                                     }
-                                    sw1 = _mm256_add_epi32(sw1, w);
-                                    lo = _mm256_or_si256(_mm256_slli_epi32(lo, 8), w);
+                                    _mm256_storeu_si256((__m256i *) wl[hh][qd], lo);
                                 }
-                                _mm256_storeu_si256((__m256i *) wl[qd], lo);
+                                corr1[hh] = vnv ? _mm256_add_epi32(_mm256_slli_epi32(sw1, 3), _mm256_slli_epi32(sw1, 2))
+                                          : v4  ? _mm256_slli_epi32(sw1, 3) : _mm256_slli_epi32(sw1, 7);
                             }
-                            const __m256i corr1 = _mm256_slli_epi32(sw1, 7);
                             for (int kq = 0; kq < 8; ++kq) {
+                                const int hs = vnv ? (kq & 1) : 0;      // kq odd: the values 16..31 of the block
                                 __m256i al[4];
                                 for (int i = 0; i < 4; ++i) {
                                     al[i] = _mm256_setzero_si256();
                                 }
                                 for (int qd = 0; qd < nq; ++qd) {
                                     const float * pv = (const float *) (vt[qd] + b*128 + kq*16);
-                                    const __m256i wv = _mm256_loadu_si256((const __m256i *) wl[qd]);
+                                    const __m256i wv = _mm256_loadu_si256((const __m256i *) wl[hs][qd]);
                                     for (int i = 0; i < 4; ++i) {
                                         al[i] = _mm256_dpbusd_avx_epi32(al[i], _mm256_castps_si256(_mm256_broadcast_ss(pv + i)), wv);
                                     }
                                 }
                                 int32_t * o = TI + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
                                 for (int i = 0; i < 4; ++i) {
-                                    const __m256i t = _mm256_sub_epi32(al[i], corr1);
+                                    const __m256i t = _mm256_sub_epi32(al[i], corr1[hs]);
                                     _mm256_storeu_si256((__m256i *) (o + i*8), _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *) (o + i*8))));
                                 }
                             }
                             continue;
                         }
-                        // w = round(p * d / bound * 16383) in two 7-bit halves
+                        // w = round(p * d / bound * 16383) in two 7-bit halves; nvfp4: per half block
                         const __m256  inv = _mm256_set1_ps(16383.0f / Be);
                         const __m256i m7  = _mm256_set1_epi32(127);
-                        __m256i sw = _mm256_setzero_si256();
-                        for (int qd = 0; qd < nq; ++qd) {
-                            __m256i lo = _mm256_setzero_si256();
-                            __m256i hi = _mm256_setzero_si256();
-                            for (int c = 3; c >= 0; --c) {
-                                const int i = 4*qd + c;
-                                __m256i w = _mm256_setzero_si256();
-                                if (i < n) {
-                                    w = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(pr[i]), _mm256_set1_ps(dj[i][b])), inv));
+                        __m256i corr[2];
+                        for (int hh = 0; hh < (vnv ? 2 : 1); ++hh) {
+                            const int di = vnv ? 2*b + hh : b;
+                            __m256i sw = _mm256_setzero_si256();
+                            for (int qd = 0; qd < nq; ++qd) {
+                                __m256i lo = _mm256_setzero_si256();
+                                __m256i hi = _mm256_setzero_si256();
+                                for (int c = 3; c >= 0; --c) {
+                                    const int i = 4*qd + c;
+                                    __m256i w = _mm256_setzero_si256();
+                                    if (i < n) {
+                                        w = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(pr[i]), _mm256_set1_ps(dj[i][di])), inv));
+                                    }
+                                    sw = _mm256_add_epi32(sw, w);
+                                    lo = _mm256_or_si256(_mm256_slli_epi32(lo, 8), _mm256_and_si256(w, m7));
+                                    hi = _mm256_or_si256(_mm256_slli_epi32(hi, 8), _mm256_srli_epi32(w, 7));
                                 }
-                                sw = _mm256_add_epi32(sw, w);
-                                lo = _mm256_or_si256(_mm256_slli_epi32(lo, 8), _mm256_and_si256(w, m7));
-                                hi = _mm256_or_si256(_mm256_slli_epi32(hi, 8), _mm256_srli_epi32(w, 7));
+                                _mm256_storeu_si256((__m256i *) wl[hh][qd], lo);
+                                _mm256_storeu_si256((__m256i *) wh[hh][qd], hi);
                             }
-                            _mm256_storeu_si256((__m256i *) wl[qd], lo);
-                            _mm256_storeu_si256((__m256i *) wh[qd], hi);
+                            corr[hh] = vnv ? _mm256_add_epi32(_mm256_slli_epi32(sw, 3), _mm256_slli_epi32(sw, 2))
+                                     : v4  ? _mm256_slli_epi32(sw, 3) : _mm256_slli_epi32(sw, 7);
                         }
-                        const __m256i corr = _mm256_slli_epi32(sw, 7);
 
                         // 4 values at a time: 2 vpdpbusd per 4 cells and value
                         for (int kq = 0; kq < 8; ++kq) {
+                            const int hs = vnv ? (kq & 1) : 0;
                             __m256i ah[4], al[4];
                             for (int i = 0; i < 4; ++i) {
                                 ah[i] = _mm256_setzero_si256();
@@ -12868,13 +12990,13 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                                 const float * pv = (const float *) (vt[qd] + b*128 + kq*16);
                                 for (int i = 0; i < 4; ++i) {
                                     const __m256i vb = _mm256_castps_si256(_mm256_broadcast_ss(pv + i));
-                                    ah[i] = _mm256_dpbusd_avx_epi32(ah[i], vb, _mm256_loadu_si256((const __m256i *) wh[qd]));
-                                    al[i] = _mm256_dpbusd_avx_epi32(al[i], vb, _mm256_loadu_si256((const __m256i *) wl[qd]));
+                                    ah[i] = _mm256_dpbusd_avx_epi32(ah[i], vb, _mm256_loadu_si256((const __m256i *) wh[hs][qd]));
+                                    al[i] = _mm256_dpbusd_avx_epi32(al[i], vb, _mm256_loadu_si256((const __m256i *) wl[hs][qd]));
                                 }
                             }
                             int32_t * o = TI + (b*32 + ((kq & 1) ? 16 : 0) + (kq >> 1)*4)*8;
                             for (int i = 0; i < 4; ++i) {
-                                const __m256i t = _mm256_sub_epi32(_mm256_add_epi32(_mm256_slli_epi32(ah[i], 7), al[i]), corr);
+                                const __m256i t = _mm256_sub_epi32(_mm256_add_epi32(_mm256_slli_epi32(ah[i], 7), al[i]), corr[hs]);
                                 _mm256_storeu_si256((__m256i *) (o + i*8), _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *) (o + i*8))));
                             }
                         }
@@ -12924,7 +13046,7 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
             }
 #if MC_FA_QSA_QK8_BUILT
             if (qk8) {
-                mc_fa_qsa_qk8_pack(Qt, DK, Qi, Qd, Qoff);
+                mc_fa_qsa_qk8_pack(Qt, DK, Qi, Qd, Qoff, Qs16);
             }
 #endif
             memset(VKQt, 0, DV*8*sizeof(float));
@@ -12950,11 +13072,11 @@ static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, floa
                             kr[i] = k_base + vis[a + j + i]*k->nb[1];
                         }
                         if (nc == 8) {
-                            mc_fa_qsa_qk8<8>(Qi, Qd, Qoff, kr, DK, X + j*8);
+                            mc_fa_qsa_qk8_kt<8>(kt, Qi, Qd, Qoff, Qs16, kr, DK, X + j*8);
                         } else if (nc == 4) {
-                            mc_fa_qsa_qk8<4>(Qi, Qd, Qoff, kr, DK, X + j*8);
+                            mc_fa_qsa_qk8_kt<4>(kt, Qi, Qd, Qoff, Qs16, kr, DK, X + j*8);
                         } else {
-                            mc_fa_qsa_qk8<1>(Qi, Qd, Qoff, kr, DK, X + j*8);
+                            mc_fa_qsa_qk8_kt<1>(kt, Qi, Qd, Qoff, Qs16, kr, DK, X + j*8);
                         }
                         j += nc;
                         continue;
