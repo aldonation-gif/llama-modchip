@@ -480,6 +480,90 @@ static bool qwen4exp_mtp_kv_only() {
     return on;
 }
 
+// modchip: two-level activations for the hc "up" matmul (256 -> hc * n_embd, the gate on every element of the block
+// input). Its kernel rounds the 256 inputs to 8 bits with one scale (Q8_K) and the gate amplifies that error through
+// the whole layer: of all activation roundings this one moves the output most (direct KLD 0.081 of 0.084 for all dense
+// tensors). The input is given twice along the token axis: first what the 8-bit rounding keeps, then the rest, which
+// the same kernel rounds with its own, ~254 times finer scale; the two results are added. Same weights, same kernels,
+// one more [256, T] column set through a small matmul. Not bit-identical to the single rounding.
+// Measured (set 1, 3 chunks, -ub 512, f16 KV): KLD vs BF16 0.1538 -> 0.1447, pass time 81.6 s -> 88.9 s.
+// MODCHIP_HC_UP_ACT2: unset or =0 off (not validated on both sets, and it costs prefill time), =1 on only on x86-64
+// hosts with AVX2 and no AVX-512, =2 on everywhere.
+static bool qwen4exp_hc_up_act2() {
+    static const bool on = [] {
+        const char * e = getenv("MODCHIP_HC_UP_ACT2");
+        const int mode = (e && e[0] != '\0') ? atoi(e) : 0;
+        if (mode <= 0) {
+            return false;
+        }
+        if (mode >= 2) {
+            return true;
+        }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        return __builtin_cpu_supports("avx2") && !__builtin_cpu_supports("avx512f");
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+// values per scale of the activation rounding the CPU kernels use for a weight type (0: not handled here)
+static int64_t qwen4exp_act_round_block(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q8_0:
+            return 32;      // q8_0 activations, scale kept as f16
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_XS:
+            return 256;     // Q8_K activations
+        default:
+            return 0;
+    }
+}
+
+// a: [n, 2T], the same T columns twice. dst: columns 0..T-1 what the 8-bit rounding of the kernel keeps (rounding
+// them again gives the same integers), columns T..2T-1 the rest. userdata: values per scale (32 or 256).
+static void qwen4exp_hc_act2_split(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
+    const int64_t n  = a->ne[0];
+    const int64_t T  = a->ne[1] / 2;
+    const int64_t bs = (int64_t) (intptr_t) userdata;
+    for (int64_t t = ith; t < T; t += nth) {
+        const float * x  = (const float *) ((const char *) a->data + t * a->nb[1]);
+        float *       y0 = (float *) ((char *) dst->data + t * dst->nb[1]);
+        float *       y1 = (float *) ((char *) dst->data + (T + t) * dst->nb[1]);
+        for (int64_t i0 = 0; i0 < n; i0 += bs) {
+            const int64_t nb = std::min(bs, n - i0);
+            float max = 0.0f, amax = 0.0f;
+            for (int64_t j = 0; j < nb; j++) {
+                const float ax = fabsf(x[i0 + j]);
+                if (ax > amax) { amax = ax; max = x[i0 + j]; }
+            }
+            if (amax == 0.0f) {
+                for (int64_t j = 0; j < nb; j++) { y0[i0 + j] = 0.0f; y1[i0 + j] = 0.0f; }
+                continue;
+            }
+            if (bs == 256) {    // as quantize_row_q8_K
+                const float iscale = -127.0f / max;
+                const float d      = 1.0f / iscale;
+                for (int64_t j = 0; j < nb; j++) {
+                    const float kept = std::min(127.0f, nearbyintf(iscale * x[i0 + j])) * d;
+                    y0[i0 + j] = kept;
+                    y1[i0 + j] = x[i0 + j] - kept;
+                }
+            } else {            // as quantize_row_q8_0, the scale the kernel reads back is f16
+                const float d  = amax / 127.0f;
+                const float id = 1.0f / d;
+                const float dh = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+                for (int64_t j = 0; j < nb; j++) {
+                    const float kept = roundf(x[i0 + j] * id) * dh;
+                    y0[i0 + j] = kept;
+                    y1[i0 + j] = x[i0 + j] - kept;
+                }
+            }
+        }
+    }
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
 llama_model_qwen4exp::graph::hc_mix
@@ -519,7 +603,19 @@ llama_model_qwen4exp::graph::build_hc_mix(
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
-    ggml_tensor * gate = build_lora_mm(w_up, lo);
+    ggml_tensor * gate = nullptr;
+    const int64_t act_block = qwen4exp_hc_up_act2() ? qwen4exp_act_round_block(w_up->type) : 0;
+    if (act_block > 0) {
+        // two-level activations (see qwen4exp_hc_up_act2): [kept | rest] through the same matmul, then the sum
+        ggml_tensor * lo2 = ggml_concat(ctx0, lo, lo, 1);
+        lo2 = ggml_map_custom1(ctx0, lo2, qwen4exp_hc_act2_split, 1, (void *) (intptr_t) act_block);
+        ggml_tensor * g2 = build_lora_mm(w_up, lo2);
+        gate = ggml_add(ctx0,
+                ggml_view_2d(ctx0, g2, g2->ne[0], nt, g2->nb[1], 0),
+                ggml_view_2d(ctx0, g2, g2->ne[0], nt, g2->nb[1], nt * g2->nb[1]));
+    } else {
+        gate = build_lora_mm(w_up, lo);
+    }
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
