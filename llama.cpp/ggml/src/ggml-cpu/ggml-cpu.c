@@ -1539,6 +1539,22 @@ static inline void ggml_get_vec_dot_multi(
                 *out_1x2 = ggml_vec_dot_q4_K_q8_K_1x2;
             }
             break;
+        case GGML_TYPE_Q3_K:
+            if (modchip_kquant_multi_enabled()) {
+                *out_1x8 = ggml_vec_dot_q3_K_q8_K_1x8;
+                *out_1x4 = ggml_vec_dot_q3_K_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_q3_K_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_q3_K_q8_K_1x2;
+            }
+            break;
+        case GGML_TYPE_Q2_K:
+            if (modchip_kquant_multi_enabled()) {
+                *out_1x8 = ggml_vec_dot_q2_K_q8_K_1x8;
+                *out_1x4 = ggml_vec_dot_q2_K_q8_K_1x4;
+                *out_1x3 = ggml_vec_dot_q2_K_q8_K_1x3;
+                *out_1x2 = ggml_vec_dot_q2_K_q8_K_1x2;
+            }
+            break;
 #endif
         case GGML_TYPE_Q5_K:
 #if defined(__AVX2__) && defined(__FMA__) && !defined(__AVX512F__)
@@ -1802,9 +1818,12 @@ static inline ggml_gemm_panel_t ggml_get_gemm_panel(enum ggml_type type) {
         case GGML_TYPE_Q8_0:   return ggml_gemm_panel_q8_0_q8_0;
 #if defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !(defined(__AVX512VNNI__) && defined(__AVX512BW__))
         case GGML_TYPE_NVFP4:  return modchip_nvfp4_fast_enabled() ? ggml_gemm_panel_nvfp4_q8_0 : NULL;
+        case GGML_TYPE_Q2_0:   return ggml_gemm_panel_q2_0_q8_0;
 #endif
 #if MC_KQUANT_PANEL_BUILT
         case GGML_TYPE_Q4_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q4_K_q8_K   : NULL;
+        case GGML_TYPE_Q3_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q3_K_q8_K   : NULL;
+        case GGML_TYPE_Q2_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q2_K_q8_K   : NULL;
         case GGML_TYPE_Q5_K:   return modchip_kquant_panel_enabled() ? ggml_gemm_panel_q5_K_q8_K   : NULL;
         case GGML_TYPE_IQ4_XS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_xs_q8_K : NULL;
         case GGML_TYPE_IQ4_KS: return modchip_kquant_panel_enabled() ? ggml_gemm_panel_iq4_ks_q8_K : NULL;
@@ -1859,6 +1878,7 @@ static inline ggml_gemm_panel_pre_t ggml_get_gemm_panel_pre(enum ggml_type type)
         case GGML_TYPE_Q8_0:   return ggml_gemm_panel_pre_q8_0_q8_0;
         case GGML_TYPE_IQ4_NL: return ggml_gemm_panel_pre_iq4_nl_q8_0;
         case GGML_TYPE_MXFP4:  return ggml_gemm_panel_pre_mxfp4_q8_0;
+        case GGML_TYPE_Q2_0:   return ggml_gemm_panel_pre_q2_0_q8_0;
         default:               return NULL;
     }
 }
@@ -1906,6 +1926,9 @@ static inline int modchip_panel_min_cols_ev(enum ggml_type type, int64_t ne00, i
         case GGML_TYPE_Q6_K:   return ev >= 2 ? ev : ev == 1 ? 9 : (ne00 <= 1024 ? 2 : 5);
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q3_K:   // panel ahead of 1x2 from 2 columns on the E-cores (-7%, Q2_K -5%, Q2_0 -12%)
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_IQ3_K:
