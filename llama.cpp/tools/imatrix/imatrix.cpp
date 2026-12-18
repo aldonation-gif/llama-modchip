@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -596,6 +597,49 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+
+    // modchip: MODCHIP_IMATRIX_DUMP=<dir> appends the f32 input rows of the weights whose name matches
+    // MODCHIP_IMATRIX_DUMP_RE to <dir>/<name>.x (and the expert ids of MUL_MAT_ID to <dir>/<name>.ids),
+    // for offline quantization that needs the inputs and not only their squares (GPTQ)
+    {
+        static const char * dump_dir = getenv("MODCHIP_IMATRIX_DUMP");
+        static const std::regex dump_re(getenv("MODCHIP_IMATRIX_DUMP_RE") ? getenv("MODCHIP_IMATRIX_DUMP_RE") : "$^");
+        if (dump_dir && std::regex_search(wname, dump_re)) {
+            const std::string base = std::string(dump_dir) + "/" + wname;
+            const int64_t ne0 = src1->ne[0];
+            if (FILE * fx = fopen((base + ".x").c_str(), "ab")) {
+                // one record per token: src1->ne[1] rows of ne0 floats (MUL_MAT_ID gate/up: 1 broadcast row, down: one row per used expert)
+                for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+                    for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
+                        for (int64_t i1 = 0; i1 < src1->ne[1]; ++i1) {
+                            fwrite(data + i1 * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3], sizeof(float), ne0, fx);
+                        }
+                    }
+                }
+                fclose(fx);
+            }
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                const ggml_tensor * ids = t->src[2];
+                std::vector<int32_t> idv(ggml_nelements(ids));
+                std::vector<char> raw(ggml_nbytes(ids));
+                ggml_backend_tensor_get(ids, raw.data(), 0, raw.size());
+                for (int64_t r = 0; r < ids->ne[1]; ++r) {
+                    for (int64_t k = 0; k < ids->ne[0]; ++k) {
+                        idv[r * ids->ne[0] + k] = *(const int32_t *) (raw.data() + r * ids->nb[1] + k * ids->nb[0]);
+                    }
+                }
+                if (FILE * fi = fopen((base + ".ids").c_str(), "ab")) {
+                    fwrite(idv.data(), sizeof(int32_t), idv.size(), fi);
+                    fclose(fi);
+                }
+            }
+            if (FILE * fm = fopen((base + ".meta").c_str(), "w")) {
+                fprintf(fm, "ne0 %lld ne1 %lld n_ids %lld op %s\n", (long long) ne0, (long long) src1->ne[1],
+                        (long long) (t->op == GGML_OP_MUL_MAT_ID ? t->src[2]->ne[0] : 0), ggml_op_name(t->op));
+                fclose(fm);
+            }
+        }
+    }
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
