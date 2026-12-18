@@ -133,6 +133,10 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// modchip (diagnostic): MODCHIP_MM_EXACT_ACT=<regex on the weight name>, see ggml_compute_forward_mul_mat_exact
+bool ggml_mc_exact_act_on(void);
+bool ggml_mc_exact_act_name(const char * name, const char * why_not);
+bool ggml_mc_exact_sim_name(const char * name);
 // modchip: bf16 copy of bf16-valued F32 weights for 1-8 column matmuls (MODCHIP_F32W_BF16, AVX2 + FMA builds)
 int  ggml_mc_f32w_bf16_mode(void);
 bool ggml_mc_f32w_bf16_eligible(const struct ggml_tensor * dst);

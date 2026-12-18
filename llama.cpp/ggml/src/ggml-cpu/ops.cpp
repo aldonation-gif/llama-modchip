@@ -15,6 +15,9 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <regex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -19471,6 +19474,66 @@ void ggml_compute_forward_lightning_indexer(
 // output is bit-identical. Unset or 1: on for AVX2 hosts without AVX-512; 0: off; 2: on every AVX2 host; 3: the stock
 // path runs and every value is compared with the bf16 path (mismatches to stderr).
 #if defined(__AVX2__) && defined(__FMA__)
+// modchip (diagnostic): MODCHIP_MM_EXACT_ACT=<regex>: the MUL_MAT / MUL_MAT_ID whose quantized weight has a name the
+// regex finds are computed with the F32 activations as they are against the weights dequantized with to_float, so no
+// activation is rounded to 8 bits (ggml_compute_forward_mul_mat_exact in ggml-cpu.c). Slow; off unless set.
+// MODCHIP_MM_EXACT_ACT_LOG=1 prints every quantized weight once with what was done with it.
+static const char * mc_exact_act_env() {
+    static const char * e = []() -> const char * {
+        const char * v = getenv("MODCHIP_MM_EXACT_ACT");
+        return (v != nullptr && v[0] != '\0') ? v : nullptr;
+    }();
+    return e;
+}
+
+bool ggml_mc_exact_act_on(void) {
+    return mc_exact_act_env() != nullptr;
+}
+
+// why_not: nullptr, or the reason the node cannot take the exact path (only logged)
+bool ggml_mc_exact_act_name(const char * name, const char * why_not) {
+    static std::mutex mtx;
+    static std::unordered_map<std::string, bool> seen;
+    static const std::regex re(mc_exact_act_env() ? mc_exact_act_env() : "$^");
+    static const bool do_log = []() { const char * v = getenv("MODCHIP_MM_EXACT_ACT_LOG"); return v != nullptr && atoi(v) != 0; }();
+    std::lock_guard<std::mutex> lock(mtx);
+    const std::string key(name);
+    auto it = seen.find(key);
+    if (it != seen.end()) {
+        return it->second && why_not == nullptr;
+    }
+    const bool m = std::regex_search(key, re);
+    seen.emplace(key, m);
+    if (do_log) {
+        fprintf(stderr, "mm_exact_act: %s %s%s\n", !m ? "quant" : (why_not ? "SKIP " : "exact"), name, (m && why_not) ? why_not : "");
+    }
+    return m && why_not == nullptr;
+}
+
+// MODCHIP_MM_EXACT_ACT_SIM_RE=<regex>: the weights whose exact matmul gets the simulated rounding of
+// MODCHIP_MM_EXACT_ACT_SIM (all of them when unset)
+bool ggml_mc_exact_sim_name(const char * name) {
+    static const char * e = []() -> const char * {
+        const char * v = getenv("MODCHIP_MM_EXACT_ACT_SIM_RE");
+        return (v != nullptr && v[0] != '\0') ? v : nullptr;
+    }();
+    if (e == nullptr) {
+        return true;
+    }
+    static std::mutex mtx;
+    static std::unordered_map<std::string, bool> seen;
+    static const std::regex re(e);
+    std::lock_guard<std::mutex> lock(mtx);
+    const std::string key(name);
+    auto it = seen.find(key);
+    if (it != seen.end()) {
+        return it->second;
+    }
+    const bool m = std::regex_search(key, re);
+    seen.emplace(key, m);
+    return m;
+}
+
 int ggml_mc_f32w_bf16_mode(void) {
     static const int mode = [] {
         const char * e = getenv("MODCHIP_F32W_BF16");

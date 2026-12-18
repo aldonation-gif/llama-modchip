@@ -3590,12 +3590,335 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_compute_forward_mul_mat_id_scale(params, dst);
 }
 
+// modchip (diagnostic): MODCHIP_MM_EXACT_ACT=<regex on the weight name>. A MUL_MAT / MUL_MAT_ID whose quantized weight
+// matches is computed as dot products of the F32 activations with the weight rows dequantized by to_float: the weights
+// are the ones the integer kernels use, the activations are not rounded to 8 bits, and every output value is one
+// ggml_vec_dot_f32 (the same value however the tokens are grouped). Slow, for measuring what the activation rounding
+// costs; off unless the variable is set.
+static bool mc_exact_act_node(const struct ggml_tensor * node) {
+    if (!ggml_mc_exact_act_on() || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+        return false;
+    }
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+    if (!ggml_is_quantized(src0->type)) {
+        return false;
+    }
+    const char * why = NULL;
+    if (node->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        why = " (hadamard)";
+    } else if (node->extra != NULL || src0->extra != NULL || src1->extra != NULL) {
+        why = " (extra buffer)";
+    } else if (src1->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
+        why = " (activations not F32)";
+    } else if (ggml_get_type_traits(src0->type)->to_float == NULL) {
+        why = " (no to_float)";
+    } else if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || node->nb[0] != sizeof(float)) {
+        why = " (layout)";
+    }
+    const struct ggml_tensor * w = src0;
+    while (w->view_src != NULL) {
+        w = w->view_src;
+    }
+    return ggml_mc_exact_act_name(w->name[0] ? w->name : src0->name, why);
+}
+
+#define MC_EXACT_ROWS 16
+
+// modchip (diagnostic): MODCHIP_MM_EXACT_ACT_SIM rounds the activations of the exact path the way a candidate kernel
+// would, so the KLD of a rounding scheme is known before its kernel is written:
+//   native            what the kernels do now: q8_0 (blocks of 32, scale kept as f16) for weights with a Q8_0 dot type,
+//                     Q8_K (blocks of 256) for the others
+//   <bits>:<block>[:<outliers>]   signed integers of <bits> bits, one scale per <block> values (max of the block);
+//                     the <outliers> largest values of each column are kept exact and do not count for the scales
+// One buffer for the process: for one graph computed at a time (llama-perplexity).
+static int mc_exact_sim_bits = 0, mc_exact_sim_block = 0, mc_exact_sim_outl = 0;
+static int mc_exact_sim_mode(void) {    // 0: none, 1: native, 2: bits:block:outliers
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("MODCHIP_MM_EXACT_ACT_SIM");
+        int m = 0;
+        if (e != NULL && strcmp(e, "native") == 0) {
+            m = 1;
+        } else if (e != NULL && e[0] != '\0') {
+            int b = 0, k = 0, o = 0;
+            const int n = sscanf(e, "%d:%d:%d", &b, &k, &o);
+            GGML_ASSERT(n >= 2 && b >= 2 && b <= 24 && k >= 1 && o >= 0 && o <= 64);
+            mc_exact_sim_bits = b; mc_exact_sim_block = k; mc_exact_sim_outl = o;
+            m = 2;
+        }
+        mode = m;
+    }
+    return mode;
+}
+
+// the buffer pointer is atomic: thread 0 sets it before the barrier and the others must load it after (a plain global
+// was read before the barrier's wait loop and came out NULL)
+static atomic_uintptr_t mc_exact_sim_buf = 0;
+static size_t           mc_exact_sim_cap = 0;
+
+// the mode for this weight: MODCHIP_MM_EXACT_ACT_SIM_RE picks the weights that get the rounding, the others stay exact
+static int mc_exact_sim_mode_for(const struct ggml_tensor * src0) {
+    const int mode = mc_exact_sim_mode();
+    if (mode == 0) {
+        return 0;
+    }
+    const struct ggml_tensor * w = src0;
+    while (w->view_src != NULL) {
+        w = w->view_src;
+    }
+    return ggml_mc_exact_sim_name(w->name[0] ? w->name : src0->name) ? mode : 0;
+}
+
+static void mc_exact_sim_col(const float * x, float * y, int64_t n, int mode, enum ggml_type vdt) {
+    if (mode == 1 && vdt == GGML_TYPE_Q8_0) {
+        for (int64_t i0 = 0; i0 < n; i0 += 32) {
+            const int64_t nb = MIN(32, n - i0);
+            float amax = 0.0f;
+            for (int64_t j = 0; j < nb; j++) { amax = MAX(amax, fabsf(x[i0 + j])); }
+            const float d  = amax / 127.0f;
+            const float id = d ? 1.0f / d : 0.0f;
+            const float dh = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(d));
+            for (int64_t j = 0; j < nb; j++) { y[i0 + j] = roundf(x[i0 + j] * id) * dh; }
+        }
+        return;
+    }
+    if (mode == 1) {    // Q8_K, as quantize_row_q8_K_ref
+        for (int64_t i0 = 0; i0 < n; i0 += 256) {
+            const int64_t nb = MIN(256, n - i0);
+            float max = 0.0f, amax = 0.0f;
+            for (int64_t j = 0; j < nb; j++) { const float ax = fabsf(x[i0 + j]); if (ax > amax) { amax = ax; max = x[i0 + j]; } }
+            if (!amax) { for (int64_t j = 0; j < nb; j++) { y[i0 + j] = 0.0f; } continue; }
+            const float iscale = -127.0f / max;
+            for (int64_t j = 0; j < nb; j++) { y[i0 + j] = MIN(127.0f, nearbyintf(iscale * x[i0 + j])) / iscale; }
+        }
+        return;
+    }
+    const float   lev = (float) ((1 << (mc_exact_sim_bits - 1)) - 1);
+    const int64_t blk = mc_exact_sim_block;
+    int64_t out_i[64];
+    const int n_out = (int) MIN((int64_t) mc_exact_sim_outl, n);
+    for (int k = 0; k < n_out; k++) {
+        int64_t best = -1; float bv = -1.0f;
+        for (int64_t i = 0; i < n; i++) {
+            const float ax = fabsf(x[i]);
+            if (ax > bv) {
+                bool used = false;
+                for (int j = 0; j < k; j++) { used = used || out_i[j] == i; }
+                if (!used) { bv = ax; best = i; }
+            }
+        }
+        out_i[k] = best;
+    }
+    for (int64_t i0 = 0; i0 < n; i0 += blk) {
+        const int64_t nb = MIN(blk, n - i0);
+        float amax = 0.0f;
+        for (int64_t j = 0; j < nb; j++) {
+            bool is_out = false;
+            for (int k = 0; k < n_out; k++) { is_out = is_out || out_i[k] == i0 + j; }
+            if (!is_out) { amax = MAX(amax, fabsf(x[i0 + j])); }
+        }
+        const float d  = amax / lev;
+        const float id = d ? 1.0f / d : 0.0f;
+        for (int64_t j = 0; j < nb; j++) { y[i0 + j] = roundf(x[i0 + j] * id) * d; }
+    }
+    for (int k = 0; k < n_out; k++) { y[out_i[k]] = x[out_i[k]]; }
+}
+
+// the columns of src1 rounded into the shared buffer (n_cols columns of ne10 values, column c at col(c)); all threads call
+static const float * mc_exact_sim_src1(const struct ggml_compute_params * params, const struct ggml_tensor * src0,
+                                       const struct ggml_tensor * src1, int mode) {
+    const int64_t ne10   = src1->ne[0];
+    const int64_t n_cols = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (params->ith == 0 && mc_exact_sim_cap < (size_t) (ne10 * n_cols)) {
+        free((void *) atomic_load_explicit(&mc_exact_sim_buf, memory_order_seq_cst));
+        mc_exact_sim_cap = (size_t) (ne10 * n_cols);
+        float * nb = (float *) malloc(mc_exact_sim_cap * sizeof(float));
+        GGML_ASSERT(nb != NULL);
+        atomic_store_explicit(&mc_exact_sim_buf, (uintptr_t) nb, memory_order_seq_cst);
+    }
+    ggml_barrier(params->threadpool);
+    float * const buf = (float *) atomic_load_explicit(&mc_exact_sim_buf, memory_order_seq_cst);
+    GGML_ASSERT(buf != NULL);
+    const enum ggml_type vdt = type_traits_cpu[src0->type].vec_dot_type;
+    for (int64_t c = params->ith; c < n_cols; c += params->nth) {
+        const int64_t i1 = c % src1->ne[1];
+        const int64_t i2 = (c / src1->ne[1]) % src1->ne[2];
+        const int64_t i3 = c / (src1->ne[1] * src1->ne[2]);
+        const float * x = (const float *) ((const char *) src1->data + i1*src1->nb[1] + i2*src1->nb[2] + i3*src1->nb[3]);
+        mc_exact_sim_col(x, buf + c*ne10, ne10, mode, vdt);
+    }
+    ggml_barrier(params->threadpool);
+    return buf;
+}
+
+static float * mc_exact_act_rows(int64_t ne00) {
+    static MC_TLS float * buf = NULL;
+    static MC_TLS int64_t cap = 0;
+    if (cap < ne00) {
+        free(buf);
+        buf = (float *) malloc((size_t) ne00 * MC_EXACT_ROWS * sizeof(float));
+        GGML_ASSERT(buf != NULL);
+        cap = ne00;
+    }
+    return buf;
+}
+
+static void ggml_compute_forward_mul_mat_exact(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13 && ne00 == ne10);
+
+    const int64_t r2 = ne12 / ne02;
+    const int64_t r3 = ne13 / ne03;
+
+    ggml_to_float_t const to_float = ggml_get_type_traits(src0->type)->to_float;
+    float * rows = mc_exact_act_rows(ne00);
+
+    const int64_t nch0   = (ne01 + MC_EXACT_ROWS - 1) / MC_EXACT_ROWS;
+    const int64_t nchunk = nch0 * ne12 * ne13;
+
+    const int     sim_mode = mc_exact_sim_mode_for(src0);
+    const float * sim_x    = sim_mode ? mc_exact_sim_src1(params, src0, src1, sim_mode) : NULL;
+
+    if (ith == 0) {
+        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+    }
+    ggml_barrier(params->threadpool);
+
+    int64_t cur = ith;
+    while (cur < nchunk) {
+        const int64_t ic0 = cur % nch0;
+        const int64_t i12 = (cur / nch0) % ne12;
+        const int64_t i13 = cur / (nch0 * ne12);
+        const int64_t ir0 = ic0 * MC_EXACT_ROWS;
+        const int64_t nr  = MIN(MC_EXACT_ROWS, ne01 - ir0);
+        const char * w = (const char *) src0->data + (i12/r2)*nb02 + (i13/r3)*nb03;
+        for (int64_t k = 0; k < nr; k++) {
+            to_float(w + (ir0 + k)*nb01, rows + k*ne00, ne00);
+        }
+        for (int64_t i11 = 0; i11 < ne11; i11++) {
+            const float * x = sim_x ? sim_x + (i11 + ne11*(i12 + ne12*i13))*ne10
+                                    : (const float *) ((const char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+            float       * y = (float *) ((char *) dst->data + i11*nb1 + i12*nb2 + i13*nb3) + ir0;
+            for (int64_t k = 0; k < nr; k++) {
+                ggml_vec_dot_f32((int) ne00, y + k, 0, rows + k*ne00, 0, x, 0, 1);
+            }
+        }
+        cur = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+    }
+
+    ggml_compute_forward_mul_mat_scale(params, dst);
+}
+
+static void ggml_compute_forward_mul_mat_id_exact(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int n_ids = ids->ne[0]; // n_expert_used
+    const int n_as  = ne02;       // n_expert
+
+    // the row groups, in the work buffer of the node (laid out as ggml_compute_forward_mul_mat_id does, without the
+    // space of the quantized activations; the graph loop does not reuse the groups of an exact node)
+    void * wdata_cur = params->wdata;
+    int64_t * matrix_row_counts = incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
+    int32_t * active_info       = incr_ptr_aligned(&wdata_cur, (n_as + 1)*sizeof(int32_t), sizeof(int64_t));
+    int32_t * active_a          = active_info + 1;
+    struct mmid_row_mapping * matrix_rows =
+        incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
+    GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+
+    const int     sim_mode = mc_exact_sim_mode_for(src0);
+    const float * sim_x    = sim_mode ? mc_exact_sim_src1(params, src0, src1, sim_mode) : NULL;
+
+    if (ith == 0) {
+        memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
+        for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+            for (int id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                GGML_ASSERT(i02 >= -1 && i02 < n_as);
+                if (i02 == -1) {
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    continue;
+                }
+                MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
+                matrix_row_counts[i02] += 1;
+            }
+        }
+        int32_t n_act = 0;
+        for (int a = 0; a < n_as; ++a) {
+            if (matrix_row_counts[a] > 0) {
+                active_a[n_act++] = a;
+            }
+        }
+        active_info[0] = n_act;
+        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+    }
+    ggml_barrier(params->threadpool);
+
+    ggml_to_float_t const to_float = ggml_get_type_traits(src0->type)->to_float;
+    float * rows = mc_exact_act_rows(ne00);
+
+    const int64_t nch0   = (ne01 + MC_EXACT_ROWS - 1) / MC_EXACT_ROWS;
+    const int64_t nchunk = nch0 * active_info[0];
+
+    int64_t cur = ith;
+    while (cur < nchunk) {
+        const int     cur_a = active_a[cur / nch0];
+        const int64_t ir0   = (cur % nch0) * MC_EXACT_ROWS;
+        const int64_t nr    = MIN(MC_EXACT_ROWS, ne01 - ir0);
+        const int64_t cne1  = matrix_row_counts[cur_a];
+        const char * w = (const char *) src0->data + cur_a*nb02;
+        for (int64_t k = 0; k < nr; k++) {
+            to_float(w + (ir0 + k)*nb01, rows + k*ne00, ne00);
+        }
+        for (int64_t ir1 = 0; ir1 < cne1; ir1++) {
+            const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1);
+            const int64_t i11 = rm.i1 % ne11;
+            const float * x = sim_x ? sim_x + (i11 + ne11*rm.i2)*ne10
+                                    : (const float *) ((const char *) src1->data + i11*nb11 + rm.i2*nb12);
+            float       * y = (float *) ((char *) dst->data + rm.i1*nb1 + rm.i2*nb2) + ir0;
+            for (int64_t k = 0; k < nr; k++) {
+                ggml_vec_dot_f32((int) ne00, y + k, 0, rows + k*ne00, 0, x, 0, 1);
+            }
+        }
+        cur = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+    }
+
+    ggml_compute_forward_mul_mat_id_scale(params, dst);
+}
+
 /////////////////////////////////
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
+        return;
+    }
+
+    if (mc_exact_act_node(tensor)) {
+        if (tensor->op == GGML_OP_MUL_MAT) {
+            ggml_compute_forward_mul_mat_exact(params, tensor);
+        } else {
+            ggml_compute_forward_mul_mat_id_exact(params, tensor);
+        }
         return;
     }
 
@@ -5839,7 +6162,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             // into params->wdata (never tp->q8_cache_buf[s]), which otherwise poisons subsequent
             // shared-src1 un-repacked matmuls (e.g. MTP blk.48 shared experts after Q2_K routed MoE).
             if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && !params.use_ref &&
-                node->extra == NULL && node->src[0]->extra == NULL && node->src[1]->extra == NULL) {
+                node->extra == NULL && node->src[0]->extra == NULL && node->src[1]->extra == NULL &&
+                !mc_exact_act_node(node)) {
                 const struct ggml_tensor * src0 = node->src[0];
                 const struct ggml_tensor * src1 = node->src[1];
                 const int32_t hint = (node->op == GGML_OP_MUL_MAT) ? ggml_get_op_params_i32(node, 1) : 0;
