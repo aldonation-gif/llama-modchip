@@ -12312,6 +12312,41 @@ static bool mc_fa_qsa_rows_ok(const ggml_tensor * dst) {
            mask->ne[0] >= k->ne[1] && q->ne[3] % k->ne[3] == 0 && q->ne[3] % v->ne[3] == 0;
 }
 
+// modchip: MODCHIP_FA_QSA_MID. Batches of 9..63 query rows (verify of the n-gram drafts; up to 8 rows take the GQA
+// decode path, 64 and more the tiled FA) went to the per-head one-chunk path, which converts K and V again for every row
+// and head: ~15 ms a row on the 10 QSA layers at 9K, against ~1.6 ms in the row path (Qwen4-35B-A3B, i7-1255U). With
+// the kq_mask_qsa masks, once the last row sees at most 60% of the cells, they take the row path. Unset or 1: on; 0: off.
+static bool mc_fa_qsa_mid_enabled(void) {
+    static const bool en = [] {
+        const char * e = getenv("MODCHIP_FA_QSA_MID");
+        return !(e && e[0] != '\0' && atoi(e) == 0);
+    }();
+    return en;
+}
+
+static void mc_fa_qsa_row(const ggml_tensor * dst, int64_t i1, int64_t iq3, float * out);
+
+// every query row of dst through mc_fa_qsa_row, one row a task
+static void mc_fa_qsa_rows_run(const ggml_compute_params * params, const ggml_tensor * dst, bool no_chunking) {
+    const int64_t neq1   = dst->src[0]->ne[1];
+    const int64_t n_rows = neq1*dst->src[0]->ne[3];
+    const int ith = params->ith;
+    const int nth = params->nth;
+    if (no_chunking || n_rows <= nth) {
+        for (int64_t r = ith; r < n_rows; r += nth) {
+            mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
+        }
+        return;
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t r = ith; r < n_rows; r = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
+    }
+}
+
 // the cells of mask row i1 (stream iq3) that are not -inf
 static int64_t mc_fa_qsa_n_visible(const ggml_tensor * mask, int64_t i1, int64_t iq3, int64_t n_kv) {
     const ggml_fp16_t * mrow = (const ggml_fp16_t *) ((const char *) mask->data + i1*mask->nb[1] + (iq3 % mask->ne[3])*mask->nb[3]);
@@ -13283,6 +13318,16 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     use_tiled &= (DV % f32_epr == 0);
 #endif
 
+#if GGML_FA_USE_AVX2
+    // modchip: see mc_fa_qsa_mid_enabled
+    if (gqa_fa_active && !use_ref && !is_mla_mqa && q->type == GGML_TYPE_F32 && neq1 > 1 && neq1 < Q_TILE_SZ &&
+        mc_fa_qsa_mid_enabled() && mc_fa_qsa_rows_mode() == 1 && mc_fa_qsa_rows_ok(dst) &&
+        mc_fa_qsa_n_visible(dst->src[3], neq1 - 1, 0, nek1)*10 <= nek1*6) {
+        mc_fa_qsa_rows_run(params, dst, disable_chunking_numa);
+        return;
+    }
+#endif
+
     if (use_tiled && gqa_fa_active) {
 #if GGML_FA_USE_AVX2
         // modchip: the kq_mask_qsa masks one query row at a time on its visible cells (see mc_fa_qsa_rows_mode)
@@ -13290,20 +13335,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         // while the last row sees more than 60% of the cells (the first 2-3k of a prompt, before the selection is a
         // small part of the context) the tiled FA is faster: its K/V conversion serves 64 rows and 4 heads
         if (qsa_rows == 1 && mc_fa_qsa_n_visible(dst->src[3], neq1 - 1, 0, nek1)*10 <= nek1*6) {
-            const int64_t n_rows = neq1*neq3;
-            if (disable_chunking_numa || n_rows <= nth) {
-                for (int64_t r = ith; r < n_rows; r += nth) {
-                    mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
-                }
-            } else {
-                if (ith == 0) {
-                    ggml_threadpool_chunk_set(params->threadpool, nth);
-                }
-                ggml_barrier(params->threadpool);
-                for (int64_t r = ith; r < n_rows; r = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-                    mc_fa_qsa_row(dst, r % neq1, r / neq1, nullptr);
-                }
-            }
+            mc_fa_qsa_rows_run(params, dst, disable_chunking_numa);
             return;
         }
 #endif
