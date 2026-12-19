@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef GGML_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BUILD
 #            define GGML_API __declspec(dllexport) extern
 #        else
@@ -272,7 +272,8 @@ extern "C" {
         GGML_TYPE_IQ2_K      = 53, // modchip: iq2_k of ik_llama.cpp, 2.375 bpw
         GGML_TYPE_IQ2_KS     = 54, // modchip: iq2_ks of ik_llama.cpp, 2.1875 bpw + a 16-bit scale per row
         GGML_TYPE_IQ2_KL     = 55, // modchip: iq2_kl of ik_llama.cpp, 2.6875 bpw + a 16-bit scale per row
-        GGML_TYPE_COUNT      = 56,
+        GGML_TYPE_PTQ1_0     = 143, // ternary, group 128
+        GGML_TYPE_COUNT      = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -341,6 +342,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ2_K      = 39, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ2_KS     = 40, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ2_KL     = 41, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0     = 129, // except 1d tensors
     };
 #define GGML_TYPE_VQ3_0 GGML_TYPE_VQ3_64
 #define GGML_FTYPE_MOSTLY_VQ3_0 GGML_FTYPE_MOSTLY_VQ3_64
@@ -693,6 +695,22 @@ extern "C" {
     GGML_API void *  ggml_get_mem_buffer     (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
+
+    // type of the results of the ops that compute new activations, for now only MUL_MAT and MUL_MAT_ID
+    // ggml_conv_1d, ggml_conv_2d, ggml_conv_3d and their _dw variants are built on MUL_MAT, so their results follow it too
+    // GGML_TYPE_F32 (default) or GGML_TYPE_BF16; to keep one op in F32, set F32 before it and set the type back after it
+    // not every backend supports a BF16 result or every op that reads one: check with ggml_backend_dev_supports_op before using BF16
+    GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
+    GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
+
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16, for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
 
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
@@ -2376,6 +2394,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // sx is F32, F16 or BF16, the result has the type of sx
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2500,6 +2519,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
