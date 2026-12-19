@@ -7,8 +7,9 @@
 //          using the exact algebraic identity:
 //            sum_j sign(w_j) * h_j = 2 * sum_{w_j >= 0} h_j - sum_j h_j
 //          with 1-instruction AVX-512BW `_mm512_mask_add_epi16` (32 weights/instr) or AVX2 `vpshufb`,
-//          selecting the top-K exact candidate token IDs per output row.
-// Stage 2: Runs ggml's exact native `vec_dot` ONLY on those top-K rows (0.18-0.5 MB)
+//          selecting the top-K exact candidate token IDs per output row, plus forced Stage-2
+//          pinning of EOS/EOG/EOM/special control tokens via dst->op_params[4..13].
+// Stage 2: Runs ggml's exact native `vec_dot` ONLY on those top-K + pinned rows (0.18-0.5 MB)
 //          and sets all other vocab logits to -INFINITY.
 //
 // Zero training, zero calibration, zero external files; built lazily in 25-60 ms across all
@@ -65,10 +66,30 @@ static inline int sf1bit_ctz32(uint32_t x) {
 #define GGML_SF1BIT_MAX_BATCH 16
 #define GGML_SF1BIT_CACHE_SLOTS 2
 
+// Forced Stage-2 special/EOG/control token pinning (value-encoded in dst->op_params[4..13], zero ABI break):
+//   op_params[4..11] : up to 8 explicit pinned token IDs (e.g. EOS/EOT/EOM/is_eog)
+//   op_params[12]    : pin_range_beg (start of high contiguous special/control block)
+//   op_params[13]    : (0x51u << 24) | (pin_lo_cnt << 14) | (pin_range_len << 4) | n_pin_ids
+//   If op_params[13] lacks version tag 0x51u (legacy caller), defaults to pinning [0, min(256, V)).
+#define GGML_SF1BIT_PIN_VER        0x51u
+#define GGML_SF1BIT_MAX_PIN_IDS    8
+#define GGML_SF1BIT_MAX_PIN_LO     256
+#define GGML_SF1BIT_MAX_PIN_RANGE  256
+#define GGML_SF1BIT_MAX_PIN_TOTAL  (GGML_SF1BIT_MAX_PIN_IDS + GGML_SF1BIT_MAX_PIN_LO + GGML_SF1BIT_MAX_PIN_RANGE)
+#define GGML_SF1BIT_MAX_STAGE2     (GGML_SF1BIT_MAX_K + GGML_SF1BIT_MAX_PIN_TOTAL)
+
 typedef struct {
     float   score;
     int32_t id;
 } sf1bit_cand_t;
+
+typedef struct {
+    int32_t lo_cnt;   // force-pin [0, lo_cnt)
+    int32_t rng_beg;  // force-pin [rng_beg, rng_end), strictly disjoint from [0, lo_cnt)
+    int32_t rng_end;
+    int32_t n_ids;    // explicit pinned IDs strictly disjoint from both ranges
+    int32_t ids[GGML_SF1BIT_MAX_PIN_IDS];
+} sf1bit_pin_t;
 
 typedef struct {
     const void     * src0_data;
@@ -103,7 +124,7 @@ typedef struct {
     sf1bit_cand_t  * thr_cands;  // [GGML_SF1BIT_MAX_BATCH * thr_cap * GGML_SF1BIT_MAX_K]
     int              thr_cap;
     int32_t          thr_counts[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_THREADS];
-    int32_t          glob_ids[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_K];
+    int32_t          glob_ids[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_STAGE2];
     int32_t          glob_n[GGML_SF1BIT_MAX_BATCH];
 } sf1bit_cache_t;
 
@@ -217,10 +238,11 @@ static int32_t sf1bit_resolve_ocb_m(int64_t D, int64_t V) {
     if (env_m && env_m[0] != '\0') {
         m = atoi(env_m);
     } else {
-        // Auto-activate Outlier-Channel Bitplane when full 1-bit table exceeds 64 MiB (e.g. GLM-5.3 79.3 MB,
-        // DeepSeek-V4 139 MB) so per-CCD working set drops to ~9.5-18 MiB (100% L3-resident, 5x faster!).
+        // Auto-activate Outlier-Channel Bitplane only when full 1-bit table exceeds 96 MiB
+        // (e.g. giant 248K+ vocabs like DeepSeek-V4 139 MB). Models <= 96 MiB (e.g. DeepSeek-V4.1
+        // 129K x 5120 = 83.26 MB) keep exact full-D 1-bit screening for 100% bit-exact greedy parity.
         const uint64_t full_bytes = ((uint64_t) V * (uint64_t) D) / 8u;
-        if (D >= 3072 && full_bytes > (uint64_t) (64u * 1024u * 1024u)) {
+        if (D >= 3072 && full_bytes > (uint64_t) (96u * 1024u * 1024u)) {
             m = 1024;
         } else {
             m = 0;
@@ -304,6 +326,16 @@ static int sf1bit_lut_mode(void) {
     return 0;
 #endif
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor)) static void sf1bit_module_cleanup(void) {
+    sf1bit_global_lock();
+    for (int s = 0; s < GGML_SF1BIT_CACHE_SLOTS; ++s) {
+        sf1bit_free_slot(&g_sf1bit_slots[s]);
+    }
+    sf1bit_global_unlock();
+}
+#endif
 
 // Called with g_sf1bit_mtx held by ith == 0 and synchronized via ggml_barrier.
 static sf1bit_cache_t * sf1bit_ensure_built_locked(
@@ -448,7 +480,7 @@ static sf1bit_cache_t * sf1bit_ensure_built_locked(
     if (src0->type != GGML_TYPE_F32 && !tmp_row) {
         atomic_store_explicit(&c->build_failed, 1, memory_order_relaxed);
     } else if (c->ocb_m > 0) {
-        // Build OCB channel-major bitplane [D * n_v32] in 16-word (512-row) cache-line tiles!
+        // Build OCB channel-major bitplane [D * n_v32] in 16-word (512-row) cache-line tiles.
         const int64_t n_v32 = c->n_v32;
         const int64_t n_blk16 = (n_v32 + 15) / 16;
         const int64_t b16_beg = ((int64_t) ith * n_blk16) / nth;
@@ -763,6 +795,82 @@ static void sf1bit_scan_lut(sf1bit_cache_t * c, int64_t V, int64_t D, int K_top,
 #endif
 }
 
+static inline void sf1bit_decode_pins(
+        const struct ggml_tensor * dst,
+        int64_t V,
+        sf1bit_pin_t * out) {
+    out->lo_cnt  = 0;
+    out->rng_beg = 0;
+    out->rng_end = 0;
+    out->n_ids   = 0;
+
+    // Protected by g_sf1bit_mtx (called only on ith == 0).
+    static int pin_enabled = -1;
+    if (pin_enabled < 0) {
+        const char * env_pin = getenv("MODCHIP_SF1BIT_PIN");
+        if (env_pin && (strcmp(env_pin, "0") == 0 || strcmp(env_pin, "off") == 0 || strcmp(env_pin, "OFF") == 0)) {
+            pin_enabled = 0;
+        } else {
+            pin_enabled = 1;
+        }
+    }
+    if (!pin_enabled || V <= 0) {
+        return;
+    }
+
+    const uint32_t hdr = (uint32_t) ggml_get_op_params_i32(dst, 13);
+    const uint32_t ver = (hdr >> 24) & 0xFFu;
+    if (ver != GGML_SF1BIT_PIN_VER) {
+        // Safe default for legacy callers that only populate op_params[14..15]:
+        // pin low special/control token IDs [0, min(256, V)) so EOS/control tokens are never dropped.
+        out->lo_cnt = (V < GGML_SF1BIT_MAX_PIN_LO) ? (int32_t) V : GGML_SF1BIT_MAX_PIN_LO;
+        return;
+    }
+
+    int32_t n_ids   = (int32_t) (hdr & 0xFu);
+    int32_t rng_len = (int32_t) ((hdr >> 4) & 0x3FFu);
+    int32_t lo_cnt  = (int32_t) ((hdr >> 14) & 0x3FFu);
+
+    if (n_ids > GGML_SF1BIT_MAX_PIN_IDS)     n_ids   = GGML_SF1BIT_MAX_PIN_IDS;
+    if (rng_len > GGML_SF1BIT_MAX_PIN_RANGE) rng_len = GGML_SF1BIT_MAX_PIN_RANGE;
+    if (lo_cnt > GGML_SF1BIT_MAX_PIN_LO)     lo_cnt  = GGML_SF1BIT_MAX_PIN_LO;
+    if ((int64_t) lo_cnt > V)                lo_cnt  = (int32_t) V;
+    out->lo_cnt = lo_cnt;
+
+    if (rng_len > 0) {
+        int32_t rb = ggml_get_op_params_i32(dst, 12);
+        if (rb >= 0 && (int64_t) rb < V) {
+            int64_t re = (int64_t) rb + (int64_t) rng_len;
+            if (re > V) re = V;
+            if (rb < lo_cnt) rb = lo_cnt;
+            if ((int64_t) rb < re) {
+                out->rng_beg = rb;
+                out->rng_end = (int32_t) re;
+            }
+        }
+    }
+
+    for (int32_t k = 0; k < n_ids; ++k) {
+        const int32_t id = ggml_get_op_params_i32(dst, 4 + k);
+        if (id < 0 || (int64_t) id >= V) {
+            continue;
+        }
+        if (id < out->lo_cnt || (id >= out->rng_beg && id < out->rng_end)) {
+            continue;
+        }
+        int dup = 0;
+        for (int32_t j = 0; j < out->n_ids; ++j) {
+            if (out->ids[j] == id) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            out->ids[out->n_ids++] = id;
+        }
+    }
+}
+
 static bool ggml_sf1bit_try_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -781,7 +889,11 @@ static bool ggml_sf1bit_try_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
-    if (src0->extra != NULL || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
+    if (dst->src[2] != NULL || dst->src[3] != NULL) {
+        return false;
+    }
+    if (src0->extra != NULL || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
+        dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) {
         return false;
     }
     const int64_t D = src0->ne[0];
@@ -829,7 +941,7 @@ static bool ggml_sf1bit_try_mul_mat(
     }
 
     // With L3-OCB active (M < D), expand K_top slightly (128->256 MTP, 256->512 target) for
-    // empirically higher retained probability mass than full-D K=256 (99.28% vs 99.21%) at ~0.05 ms Stage 2 cost.
+    // empirically higher retained probability mass at ~0.05 ms Stage 2 cost.
     if (c->ocb_m > 0 && c->ocb_m < D) {
         if (K_top <= 128) K_top = 256;
         else if (K_top < 512) K_top = 512;
@@ -840,7 +952,6 @@ static bool ggml_sf1bit_try_mul_mat(
     // Step 1: Thread 0 quantizes the B input vectors h -> int16 (Stage 1) and vec_dot_type (Stage 2)
     if (ith == 0) {
         if (c->ocb_m > 0) {
-            // Select top-M_eff dynamic outlier channels across the B input vectors (normalized max |h_b[j]|)
             int32_t m_eff = (B == 1) ? c->ocb_m : (c->ocb_m + 256);
             if (m_eff > (int32_t) D) m_eff = (int32_t) D;
             c->ocb_m_cur = m_eff;
@@ -879,7 +990,7 @@ static bool ggml_sf1bit_try_mul_mat(
                     const float x = hf[c->ocb_cols[r]];
                     if (isfinite(x)) abs_sum += (double) fabsf(x);
                 }
-                // Guaranteed |sum_{r} hq[r]| <= budget + m_eff/2 <= 32000 < 32767 -> ZERO int16 overflow for any m_eff!
+                // Guaranteed |sum_{r} hq[r]| <= budget + m_eff/2 <= 32000 < 32767 -> ZERO int16 overflow!
                 const double budget = (24000.0 + 0.5 * (double) m_eff <= 32000.0)
                     ? 24000.0
                     : fmax(1000.0, 32000.0 - 0.5 * (double) m_eff);
@@ -947,7 +1058,7 @@ static bool ggml_sf1bit_try_mul_mat(
 
     ggml_barrier(params->threadpool);
 
-    // Step 2: Stage 1 — Single-pass scan over 1-bit sign_bits for ALL B tokens simultaneously!
+    // Step 2: Stage 1 - Single-pass scan over 1-bit sign_bits for ALL B tokens simultaneously.
     const int64_t rows_per_thr = (V + nth - 1) / nth;
     const int64_t v_beg = (int64_t) ith * rows_per_thr;
     const int64_t v_end = v_beg + rows_per_thr < V ? v_beg + rows_per_thr : V;
@@ -967,7 +1078,7 @@ static bool ggml_sf1bit_try_mul_mat(
         const int32_t * sel_cols = c->ocb_cols;
 
         if (B == 1) {
-            const int64_t tile_vb = 64; // 2048 rows = 4 KB int16 acc in L1D!
+            const int64_t tile_vb = 64; // 2048 rows = 4 KB int16 acc in L1D
             const int64_t n_tiles = (n_v32 + tile_vb - 1) / tile_vb;
             const int64_t tl_beg = ((int64_t) ith * n_tiles) / nth;
             const int64_t tl_end = ((int64_t) (ith + 1) * n_tiles) / nth;
@@ -1042,8 +1153,8 @@ static bool ggml_sf1bit_try_mul_mat(
             }
             c->thr_counts[0][ith] = sz;
         } else {
-            // B = 2..16 speculative verify: 16-word (512-row) tiles = 1 KB/tok (<= 16 KB total in L1D!),
-            // reading ONE 64-byte cache line per channel and reusing it across ALL B tokens simultaneously!
+            // B = 2..16 speculative verify: 16-word (512-row) tiles = 1 KB/tok (<= 16 KB total in L1D),
+            // reading ONE 64-byte cache line per channel and reusing it across ALL B tokens simultaneously.
             const int64_t tile_vb = 16;
             const int64_t n_tiles = (n_v32 + tile_vb - 1) / tile_vb;
             const int64_t tl_beg = ((int64_t) ith * n_tiles) / nth;
@@ -1176,8 +1287,15 @@ static bool ggml_sf1bit_try_mul_mat(
     ggml_barrier(params->threadpool);
 
     // Step 3: Thread 0 merges per-thread heaps into global top-K_top candidates per token
+    //         and appends any force-pinned special/EOG/control tokens not already in top-K_top
+    //         (strictly unique IDs -> zero duplicate Stage-2 vec_dot work and zero write races).
     if (ith == 0) {
         sf1bit_cand_t merged[GGML_SF1BIT_MAX_K];
+        sf1bit_pin_t  pin;
+        sf1bit_decode_pins(dst, V, &pin);
+        const int32_t rng_len = pin.rng_end - pin.rng_beg;
+        const int32_t n_pin_total = pin.lo_cnt + rng_len + pin.n_ids;
+
         for (int64_t b = 0; b < B; ++b) {
             int msz = 0;
             for (int t = 0; t < nth; ++t) {
@@ -1187,10 +1305,50 @@ static bool ggml_sf1bit_try_mul_mat(
                     sf1bit_heap_push(merged, &msz, K_top, tc[i].score, tc[i].id);
                 }
             }
-            c->glob_n[b] = msz;
             for (int i = 0; i < msz; ++i) {
                 c->glob_ids[b][i] = merged[i].id;
             }
+            if (n_pin_total > 0) {
+                uint64_t pin_seen[(GGML_SF1BIT_MAX_PIN_TOTAL + 63) / 64];
+                memset(pin_seen, 0, sizeof(pin_seen));
+                for (int i = 0; i < msz; ++i) {
+                    const int32_t id = merged[i].id;
+                    int32_t pidx = -1;
+                    if (id >= 0 && id < pin.lo_cnt) {
+                        pidx = id;
+                    } else if (id >= pin.rng_beg && id < pin.rng_end) {
+                        pidx = pin.lo_cnt + (id - pin.rng_beg);
+                    } else {
+                        for (int32_t k = 0; k < pin.n_ids; ++k) {
+                            if (id == pin.ids[k]) {
+                                pidx = pin.lo_cnt + rng_len + k;
+                                break;
+                            }
+                        }
+                    }
+                    if (pidx >= 0) {
+                        pin_seen[pidx >> 6] |= (1ULL << (pidx & 63));
+                    }
+                }
+                for (int32_t v = 0; v < pin.lo_cnt; ++v) {
+                    if ((pin_seen[v >> 6] & (1ULL << (v & 63))) == 0ULL) {
+                        c->glob_ids[b][msz++] = v;
+                    }
+                }
+                for (int32_t u = 0; u < rng_len; ++u) {
+                    const int32_t pidx = pin.lo_cnt + u;
+                    if ((pin_seen[pidx >> 6] & (1ULL << (pidx & 63))) == 0ULL) {
+                        c->glob_ids[b][msz++] = pin.rng_beg + u;
+                    }
+                }
+                for (int32_t k = 0; k < pin.n_ids; ++k) {
+                    const int32_t pidx = pin.lo_cnt + rng_len + k;
+                    if ((pin_seen[pidx >> 6] & (1ULL << (pidx & 63))) == 0ULL) {
+                        c->glob_ids[b][msz++] = pin.ids[k];
+                    }
+                }
+            }
+            c->glob_n[b] = msz;
         }
         if (B == 1 && c->lut_bits && sf1bit_lut_mode() == 3) {
             static long long n_calls = 0;
@@ -1203,7 +1361,7 @@ static bool ggml_sf1bit_try_mul_mat(
 
     ggml_barrier(params->threadpool);
 
-    // Step 4: Stage 2 — Exact native ggml vec_dot ONLY on the top-K_top candidates!
+    // Step 4: Stage 2 - Exact native ggml vec_dot ONLY on the top-K_top + pinned candidates.
     for (int64_t b = 0; b < B; ++b) {
         const int32_t gn = c->glob_n[b];
         float * drow = (float *) ((char *) dst->data + (size_t) b * dst->nb[1]);

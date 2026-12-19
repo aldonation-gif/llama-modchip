@@ -158,6 +158,25 @@ struct llama_test_moe_cache_borrow_info {
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// MoE cache telemetry snapshot (CPU-RAM and GPU modes).
+struct llama_moe_cache_stats {
+    bool    active;
+    bool    cpu_mode;
+    int32_t policy;               // 0 = lru, 1 = tinylfu
+    size_t  hits;
+    size_t  misses;
+    size_t  tinylfu_rejected;
+    size_t  prefill_bypass_misses;
+    size_t  prefill_bypass_layers;
+    size_t  direct_io_bytes;
+    size_t  resident_bytes;
+    size_t  sketch_bytes;
+    int32_t n_slots;
+    int32_t n_staging;
+};
+
+LLAMA_API llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

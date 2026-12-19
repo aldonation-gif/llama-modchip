@@ -59,6 +59,7 @@ GGML_TYPES = {
     43: "f8_e4m3",
     44: "fractal_64",
     45: "vq3_64",
+    143: "ptq1_0",
 }
 
 # GGUF value types (gguf.h).

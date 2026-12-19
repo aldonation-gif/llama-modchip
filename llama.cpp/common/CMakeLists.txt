@@ -105,6 +105,11 @@ add_library(${TARGET}
     peg-parser.h
     preset.cpp
     preset.h
+    rc_arbiter_l1.h
+    rc_predictor.h
+    rc_routecrack2.h
+    rc_stockfish.h
+    rc_trie_v2.h
     reasoning-budget.cpp
     reasoning-budget.h
     sampling.cpp

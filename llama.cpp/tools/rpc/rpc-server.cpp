@@ -1,11 +1,13 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
+#include "../../ggml/src/ggml-rpc/rpc-auth.h"
 #ifdef _WIN32
 #  define NOMINMAX
 #  include <windows.h>
 #  include <fcntl.h>
 #  include <io.h>
 #else
+#  include <csignal>
 #  include <unistd.h>
 #endif
 #include <algorithm>
@@ -76,11 +78,12 @@ static bool common_create_directories(const std::filesystem::path & path, std::e
 }
 
 struct rpc_server_params {
-    std::string              host        = "127.0.0.1";
-    int                      port        = 50052;
-    bool                     use_cache   = false;
-    int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
+    std::string              host            = "127.0.0.1";
+    int                      port            = 50052;
+    bool                     use_cache       = false;
+    int                      n_threads       = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
+    std::string              auth_token_file;
 };
 
 static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
@@ -92,6 +95,7 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
+    fprintf(stderr, "  --auth-token-file PATH           0600 file containing >=32-char HMAC-SHA256 PSK (or set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE)\n");
     fprintf(stderr, "\n");
 }
 
@@ -139,6 +143,11 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
             }
         } else if (arg == "-c" || arg == "--cache") {
             params.use_cache = true;
+        } else if (arg == "--auth-token-file") {
+            if (++i >= argc) {
+                return false;
+            }
+            params.auth_token_file = argv[i];
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argc, argv, params);
             exit(0);
@@ -196,6 +205,10 @@ static std::vector<ggml_backend_dev_t> get_devices(const rpc_server_params & par
 
 int main(int argc, char * argv[]) {
     std::setlocale(LC_NUMERIC, "C");
+#ifndef _WIN32
+    // Prevent abrupt peer disconnects from terminating the RPC server daemon via SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     ggml_backend_load_all();
 
@@ -205,22 +218,47 @@ int main(int argc, char * argv[]) {
         return 1;
     }
 
-    if (params.host != "127.0.0.1") {
-        fprintf(stderr, "\n");
-        fprintf(stderr, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
-        fprintf(stderr, "WARNING: Host ('%s') is != '127.0.0.1'\n", params.host.c_str());
-        fprintf(stderr, "         Never expose the RPC server to an open network!\n");
-        fprintf(stderr, "         This is an experimental feature and is not secure!\n");
-        fprintf(stderr, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
-        fprintf(stderr, "\n");
+    modchip_rpc_auth::ScopedSecret auth_token;
+    std::string auth_err;
+    if (!modchip_rpc_auth::load_configured_token(params.auth_token_file, auth_token.value, auth_err)) {
+        fprintf(stderr, "error: %s\n", auth_err.c_str());
+        return 1;
     }
+    if (!params.auth_token_file.empty()) {
+#ifdef _WIN32
+        _putenv_s("MODCHIP_RPC_TOKEN_FILE", params.auth_token_file.c_str());
+#else
+        setenv("MODCHIP_RPC_TOKEN_FILE", params.auth_token_file.c_str(), 1);
+#endif
+    }
+
+    const bool is_loopback = modchip_rpc_auth::is_loopback_host(params.host);
+    if (!is_loopback && auth_token.empty()) {
+        fprintf(stderr, "\n");
+        fprintf(stderr, "ERROR: Refusing to bind ggml-rpc-server to non-loopback host '%s' without authentication!\n", params.host.c_str());
+        fprintf(stderr, "       Unauthenticated RPC allows arbitrary tensor allocation and execution on this host.\n");
+        fprintf(stderr, "       Either:\n");
+        fprintf(stderr, "         1. Bind to 127.0.0.1 (default) and connect via SSH tunnel ('./modchip cluster start --ssh-workers ...'), OR\n");
+        fprintf(stderr, "         2. Generate a 256-bit PSK ('./modchip cluster keygen') and pass --auth-token-file <path> (chmod 0600)\n");
+        fprintf(stderr, "            or set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE.\n");
+        fprintf(stderr, "\n");
+        return 1;
+    }
+    if (!is_loopback) {
+        fprintf(stderr, "[modchip-rpc] Non-loopback bind '%s' protected by HMAC-SHA256 mutual challenge-response admission auth.\n", params.host.c_str());
+        fprintf(stderr, "[modchip-rpc] Note: Post-handshake TCP RPC frames are plaintext (trusted switched LAN only);\n");
+        fprintf(stderr, "[modchip-rpc]       use SSH tunneling (--ssh-workers) or WireGuard/Tailscale for transport encryption.\n");
+    }
+    auth_token.wipe();
 
     auto devices = get_devices(params);
     if (devices.empty()) {
         fprintf(stderr, "No devices found\n");
         return 1;
     }
-    std::string endpoint = params.host + ":" + std::to_string(params.port);
+    std::string endpoint = (params.host.find(':') != std::string::npos && params.host.front() != '[')
+        ? ("[" + params.host + "]:" + std::to_string(params.port))
+        : (params.host + ":" + std::to_string(params.port));
     const char * cache_dir = nullptr;
     std::string cache_dir_str;
     if (params.use_cache) {

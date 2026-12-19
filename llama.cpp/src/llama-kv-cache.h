@@ -168,6 +168,7 @@ public:
     ggml_type type_v() const;
 
     modchip_sealkv_layer * get_sealkv(int32_t il) const;
+    bool has_sealkv() const { return sealkv_any; }
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -447,6 +448,7 @@ public:
     ggml_type type_v() const;
 
     modchip_sealkv_layer * get_sealkv(int32_t il) const;
+    bool has_sealkv() const { return kv != nullptr && kv->has_sealkv(); }
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;

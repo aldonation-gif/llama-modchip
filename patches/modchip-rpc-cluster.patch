@@ -1,0 +1,2435 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1550cbd..225f762 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1211,6 +1211,9 @@ static void add_rpc_devices(const std::string & servers) {
+     }
+     for (const auto & server : rpc_servers) {
+         auto reg = ggml_backend_rpc_add_server_fn(server.c_str());
++        if (!reg) {
++            throw std::invalid_argument("failed to connect or authenticate to RPC server: " + server);
++        }
+         ggml_backend_register(reg);
+     }
+ }
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 019f414..4e9155e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1177,7 +1177,7 @@ static bool ggml_is_view_op(enum ggml_op op) {
+ // scheduler
+ 
+ #ifndef GGML_SCHED_MAX_BACKENDS
+-#define GGML_SCHED_MAX_BACKENDS 16
++#define GGML_SCHED_MAX_BACKENDS 32
+ #endif
+ 
+ #ifndef GGML_SCHED_MAX_SPLIT_INPUTS
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 3b110be..edad9f7 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -4,10 +4,13 @@
+ #include "ggml-cpp.h"
+ #include "transport.h"
+ #include "log.h"
++#include "rpc-auth.h"
++#include "rpc-wire.h"
+ 
+ #include <array>
+ #include <chrono>
+ #include <cinttypes>
++#include <cmath>
+ #include <optional>
+ #include <string>
+ #include <thread>
+@@ -511,14 +514,43 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
+     return sock->recv_data(input.data(), size);
+ }
+ 
++static inline bool rpc_is_unsafe_custom_op(uint32_t op) {
++    return op == GGML_OP_MAP_CUSTOM1 ||
++           op == GGML_OP_MAP_CUSTOM2 ||
++           op == GGML_OP_MAP_CUSTOM3 ||
++           op == GGML_OP_CUSTOM;
++}
++
+ static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
+-    size_t pos = endpoint.find(':');
+-    if (pos == std::string::npos) {
++    if (endpoint.empty()) {
++        return false;
++    }
++    std::string port_str;
++    if (endpoint.front() == '[') {
++        const size_t close_br = endpoint.find(']');
++        if (close_br == std::string::npos || close_br + 2 >= endpoint.size() || endpoint[close_br + 1] != ':') {
++            return false;
++        }
++        host = endpoint.substr(1, close_br - 1);
++        port_str = endpoint.substr(close_br + 2);
++    } else {
++        const size_t pos = endpoint.rfind(':');
++        if (pos == std::string::npos || pos == 0 || pos + 1 >= endpoint.size()) {
++            return false;
++        }
++        host = endpoint.substr(0, pos);
++        port_str = endpoint.substr(pos + 1);
++    }
++    if (host.empty()) {
+         return false;
+     }
+-    host = endpoint.substr(0, pos);
+     try {
+-        port = std::stoi(endpoint.substr(pos + 1));
++        size_t idx = 0;
++        const int p = std::stoi(port_str, &idx);
++        if (idx != port_str.size() || p <= 0 || p > 65535) {
++            return false;
++        }
++        port = p;
+     } catch (...) {
+         return false;
+     }
+@@ -529,15 +561,42 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
+ // request_data is input followed by an optional payload, so large data does not need to be copied into input
+ // No response
+ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
+-    uint8_t cmd_byte = cmd;
++    if (input_size > SIZE_MAX - payload_size) {
++        LOG_ERROR("[%s] request size overflow\n", __func__);
++        return false;
++    }
++    const uint8_t  cmd_byte     = static_cast<uint8_t>(cmd);
++    const uint64_t request_size = static_cast<uint64_t>(input_size) + static_cast<uint64_t>(payload_size);
++    const size_t   hdr_size     = sizeof(cmd_byte) + sizeof(request_size);
++    // Coalesce small RPC frames into a single send() so TCP_NODELAY does not emit 4 fragmented packets per command.
++    if (request_size <= 65536 - hdr_size) {
++        const size_t total_frame = hdr_size + static_cast<size_t>(request_size);
++        thread_local std::vector<uint8_t> frame_buf;
++        frame_buf.resize(total_frame);
++        uint8_t * p = frame_buf.data();
++        std::memcpy(p, &cmd_byte, sizeof(cmd_byte));
++        p += sizeof(cmd_byte);
++        std::memcpy(p, &request_size, sizeof(request_size));
++        p += sizeof(request_size);
++        if (input_size > 0) {
++            std::memcpy(p, input, input_size);
++            p += input_size;
++        }
++        if (payload_size > 0) {
++            std::memcpy(p, payload, payload_size);
++        }
++        if (!sock->send_data(frame_buf.data(), total_frame)) {
++            return false;
++        }
++        return sock->flush();
++    }
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+     }
+-    const size_t request_size = input_size + payload_size;
+     if (!sock->send_data(&request_size, sizeof(request_size))) {
+         return false;
+     }
+-    if (!sock->send_data(input, input_size)) {
++    if (input_size > 0 && !sock->send_data(input, input_size)) {
+         return false;
+     }
+     if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
+@@ -835,11 +894,32 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+         return false;
+     }
+ 
++    modchip_rpc_auth::ScopedSecret auth_token;
++    std::string auth_err;
++    if (!modchip_rpc_auth::load_configured_token("", auth_token.value, auth_err)) {
++        LOG_ERROR("RPC auth configuration error for %s: %s\n", endpoint.c_str(), auth_err.c_str());
++        return false;
++    }
++    if (!modchip_rpc_auth::is_loopback_host(host) && auth_token.empty()) {
++        LOG_ERROR("Refusing unauthenticated RPC connection to non-loopback endpoint %s "
++                  "(set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE or tunnel over SSH to 127.0.0.1)\n",
++                  endpoint.c_str());
++        return false;
++    }
++
+     sock = socket_t::connect(host.c_str(), port);
+     if (sock == nullptr) {
+         LOG_ERROR("Failed to connect to %s\n", endpoint.c_str());
+         return false;
+     }
++    if (!auth_token.empty()) {
++        if (!modchip_rpc_auth::client_handshake(sock, auth_token.value, "rpc", auth_err)) {
++            LOG_ERROR("RPC authentication failed for %s: %s\n", endpoint.c_str(), auth_err.c_str());
++            sock = nullptr;
++            return false;
++        }
++        LOG_DBG("[%s] authenticated to %s via HMAC-SHA256\n", __func__, endpoint.c_str());
++    }
+     if (!negotiate_hello(sock, flags)) {
+         LOG_ERROR("RPC handshake failed for %s\n", endpoint.c_str());
+         return false;
+@@ -969,8 +1049,13 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
+         result.nb[i] = tensor->nb[i];
+     }
+     result.op = tensor->op;
+-    for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+-        result.op_params[i] = tensor->op_params[i];
++    if (rpc_is_unsafe_custom_op(result.op)) {
++        // Never leak local process function/userdata pointers over the wire
++        memset(result.op_params, 0, sizeof(result.op_params));
++    } else {
++        for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
++            result.op_params[i] = tensor->op_params[i];
++        }
+     }
+     result.flags = tensor->flags;
+     for (uint32_t i = 0; i < GGML_MAX_SRC; i++) {
+@@ -1615,10 +1700,29 @@ static bool rpc_check_node(const ggml_tensor * node) {
+     return true;
+ }
+ 
++enum class rpc_allreduce_wire_mode : uint8_t {
++    AUTO = 0, // exact F32 for decode (ne < 32768), BF16 for large prefill (ne >= 32768)
++    F32  = 1, // always exact F32
++    BF16 = 2, // symmetric BF16 for ne >= 256 (2.0x smaller)
++    Q8   = 3, // symmetric 66B/64f Q8_64 for ne >= 256 (3.88x smaller)
++};
++
++static const char * rpc_allreduce_wire_name(rpc_allreduce_wire_mode m) {
++    switch (m) {
++        case rpc_allreduce_wire_mode::AUTO: return "auto";
++        case rpc_allreduce_wire_mode::F32:  return "f32";
++        case rpc_allreduce_wire_mode::BF16: return "bf16";
++        case rpc_allreduce_wire_mode::Q8:   return "q8";
++        default:                            return "f32";
++    }
++}
++
+ class rpc_server {
+ public:
+-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
+-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
++    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir,
++               std::string listen_host = "127.0.0.1", std::string auth_token = "")
++        : backends(std::move(all_backends)), cache_dir(cache_dir),
++          listen_host(std::move(listen_host)), auth_token(std::move(auth_token)) {
+         stored_graphs.resize(backends.size());
+         comm_states.resize(backends.size());
+         ggml_init_params params {
+@@ -1677,11 +1781,12 @@ private:
+     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
+     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
+     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
+-    ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
++    ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor, bool allow_custom_query = false);
+     ggml_tensor * deserialize_op(struct ggml_context * ctx, const rpc_tensor & tensor, const rpc_tensor (&srcs)[GGML_MAX_SRC],
+                                  const rpc_tensor * view_srcs = nullptr);
+     bool deserialize_tensors(struct ggml_context * ctx, const rpc_tensor * tensors, uint32_t n_tensors,
+-                             std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx);
++                             std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx,
++                             bool allow_custom_query = false);
+ 
+ 
+     // Per-device state for one communicator.
+@@ -1692,6 +1797,8 @@ private:
+         uint32_t                rank = 0;
+         uint32_t                world = 0;
+         ggml_backend_t          pairwise_backend = nullptr;
++        bool                    pairwise_both_host = false;
++        rpc_allreduce_wire_mode negotiated_wire = rpc_allreduce_wire_mode::F32;
+         ggml_backend_buffer_ptr scratch;
+         size_t                  scratch_size = 0;
+         std::vector<uint8_t>    send_buf;
+@@ -1708,6 +1815,8 @@ private:
+ 
+     std::vector<ggml_backend_t> backends;
+     const char * cache_dir;
++    std::string listen_host;
++    modchip_rpc_auth::ScopedSecret auth_token;
+     std::unordered_set<ggml_backend_buffer_t> buffers;
+     // computed graphs cached per backend, keyed by uid
+     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+@@ -1757,7 +1866,8 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_
+ // add_tensor): a source sent after its user is rejected; a tensor may be its own source (ggml_cast).
+ // `tensor_idx` receives the index in `created` by tensor id. Returns false on a malformed request.
+ bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor * tensors, uint32_t n_tensors,
+-                                     std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx) {
++                                     std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx,
++                                     bool allow_custom_query) {
+     tensor_idx.reserve(n_tensors);
+     created.assign(n_tensors, nullptr);
+     auto lookup = [&](uint64_t id, ggml_tensor ** out) {
+@@ -1774,7 +1884,7 @@ bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor
+     };
+     for (uint32_t i = 0; i < n_tensors; i++) {
+         const rpc_tensor & wire = tensors[i];
+-        ggml_tensor * result = deserialize_tensor(ctx, &wire);
++        ggml_tensor * result = deserialize_tensor(ctx, &wire, allow_custom_query);
+         if (result == nullptr) {
+             return false;
+         }
+@@ -1838,7 +1948,9 @@ bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vect
+ 
+     std::vector<ggml_tensor *> created;
+     std::unordered_map<uint64_t, uint32_t> tensor_idx;
+-    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx)) {
++    // Allow custom ops ONLY in supports_op capability queries (op_params are zeroed, never dereferenced)
++    // so mixed graphs containing local CPU custom ops can query the server cleanly without dropping the socket.
++    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx, /*allow_custom_query=*/true)) {
+         return false;
+     }
+ 
+@@ -1853,7 +1965,11 @@ bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vect
+             return false;
+         }
+         const ggml_tensor * node = created[it->second];
+-        response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
++        if (rpc_is_unsafe_custom_op(static_cast<uint32_t>(node->op)) || rpc_op_has_client_pointers(node)) {
++            response[i] = 0;
++        } else {
++            response[i] = ggml_backend_dev_supports_op(dev, node);
++        }
+     }
+     return true;
+ }
+@@ -1978,7 +2094,7 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
+ }
+ 
+ // rejects the values that ggml_new_tensor or the backends would assert on
+-ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
++ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor, bool allow_custom_query) {
+     if (tensor->type >= GGML_TYPE_COUNT || ggml_blck_size((ggml_type) tensor->type) == 0) {
+         LOG_ERROR("[%s] invalid tensor type: %u\n", __func__, tensor->type);
+         return nullptr;
+@@ -1988,6 +2104,11 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
+         LOG_ERROR("[%s] invalid tensor op: %u\n", __func__, tensor->op);
+         return nullptr;
+     }
++    const bool is_custom_op = rpc_is_unsafe_custom_op(tensor->op);
++    if (is_custom_op && !allow_custom_query) {
++        LOG_ERROR("[%s] refusing unsafe custom op %u (host function pointers cannot cross RPC)\n", __func__, tensor->op);
++        return nullptr;
++    }
+     if (tensor->ne[0] % ggml_blck_size(type) != 0) {
+         LOG_ERROR("[%s] ne[0] = %u is not a multiple of the %s block size\n", __func__, tensor->ne[0], ggml_type_name(type));
+         return nullptr;
+@@ -2023,8 +2144,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
+     }
+     result->buffer = buffer;
+     result->op = (ggml_op) tensor->op;
+-    for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+-        result->op_params[i] = tensor->op_params[i];
++    if (is_custom_op) {
++        std::memset(result->op_params, 0, sizeof(result->op_params));
++    } else {
++        for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
++            result->op_params[i] = tensor->op_params[i];
++        }
+     }
+     result->flags = tensor->flags;
+     result->data = reinterpret_cast<void *>(tensor->data);
+@@ -2342,7 +2467,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+ 
+     std::vector<ggml_tensor *> created;
+     std::unordered_map<uint64_t, uint32_t> tensor_idx;
+-    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx)) {
++    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx, /*allow_custom_query=*/false)) {
+         return false;
+     }
+     for (uint32_t i = 0; i < n_nodes; i++) {
+@@ -2354,6 +2479,10 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+             return false;
+         }
+         ggml_tensor * node = created[it->second];
++        if (rpc_is_unsafe_custom_op(static_cast<uint32_t>(node->op))) {
++            LOG_ERROR("[%s] refusing unsafe custom op node %u (%s)\n", __func__, i, node->name);
++            return false;
++        }
+         if (!rpc_check_node(node)) {
+             LOG_ERROR("[%s] graph node %u (%s) is a custom op, or it or one of its sources is not allocated on this server\n", __func__, i, node->name);
+             return false;
+@@ -2418,14 +2547,15 @@ static bool comm_caps_handshake(const socket_ptr & peer, bool recv_first) {
+     uint8_t local_caps[RPC_CONN_CAPS_SIZE]  = {};
+     uint8_t remote_caps[RPC_CONN_CAPS_SIZE] = {};
+     peer->get_caps(local_caps);
++    const int tmo = modchip_rpc_auth::HANDSHAKE_TIMEOUT_MS;
+     if (recv_first) {
+-        if (!peer->recv_data(remote_caps, sizeof(remote_caps)) ||
+-            !peer->send_data(local_caps, sizeof(local_caps))) {
++        if (!peer->recv_data_deadline(remote_caps, sizeof(remote_caps), tmo) ||
++            !peer->send_data_deadline(local_caps, sizeof(local_caps), tmo) || !peer->flush()) {
+             return false;
+         }
+     } else {
+-        if (!peer->send_data(local_caps, sizeof(local_caps)) ||
+-            !peer->recv_data(remote_caps, sizeof(remote_caps))) {
++        if (!peer->send_data_deadline(local_caps, sizeof(local_caps), tmo) || !peer->flush() ||
++            !peer->recv_data_deadline(remote_caps, sizeof(remote_caps), tmo)) {
+             return false;
+         }
+     }
+@@ -2433,11 +2563,32 @@ static bool comm_caps_handshake(const socket_ptr & peer, bool recv_first) {
+     return true;
+ }
+ 
++static rpc_allreduce_wire_mode get_rpc_allreduce_wire_mode() {
++    static const rpc_allreduce_wire_mode mode = []() {
++        const char * env = std::getenv("MODCHIP_RPC_ALLREDUCE_WIRE");
++        if (!env || !env[0]) {
++            return rpc_allreduce_wire_mode::AUTO;
++        }
++        if (std::strcmp(env, "q8") == 0 || std::strcmp(env, "Q8") == 0 || std::strcmp(env, "q8_64") == 0) {
++            return rpc_allreduce_wire_mode::Q8;
++        }
++        if (std::strcmp(env, "bf16") == 0 || std::strcmp(env, "BF16") == 0) {
++            return rpc_allreduce_wire_mode::BF16;
++        }
++        if (std::strcmp(env, "f32") == 0 || std::strcmp(env, "F32") == 0) {
++            return rpc_allreduce_wire_mode::F32;
++        }
++        return rpc_allreduce_wire_mode::AUTO;
++    }();
++    return mode;
++}
++
+ // The comm link between servers uses the same caps negotiation as the client HELLO,
+ // so it gets the same transport upgrades (e.g. RDMA).
+ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
+     response.ok = 0;
+-    if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world) {
++    if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world ||
++        request.port == 0 || request.port > 65535) {
+         return true;
+     }
+     const uint32_t dev_id = request.device;
+@@ -2450,34 +2601,61 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+     // Joining a communicator blocks until every rank arrives, so drain outstanding work first.
+     sync_all_backends();
+ 
++    static constexpr int COMM_ACCEPT_TOTAL_MS = 15000;
++
+     // Rank 0 listens and accepts world-1 peers; every other rank connects back to it.
+     if (request.rank == 0) {
+-        socket_ptr srv = socket_t::create_server("0.0.0.0", request.port);
++        const std::string bind_host = listen_host.empty() ? "127.0.0.1" : listen_host;
++        socket_ptr srv = socket_t::create_server(bind_host.c_str(), static_cast<int>(request.port));
+         if (srv == nullptr) {
+-            LOG_ERROR("[%s] failed to listen on comm port %u\n", __func__, request.port);
++            LOG_ERROR("[%s] failed to listen on comm port %s:%u\n", __func__, bind_host.c_str(), request.port);
+             return true;
+         }
+         // Store peers[i] as rank i + 1, as comm_bootstrap_exchange needs.
+-        // Each peer sends its rank because peers may connect in any order.
+-        state.peers.resize(request.world - 1);
+-        for (uint32_t i = 1; i < request.world; i++) {
+-            socket_ptr peer = srv->accept();
++        // Bounded total deadline with retry on rogue/unauthenticated connections so a single stray
++        // probe cannot stall or abort communicator setup.
++        state.peers.assign(request.world - 1, nullptr);
++        const auto accept_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(COMM_ACCEPT_TOTAL_MS);
++        uint32_t joined = 0;
++        while (joined < request.world - 1) {
++            const int rem_ms = modchip_rpc_auth::remaining_ms_until(accept_deadline);
++            if (rem_ms <= 0) {
++                LOG_ERROR("[%s] timed out waiting for peer ranks (%u/%u joined)\n", __func__, joined, request.world - 1);
++                state.peers.clear();
++                return true;
++            }
++            socket_ptr peer = srv->accept_timeout(rem_ms);
++            if (peer == nullptr) {
++                LOG_ERROR("[%s] accept timed out or failed (%u/%u joined)\n", __func__, joined, request.world - 1);
++                state.peers.clear();
++                return true;
++            }
++            std::string peer_auth_err;
++            if (!auth_token.empty() && !modchip_rpc_auth::server_handshake(peer, auth_token.value, "comm", peer_auth_err)) {
++                LOG_WARN("[%s] ignoring unauthenticated peer comm probe: %s\n", __func__, peer_auth_err.c_str());
++                continue;
++            }
+             uint32_t peer_rank = 0;
+-            if (peer == nullptr || !comm_caps_handshake(peer, /*recv_first =*/ true) ||
+-                !peer->recv_data(&peer_rank, sizeof(peer_rank)) ||
++            if (!comm_caps_handshake(peer, /*recv_first =*/ true) ||
++                !peer->recv_data_deadline(&peer_rank, sizeof(peer_rank), modchip_rpc_auth::HANDSHAKE_TIMEOUT_MS) ||
+                 peer_rank == 0 || peer_rank >= request.world || state.peers[peer_rank - 1] != nullptr) {
+                 LOG_ERROR("[%s] bad peer connection (rank %u)\n", __func__, peer_rank);
+                 state.peers.clear();
+                 return true;
+             }
+             state.peers[peer_rank - 1] = std::move(peer);
++            ++joined;
+         }
+     } else {
+         const std::string host(request.host, strnlen(request.host, sizeof(request.host)));
++        if (!modchip_rpc_auth::is_loopback_host(host) && auth_token.empty()) {
++            LOG_ERROR("[%s] refusing unauthenticated peer comm to non-loopback host %s:%u\n", __func__, host.c_str(), request.port);
++            return true;
++        }
+         socket_ptr peer;
+         // rank 0 may not be listening yet, retry for a few seconds
+         for (int i = 0; i < 100 && peer == nullptr; i++) {
+-            peer = socket_t::connect(host.c_str(), request.port);
++            peer = socket_t::connect(host.c_str(), static_cast<int>(request.port));
+             if (peer == nullptr) {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+             }
+@@ -2486,8 +2664,14 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+             LOG_ERROR("[%s] failed to connect to peer %s:%u\n", __func__, host.c_str(), request.port);
+             return true;
+         }
+-        if (!comm_caps_handshake(peer, /*recv_first =*/ false) ||
+-            !peer->send_data(&request.rank, sizeof(request.rank)) || !peer->flush()) {
++        std::string peer_auth_err;
++        if ((!auth_token.empty() && !modchip_rpc_auth::client_handshake(peer, auth_token.value, "comm", peer_auth_err)) ||
++            !comm_caps_handshake(peer, /*recv_first =*/ false) ||
++            !peer->send_data_deadline(&request.rank, sizeof(request.rank), modchip_rpc_auth::HANDSHAKE_TIMEOUT_MS) ||
++            !peer->flush()) {
++            if (!peer_auth_err.empty()) {
++                LOG_ERROR("[%s] peer comm auth failed: %s\n", __func__, peer_auth_err.c_str());
++            }
+             return true;
+         }
+         state.peers.push_back(std::move(peer));
+@@ -2540,9 +2724,46 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+         state.peers.clear();
+         return true;
+     }
+-    state.pairwise_backend = backends[dev_id];
+-    state.allreduce_fn     = comm_allreduce_pairwise;
+-    LOG_INFO("[%s] device %u using pairwise communicator, rank %u\n", __func__, dev_id, request.rank);
++
++    // Deterministically negotiate {is_host, wire_mode} across both ranks so mismatched worker
++    // configs or hybrid CPU+GPU pairs NEVER deadlock on incompatible wire frame sizes.
++    struct comm_wire_proposal {
++        uint8_t is_host;
++        uint8_t wire_mode;
++    };
++    static_assert(sizeof(comm_wire_proposal) == 2, "comm_wire_proposal must be 2 bytes");
++    ggml_backend_buffer_type_t def_buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
++    const comm_wire_proposal self_prop = {
++        static_cast<uint8_t>(def_buft != nullptr && ggml_backend_buft_is_host(def_buft) ? 1 : 0),
++        static_cast<uint8_t>(get_rpc_allreduce_wire_mode()),
++    };
++    comm_wire_proposal all_props[2] = {};
++    if (!comm_bootstrap_exchange(&state, &self_prop, all_props, sizeof(comm_wire_proposal))) {
++        state.peers.clear();
++        return true;
++    }
++
++    const bool both_host = (all_props[0].is_host != 0) && (all_props[1].is_host != 0);
++    rpc_allreduce_wire_mode negotiated = rpc_allreduce_wire_mode::F32;
++    if (both_host) {
++        if (all_props[0].wire_mode == all_props[1].wire_mode && all_props[0].wire_mode <= 3) {
++            negotiated = static_cast<rpc_allreduce_wire_mode>(all_props[0].wire_mode);
++        } else {
++            LOG_WARN("[%s] mismatched MODCHIP_RPC_ALLREDUCE_WIRE across ranks (%u vs %u); falling back safely to F32\n",
++                     __func__, all_props[0].wire_mode, all_props[1].wire_mode);
++            negotiated = rpc_allreduce_wire_mode::F32;
++        }
++    } else {
++        // Hybrid CPU+GPU or GPU+GPU pairwise path: use upstream AUTO (F32 decode, BF16 >= 32768) or F32
++        negotiated = rpc_allreduce_wire_mode::AUTO;
++    }
++
++    state.pairwise_backend   = backends[dev_id];
++    state.pairwise_both_host = both_host;
++    state.negotiated_wire    = negotiated;
++    state.allreduce_fn       = comm_allreduce_pairwise;
++    LOG_INFO("[%s] device %u using pairwise communicator, rank %u (both_host=%d, wire=%s)\n",
++             __func__, dev_id, request.rank, both_host ? 1 : 0, rpc_allreduce_wire_name(negotiated));
+     response.ok = 1;
+     return true;
+ }
+@@ -2580,8 +2801,75 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+     ggml_tensor * t_dst = tensors[0];
+     ggml_backend_t backend = state.pairwise_backend;
+ 
++    if (t_dst == nullptr || t_dst->data == nullptr || t_dst->buffer == nullptr || !ggml_is_contiguously_allocated(t_dst)) {
++        LOG_ERROR("[%s] rejecting null or non-contiguous tensor\n", __func__);
++        return false;
++    }
++
+     const size_t  nbytes = ggml_nbytes(t_dst);
+     const int64_t ne     = ggml_nelements(t_dst);
++    if (ne <= 0 || static_cast<uint64_t>(ne) > SIZE_MAX / sizeof(float)) {
++        LOG_ERROR("[%s] invalid element count %" PRId64 "\n", __func__, ne);
++        return false;
++    }
++
++    // Fast direct host-CPU path (only when BOTH ranks negotiated host-CPU mode during comm_init):
++    // skips per-AllReduce ggml_context/cgraph allocation and uses deadlock-free poll-driven
++    // full-duplex exchange + optional symmetric BF16 / Q8_64 wire compression.
++    if (state.pairwise_both_host && t_dst->type == GGML_TYPE_F32 && ggml_backend_buffer_is_host(t_dst->buffer)) {
++        if (nbytes != static_cast<size_t>(ne) * sizeof(float)) {
++            LOG_ERROR("[%s] F32 nbytes mismatch (%zu vs %zu)\n", __func__, nbytes, static_cast<size_t>(ne) * sizeof(float));
++            return false;
++        }
++        ggml_backend_synchronize(backend);
++        float * dst = reinterpret_cast<float *>(t_dst->data);
++        const rpc_allreduce_wire_mode wmode = state.negotiated_wire;
++        const bool use_q8   = (wmode == rpc_allreduce_wire_mode::Q8   && ne >= 256);
++        const bool use_bf16 = !use_q8 && (
++            (wmode == rpc_allreduce_wire_mode::BF16 && ne >= 256) ||
++            (wmode == rpc_allreduce_wire_mode::AUTO && ne >= 32768));
++
++        if (use_q8) {
++            const size_t wire_bytes = modchip_rpc_wire::q8_64_wire_bytes(ne);
++            state.send_buf.resize(wire_bytes);
++            state.recv_buf.resize(wire_bytes);
++            modchip_rpc_wire::q8_64_pack_inplace_round(dst, ne, state.send_buf.data());
++            if (!state.peers[0]->exchange_full_duplex(state.send_buf.data(), state.recv_buf.data(), wire_bytes, state.rank)) {
++                return false;
++            }
++            modchip_rpc_wire::q8_64_unpack_add(state.recv_buf.data(), dst, ne);
++            return true;
++        }
++        if (use_bf16) {
++            const size_t wire_bytes = static_cast<size_t>(ne) * sizeof(ggml_bf16_t);
++            state.send_buf.resize(wire_bytes);
++            state.recv_buf.resize(wire_bytes);
++            for (int64_t i = 0; i < ne; ++i) {
++                const ggml_bf16_t b = ggml_fp32_to_bf16(dst[i]);
++                std::memcpy(state.send_buf.data() + static_cast<size_t>(i) * sizeof(b), &b, sizeof(b));
++                dst[i] = ggml_bf16_to_fp32(b); // symmetric round for bit-identical ranks
++            }
++            if (!state.peers[0]->exchange_full_duplex(state.send_buf.data(), state.recv_buf.data(), wire_bytes, state.rank)) {
++                return false;
++            }
++            for (int64_t i = 0; i < ne; ++i) {
++                ggml_bf16_t b = {};
++                std::memcpy(&b, state.recv_buf.data() + static_cast<size_t>(i) * sizeof(b), sizeof(b));
++                dst[i] += ggml_bf16_to_fp32(b);
++            }
++            return true;
++        }
++        state.recv_buf.resize(nbytes);
++        if (!state.peers[0]->exchange_full_duplex(dst, state.recv_buf.data(), nbytes, state.rank)) {
++            return false;
++        }
++        for (int64_t i = 0; i < ne; ++i) {
++            float pf = 0.0f;
++            std::memcpy(&pf, state.recv_buf.data() + static_cast<size_t>(i) * sizeof(float), sizeof(float));
++            dst[i] += pf;
++        }
++        return true;
++    }
+ 
+     size_t ctx_size = 16*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
+     struct ggml_init_params params = {
+@@ -2695,13 +2983,22 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
+     }
+ 
+     ggml_tensor * t_dst = deserialize_tensor(request_ctx(), &request.tensor);
+-    if (t_dst == nullptr || t_dst->buffer == nullptr) {
++    if (t_dst == nullptr || t_dst->buffer == nullptr || t_dst->data == nullptr) {
+         LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+         return false;
+     }
+-    if (ggml_nbytes(t_dst) == 0) {
++    if (!ggml_is_contiguously_allocated(t_dst)) {
++        LOG_ERROR("[%s] refusing non-contiguous tensor '%s' in comm_allreduce\n", __func__, t_dst->name);
++        return false;
++    }
++    const size_t nbytes = ggml_nbytes(t_dst);
++    if (nbytes == 0) {
+         return true;
+     }
++    if (!rpc_in_buffer(t_dst->buffer, reinterpret_cast<uint64_t>(t_dst->data), nbytes)) {
++        LOG_ERROR("[%s] tensor '%s' exceeds backing buffer bounds\n", __func__, t_dst->name);
++        return false;
++    }
+ 
+     // Neither path needs a wait here. The pairwise path waits internally, and the backend orders
+     // its reduction after the work that produced the partial sum.
+@@ -2780,8 +3077,17 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
+ }
+ 
+ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
++                             const std::string & listen_host, const std::string & auth_token,
+                              socket_ptr sock) {
+-    rpc_server server(backends, cache_dir);
++    if (!auth_token.empty()) {
++        std::string auth_err;
++        if (!modchip_rpc_auth::server_handshake(sock, auth_token, "rpc", auth_err)) {
++            LOG_WARN("Rejected unauthenticated RPC client: %s\n", auth_err.c_str());
++            return;
++        }
++        LOG_INFO("Authenticated RPC client via HMAC-SHA256\n");
++    }
++    rpc_server server(backends, cache_dir, listen_host, auth_token);
+     uint8_t cmd;
+     if (!sock->recv_data(&cmd, 1)) {
+         return;
+@@ -2927,6 +3233,21 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+         return;
+     }
+ 
++    modchip_rpc_auth::ScopedSecret auth_token;
++    std::string auth_err;
++    if (!modchip_rpc_auth::load_configured_token("", auth_token.value, auth_err)) {
++        LOG_ERROR("RPC auth configuration error: %s\n", auth_err.c_str());
++        return;
++    }
++    if (!modchip_rpc_auth::is_loopback_host(host) && auth_token.empty()) {
++        LOG_ERROR("Refusing to start unauthenticated RPC server on non-loopback endpoint '%s' "
++                  "(set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE or bind 127.0.0.1)\n", endpoint);
++        return;
++    }
++    LOG_INFO("  auth           : %s\n",
++             auth_token.empty() ? "loopback-only (no token; use SSH tunnel for remote access)"
++                                : "HMAC-SHA256 challenge-response (admission auth; plaintext post-handshake TCP)");
++
+ #ifdef GGML_RPC_RDMA
+     LOG_INFO("  transport      : TCP (RDMA auto-negotiate enabled)\n");
+ #else
+@@ -2948,7 +3269,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+             return;
+         }
+         LOG_INFO("Accepted client connection\n");
+-        rpc_serve_client(backends, cache_dir, client_socket);
++        rpc_serve_client(backends, cache_dir, host, auth_token.value, client_socket);
+         LOG_INFO("Client connection closed\n");
+     }
+     rpc_transport_shutdown();
+@@ -3022,31 +3343,55 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
+     }
+ 
+     std::vector<uint64_t> keys(graph->n_nodes);
+-    bool all_cached = true;
++    std::vector<int> query_indices;
++    query_indices.reserve(graph->n_nodes);
+     {
+         std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+         for (int i = 0; i < graph->n_nodes; i++) {
+-            keys[i] = op_layout_key(graph->nodes[i]);
+-            all_cached = all_cached && ctx->supports_op_cache.count(keys[i]) > 0;
++            ggml_tensor * node = graph->nodes[i];
++            keys[i] = op_layout_key(node);
++            // Custom ops / client-pointer ops are never supported over RPC
++            if (rpc_is_unsafe_custom_op(static_cast<uint32_t>(node->op)) || rpc_op_has_client_pointers(node)) {
++                ctx->supports_op_cache[keys[i]] = false;
++                continue;
++            }
++            if (ctx->supports_op_cache.count(keys[i]) == 0) {
++                query_indices.push_back(i);
++            }
+         }
+     }
+-    if (all_cached) {
++    if (query_indices.empty()) {
++        return;
++    }
++
++    // Build a query subgraph containing only the uncached non-custom nodes
++    ggml_init_params qparams = {
++        /*.mem_size   =*/ ggml_graph_overhead_custom(query_indices.size(), false),
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr qctx_ptr { ggml_init(qparams) };
++    if (qctx_ptr == nullptr) {
+         return;
+     }
++    ggml_cgraph * qgraph = ggml_new_graph_custom(qctx_ptr.get(), query_indices.size(), false);
++    for (int idx : query_indices) {
++        qgraph->nodes[qgraph->n_nodes++] = graph->nodes[idx];
++    }
+ 
+-    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
+-    std::vector<uint8_t> response(graph->n_nodes);
++    rpc_writer writer = serialize_graph(ctx->device, qgraph, dispatcher.get());
++    std::vector<uint8_t> response(qgraph->n_nodes);
+     dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+ 
+     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+-    for (int i = 0; i < graph->n_nodes; i++) {
+-        ctx->supports_op_cache[keys[i]] = response[i] != 0;
++    for (size_t q = 0; q < query_indices.size(); q++) {
++        ctx->supports_op_cache[keys[query_indices[q]]] = response[q] != 0;
+     }
+ }
+ 
+ // cached answer if the layout was seen, else ask the server about this op
+ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+-    if (rpc_op_has_client_pointers(op)) {
++    if ((op != nullptr && rpc_is_unsafe_custom_op(static_cast<uint32_t>(op->op))) || rpc_op_has_client_pointers(op)) {
+         return false;
+     }
+     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
+@@ -3213,7 +3558,15 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
+     if (!parse_endpoint(ranks[0].endpoint, host0, port0)) {
+         return nullptr;
+     }
+-    const uint32_t comm_port = (uint32_t) port0 + 1000;
++    uint32_t comm_port = 0;
++    if (port0 > 0 && port0 <= 65535 - 1000) {
++        comm_port = static_cast<uint32_t>(port0 + 1000);
++    } else if (port0 > 2024 && port0 <= 65535) {
++        comm_port = static_cast<uint32_t>(port0 - 1000);
++    } else {
++        LOG_ERROR("%s: cannot derive valid peer comm port from rank 0 port %d\n", __func__, port0);
++        return nullptr;
++    }
+     if (host0.size() >= 64) {
+         return nullptr;
+     }
+diff --git a/ggml/src/ggml-rpc/rpc-auth.h b/ggml/src/ggml-rpc/rpc-auth.h
+new file mode 100644
+index 0000000..df2fbed
+--- /dev/null
++++ b/ggml/src/ggml-rpc/rpc-auth.h
+@@ -0,0 +1,710 @@
++#pragma once
++
++// Self-contained mutual challenge-response authentication (HMAC-SHA256, RFC 2104 / FIPS 180-4)
++// and fail-closed bind/token validation for llama-modchip hardened ggml-rpc.
++//
++// Zero external cryptographic library dependencies (works identically across Linux, macOS,
++// Windows, and PORTABLE_STATIC=1 builds).
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  include <windows.h>
++#  include <bcrypt.h>
++#  pragma comment(lib, "bcrypt.lib")
++#else
++#  include <fcntl.h>
++#  include <sys/stat.h>
++#  include <unistd.h>
++#  if defined(__linux__)
++#    include <sys/random.h>
++#  endif
++#endif
++
++namespace modchip_rpc_auth {
++
++static constexpr size_t  NONCE_SIZE           = 32;
++static constexpr size_t  TAG_SIZE             = 32;
++static constexpr size_t  MIN_TOKEN_LEN        = 32;
++static constexpr size_t  MAX_TOKEN_FILE_BYTES = 4096;
++static constexpr uint8_t PROTO_VERSION        = 1;
++static constexpr int     HANDSHAKE_TIMEOUT_MS = 5000;
++static constexpr uint8_t AUTH_MAGIC[4]        = { 'M', 'R', 'P', 'A' };
++
++// ---------------------------------------------------------------------------
++// FIPS 180-4 SHA-256
++// ---------------------------------------------------------------------------
++class Sha256 {
++public:
++    Sha256() { reset(); }
++
++    void reset() {
++        state_[0] = 0x6a09e667u;
++        state_[1] = 0xbb67ae85u;
++        state_[2] = 0x3c6ef372u;
++        state_[3] = 0xa54ff53au;
++        state_[4] = 0x510e527fu;
++        state_[5] = 0x9b05688cu;
++        state_[6] = 0x1f83d9abu;
++        state_[7] = 0x5be0cd19u;
++        bit_len_  = 0;
++        buf_len_  = 0;
++    }
++
++    void update(const uint8_t * data, size_t len) {
++        for (size_t i = 0; i < len; ++i) {
++            buf_[buf_len_++] = data[i];
++            if (buf_len_ == 64) {
++                transform(buf_);
++                bit_len_ += 512;
++                buf_len_ = 0;
++            }
++        }
++    }
++
++    void update(const char * data, size_t len) {
++        update(reinterpret_cast<const uint8_t *>(data), len);
++    }
++
++    void final(uint8_t out[32]) {
++        const uint64_t total_bits = bit_len_ + static_cast<uint64_t>(buf_len_) * 8u;
++        buf_[buf_len_++] = 0x80u;
++        if (buf_len_ > 56) {
++            while (buf_len_ < 64) {
++                buf_[buf_len_++] = 0x00u;
++            }
++            transform(buf_);
++            buf_len_ = 0;
++        }
++        while (buf_len_ < 56) {
++            buf_[buf_len_++] = 0x00u;
++        }
++        for (int i = 7; i >= 0; --i) {
++            buf_[56 + (7 - i)] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xffu);
++        }
++        transform(buf_);
++
++        for (int i = 0; i < 8; ++i) {
++            out[i * 4 + 0] = static_cast<uint8_t>((state_[i] >> 24) & 0xffu);
++            out[i * 4 + 1] = static_cast<uint8_t>((state_[i] >> 16) & 0xffu);
++            out[i * 4 + 2] = static_cast<uint8_t>((state_[i] >>  8) & 0xffu);
++            out[i * 4 + 3] = static_cast<uint8_t>((state_[i] >>  0) & 0xffu);
++        }
++        secure_zero(buf_, sizeof(buf_));
++        secure_zero(state_, sizeof(state_));
++        buf_len_ = 0;
++        bit_len_ = 0;
++    }
++
++    static void secure_zero(void * ptr, size_t len) {
++        volatile uint8_t * p = reinterpret_cast<volatile uint8_t *>(ptr);
++        while (len--) {
++            *p++ = 0;
++        }
++    }
++
++private:
++    static inline uint32_t rotr(uint32_t x, uint32_t n) {
++        return (x >> n) | (x << (32u - n));
++    }
++
++    void transform(const uint8_t block[64]) {
++        static constexpr uint32_t k[64] = {
++            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
++            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
++            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
++            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
++            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
++            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
++            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
++            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
++        };
++
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
++                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
++                   (static_cast<uint32_t>(block[i * 4 + 2]) <<  8) |
++                   (static_cast<uint32_t>(block[i * 4 + 3]) <<  0);
++        }
++        for (int i = 16; i < 64; ++i) {
++            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++
++        uint32_t a = state_[0];
++        uint32_t b = state_[1];
++        uint32_t c = state_[2];
++        uint32_t d = state_[3];
++        uint32_t e = state_[4];
++        uint32_t f = state_[5];
++        uint32_t g = state_[6];
++        uint32_t h = state_[7];
++
++        for (int i = 0; i < 64; ++i) {
++            const uint32_t s1    = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++            const uint32_t ch    = (e & f) ^ ((~e) & g);
++            const uint32_t temp1 = h + s1 + ch + k[i] + w[i];
++            const uint32_t s0    = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++            const uint32_t maj   = (a & b) ^ (a & c) ^ (b & c);
++            const uint32_t temp2 = s0 + maj;
++
++            h = g;
++            g = f;
++            f = e;
++            e = d + temp1;
++            d = c;
++            c = b;
++            b = a;
++            a = temp1 + temp2;
++        }
++
++        state_[0] += a;
++        state_[1] += b;
++        state_[2] += c;
++        state_[3] += d;
++        state_[4] += e;
++        state_[5] += f;
++        state_[6] += g;
++        state_[7] += h;
++        secure_zero(w, sizeof(w));
++    }
++
++    uint32_t state_[8];
++    uint64_t bit_len_ = 0;
++    uint8_t  buf_[64];
++    size_t   buf_len_ = 0;
++};
++
++struct ScopedSecret {
++    std::string value;
++
++    ScopedSecret() = default;
++    explicit ScopedSecret(std::string s) : value(std::move(s)) {}
++    ~ScopedSecret() { wipe(); }
++    ScopedSecret(const ScopedSecret &) = default;
++    ScopedSecret & operator=(const ScopedSecret & other) {
++        if (this != &other) {
++            wipe();
++            value = other.value;
++        }
++        return *this;
++    }
++    ScopedSecret(ScopedSecret && other) noexcept : value(std::move(other.value)) { other.value.clear(); }
++    ScopedSecret & operator=(ScopedSecret && other) noexcept {
++        if (this != &other) {
++            wipe();
++            value = std::move(other.value);
++            other.value.clear();
++        }
++        return *this;
++    }
++
++    void wipe() {
++        if (!value.empty()) {
++            Sha256::secure_zero(&value[0], value.size());
++            value.clear();
++        }
++    }
++    bool empty() const { return value.empty(); }
++};
++
++// ---------------------------------------------------------------------------
++// RFC 2104 HMAC-SHA256 & C++20-Clean Constant-Time Compare
++// ---------------------------------------------------------------------------
++inline void hmac_sha256(const uint8_t * key, size_t key_len,
++                        const uint8_t * msg, size_t msg_len,
++                        uint8_t out[32]) {
++    uint8_t k_block[64];
++    std::memset(k_block, 0, sizeof(k_block));
++    if (key_len > 64) {
++        Sha256 h;
++        h.update(key, key_len);
++        h.final(k_block);
++    } else if (key_len > 0) {
++        std::memcpy(k_block, key, key_len);
++    }
++
++    uint8_t ipad[64];
++    uint8_t opad[64];
++    for (int i = 0; i < 64; ++i) {
++        ipad[i] = k_block[i] ^ 0x36u;
++        opad[i] = k_block[i] ^ 0x5cu;
++    }
++
++    uint8_t inner_digest[32];
++    Sha256 inner;
++    inner.update(ipad, 64);
++    if (msg_len > 0) {
++        inner.update(msg, msg_len);
++    }
++    inner.final(inner_digest);
++
++    Sha256 outer;
++    outer.update(opad, 64);
++    outer.update(inner_digest, 32);
++    outer.final(out);
++
++    Sha256::secure_zero(k_block, sizeof(k_block));
++    Sha256::secure_zero(ipad, sizeof(ipad));
++    Sha256::secure_zero(opad, sizeof(opad));
++    Sha256::secure_zero(inner_digest, sizeof(inner_digest));
++}
++
++inline bool ct_memeq(const uint8_t * a, const uint8_t * b, size_t n) {
++    uint8_t acc = 0;
++    const volatile uint8_t * va = a;
++    const volatile uint8_t * vb = b;
++    for (size_t i = 0; i < n; ++i) {
++        acc = static_cast<uint8_t>(acc | static_cast<uint8_t>(va[i] ^ vb[i]));
++    }
++    return acc == 0;
++}
++
++// ---------------------------------------------------------------------------
++// OS CSPRNG
++// ---------------------------------------------------------------------------
++inline bool fill_random_bytes(uint8_t * out, size_t n) {
++#ifdef _WIN32
++    return BCryptGenRandom(nullptr, out, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
++#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
++    arc4random_buf(out, n);
++    return true;
++#else
++    size_t done = 0;
++#  if defined(__linux__)
++    while (done < n) {
++        ssize_t r = getrandom(out + done, n - done, 0);
++        if (r > 0) {
++            done += static_cast<size_t>(r);
++            continue;
++        }
++        if (r < 0 && errno == EINTR) {
++            continue;
++        }
++        break;
++    }
++    if (done == n) {
++        return true;
++    }
++#  endif
++    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return false;
++    }
++    while (done < n) {
++        ssize_t r = read(fd, out + done, n - done);
++        if (r > 0) {
++            done += static_cast<size_t>(r);
++        } else if (r < 0 && errno == EINTR) {
++            continue;
++        } else {
++            close(fd);
++            return false;
++        }
++    }
++    close(fd);
++    return true;
++#endif
++}
++
++// ---------------------------------------------------------------------------
++// Strict Loopback Classifier (Fail-Closed, Aligned with Python ipaddress)
++// ---------------------------------------------------------------------------
++inline bool parse_canonical_ipv4(const std::string & s, uint8_t octets[4]) {
++    size_t pos = 0;
++    for (int part = 0; part < 4; ++part) {
++        if (pos >= s.size()) return false;
++        const size_t start = pos;
++        int val = 0;
++        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
++            val = val * 10 + (s[pos] - '0');
++            if (val > 255) return false;
++            ++pos;
++        }
++        const size_t digits = pos - start;
++        if (digits == 0 || digits > 3) return false;
++        // Reject leading zeros (e.g., "0127" or "00") to avoid octal/non-canonical ambiguity
++        if (digits > 1 && s[start] == '0') return false;
++        octets[part] = static_cast<uint8_t>(val);
++        if (part < 3) {
++            if (pos >= s.size() || s[pos] != '.') return false;
++            ++pos;
++        }
++    }
++    return pos == s.size();
++}
++
++inline bool is_loopback_host(const std::string & raw_host) {
++    std::string h;
++    size_t start = 0;
++    while (start < raw_host.size() && std::isspace(static_cast<unsigned char>(raw_host[start]))) {
++        ++start;
++    }
++    size_t end = raw_host.size();
++    while (end > start && std::isspace(static_cast<unsigned char>(raw_host[end - 1]))) {
++        --end;
++    }
++    h.reserve(end - start);
++    for (size_t i = start; i < end; ++i) {
++        h.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw_host[i]))));
++    }
++    if (h == "localhost" || h == "localhost.") {
++        return true;
++    }
++    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
++        h = h.substr(1, h.size() - 2);
++        if (h.find(':') == std::string::npos) {
++            return false;
++        }
++    }
++    if (h.find(':') != std::string::npos) {
++        // Strip optional IPv6 zone id
++        const size_t pct = h.find('%');
++        if (pct != std::string::npos) {
++            h = h.substr(0, pct);
++        }
++        if (h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0000:0000:0000:0000:0000:0000:0000:0001") {
++            return true;
++        }
++        // IPv4-mapped IPv6 loopback (::ffff:127.x.y.z)
++        static const std::string mapped_prefix = "::ffff:";
++        if (h.size() > mapped_prefix.size() && h.compare(0, mapped_prefix.size(), mapped_prefix) == 0) {
++            uint8_t octets[4];
++            return parse_canonical_ipv4(h.substr(mapped_prefix.size()), octets) && octets[0] == 127;
++        }
++        return false;
++    }
++    uint8_t octets[4];
++    return parse_canonical_ipv4(h, octets) && octets[0] == 127;
++}
++
++// ---------------------------------------------------------------------------
++// Fail-Closed Token Loader (ENV or 0600 Regular File, FIFO/Symlink/Size Safe)
++// ---------------------------------------------------------------------------
++inline std::string trim_token(const std::string & s) {
++    size_t start = 0;
++    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
++        ++start;
++    }
++    size_t end = s.size();
++    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
++        --end;
++    }
++    return s.substr(start, end - start);
++}
++
++inline bool read_token_file(const std::string & path, std::string & out_token, std::string & out_err) {
++    out_token.clear();
++#ifndef _WIN32
++    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
++#  ifdef O_CLOEXEC
++    flags |= O_CLOEXEC;
++#  endif
++    int fd = open(path.c_str(), flags);
++    if (fd < 0) {
++        out_err = "cannot open RPC auth token file '" + path + "': " + std::strerror(errno);
++        return false;
++    }
++    struct stat st = {};
++    if (fstat(fd, &st) != 0) {
++        out_err = "cannot stat RPC auth token file '" + path + "': " + std::strerror(errno);
++        close(fd);
++        return false;
++    }
++    if (!S_ISREG(st.st_mode)) {
++        out_err = "RPC auth token file '" + path + "' must be a regular file";
++        close(fd);
++        return false;
++    }
++    if ((st.st_mode & 0077) != 0) {
++        out_err = "RPC auth token file '" + path + "' has insecure permissions (must be chmod 0600)";
++        close(fd);
++        return false;
++    }
++    if (st.st_size <= 0 || static_cast<size_t>(st.st_size) > MAX_TOKEN_FILE_BYTES) {
++        out_err = "RPC auth token file '" + path + "' has invalid size";
++        close(fd);
++        return false;
++    }
++    std::string raw(MAX_TOKEN_FILE_BYTES + 1, '\0');
++    size_t done = 0;
++    while (done < raw.size()) {
++        ssize_t r = read(fd, &raw[done], raw.size() - done);
++        if (r > 0) {
++            done += static_cast<size_t>(r);
++        } else if (r == 0) {
++            break;
++        } else if (errno == EINTR) {
++            continue;
++        } else {
++            out_err = "error reading RPC auth token file '" + path + "': " + std::strerror(errno);
++            Sha256::secure_zero(&raw[0], raw.size());
++            close(fd);
++            return false;
++        }
++    }
++    close(fd);
++    if (done == 0 || done > MAX_TOKEN_FILE_BYTES) {
++        Sha256::secure_zero(&raw[0], raw.size());
++        out_err = "RPC auth token file '" + path + "' exceeds maximum allowed size";
++        return false;
++    }
++    raw.resize(done);
++#else
++    DWORD attrs = GetFileAttributesA(path.c_str());
++    if (attrs == INVALID_FILE_ATTRIBUTES) {
++        out_err = "cannot access RPC auth token file '" + path + "'";
++        return false;
++    }
++    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++        out_err = "RPC auth token file '" + path + "' must be a regular non-reparse file";
++        return false;
++    }
++    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (h == INVALID_HANDLE_VALUE) {
++        out_err = "cannot open RPC auth token file '" + path + "'";
++        return false;
++    }
++    LARGE_INTEGER fsz = {};
++    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0 || static_cast<uint64_t>(fsz.QuadPart) > MAX_TOKEN_FILE_BYTES) {
++        CloseHandle(h);
++        out_err = "RPC auth token file '" + path + "' has invalid size";
++        return false;
++    }
++    std::string raw(static_cast<size_t>(fsz.QuadPart), '\0');
++    DWORD got = 0;
++    const BOOL ok_rd = ReadFile(h, &raw[0], static_cast<DWORD>(raw.size()), &got, nullptr);
++    CloseHandle(h);
++    if (!ok_rd || got == 0) {
++        Sha256::secure_zero(&raw[0], raw.size());
++        out_err = "failed reading RPC auth token file '" + path + "'";
++        return false;
++    }
++    raw.resize(got);
++#endif
++    out_token = trim_token(raw);
++    if (!raw.empty()) {
++        Sha256::secure_zero(&raw[0], raw.size());
++    }
++    if (out_token.size() < MIN_TOKEN_LEN) {
++        if (!out_token.empty()) {
++            Sha256::secure_zero(&out_token[0], out_token.size());
++            out_token.clear();
++        }
++        out_err = "RPC auth token must be at least " + std::to_string(MIN_TOKEN_LEN) +
++                  " characters (use './modchip cluster keygen')";
++        return false;
++    }
++    return true;
++}
++
++inline bool load_configured_token(const std::string & explicit_file, std::string & out_token, std::string & out_err) {
++    out_token.clear();
++    out_err.clear();
++
++    if (!explicit_file.empty()) {
++        return read_token_file(explicit_file, out_token, out_err);
++    }
++    const char * env_file = std::getenv("MODCHIP_RPC_TOKEN_FILE");
++    if (env_file && env_file[0]) {
++        return read_token_file(env_file, out_token, out_err);
++    }
++    const char * env_tok = std::getenv("MODCHIP_RPC_TOKEN");
++    if (env_tok && env_tok[0]) {
++        out_token = trim_token(env_tok);
++        if (out_token.size() < MIN_TOKEN_LEN) {
++            if (!out_token.empty()) {
++                Sha256::secure_zero(&out_token[0], out_token.size());
++                out_token.clear();
++            }
++            out_err = "MODCHIP_RPC_TOKEN must be at least " + std::to_string(MIN_TOKEN_LEN) +
++                      " characters (use './modchip cluster keygen')";
++            return false;
++        }
++        return true;
++    }
++    return true;
++}
++
++// ---------------------------------------------------------------------------
++// Mutual Challenge-Response Protocol (MODCHIP_RPC_AUTH_V1)
++// Domain-separated per channel ("rpc" vs "comm") with monotonic total deadline.
++// ---------------------------------------------------------------------------
++inline bool compute_auth_tag(const std::string & token,
++                             const char * channel,
++                             const char * direction,
++                             const uint8_t nonce_a[NONCE_SIZE],
++                             const uint8_t nonce_b[NONCE_SIZE],
++                             uint8_t out_tag[TAG_SIZE]) {
++    if (!channel || !direction) {
++        return false;
++    }
++    std::string label = std::string("modchip-rpc-v1:") + channel + ":" + direction + ":";
++    std::array<uint8_t, 128> msg{};
++    const size_t total = label.size() + NONCE_SIZE + NONCE_SIZE;
++    if (total > msg.size()) {
++        return false;
++    }
++    std::memcpy(msg.data(), label.data(), label.size());
++    std::memcpy(msg.data() + label.size(), nonce_a, NONCE_SIZE);
++    std::memcpy(msg.data() + label.size() + NONCE_SIZE, nonce_b, NONCE_SIZE);
++    hmac_sha256(reinterpret_cast<const uint8_t *>(token.data()), token.size(),
++                msg.data(), total, out_tag);
++    Sha256::secure_zero(msg.data(), msg.size());
++    return true;
++}
++
++inline int remaining_ms_until(std::chrono::steady_clock::time_point deadline) {
++    const auto now = std::chrono::steady_clock::now();
++    if (now >= deadline) {
++        return 0;
++    }
++    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
++    return rem > 0 ? static_cast<int>(rem) : 1;
++}
++
++template <typename SockPtr>
++inline bool server_handshake(const SockPtr & sock, const std::string & token,
++                             const char * channel, std::string & out_err,
++                             int total_timeout_ms = HANDSHAKE_TIMEOUT_MS) {
++    out_err.clear();
++    if (token.empty()) {
++        return true;
++    }
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
++
++    uint8_t challenge[5 + NONCE_SIZE];
++    std::memcpy(challenge, AUTH_MAGIC, 4);
++    challenge[4] = PROTO_VERSION;
++    uint8_t * server_nonce = challenge + 5;
++    if (!fill_random_bytes(server_nonce, NONCE_SIZE)) {
++        out_err = "CSPRNG failure generating server nonce";
++        return false;
++    }
++    int rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->send_data_deadline(challenge, sizeof(challenge), rem) || !sock->flush()) {
++        out_err = "failed to send auth challenge (timeout or peer closed)";
++        return false;
++    }
++
++    uint8_t resp[NONCE_SIZE + TAG_SIZE];
++    rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->recv_data_deadline(resp, sizeof(resp), rem)) {
++        out_err = "failed to receive client auth response (unauthenticated client or handshake deadline exceeded)";
++        return false;
++    }
++    const uint8_t * client_nonce = resp;
++    const uint8_t * client_tag   = resp + NONCE_SIZE;
++
++    uint8_t expected_c2s[TAG_SIZE];
++    if (!compute_auth_tag(token, channel, "c2s", server_nonce, client_nonce, expected_c2s)) {
++        out_err = "internal auth domain label overflow";
++        return false;
++    }
++    const bool ok = ct_memeq(client_tag, expected_c2s, TAG_SIZE);
++    Sha256::secure_zero(expected_c2s, sizeof(expected_c2s));
++    if (!ok) {
++        out_err = "client HMAC-SHA256 authentication tag mismatch";
++        return false;
++    }
++
++    uint8_t server_tag[TAG_SIZE];
++    if (!compute_auth_tag(token, channel, "s2c", client_nonce, server_nonce, server_tag)) {
++        out_err = "internal auth domain label overflow";
++        return false;
++    }
++    rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->send_data_deadline(server_tag, sizeof(server_tag), rem) || !sock->flush()) {
++        out_err = "failed to send server auth confirmation";
++        return false;
++    }
++    return true;
++}
++
++template <typename SockPtr>
++inline bool client_handshake(const SockPtr & sock, const std::string & token,
++                             const char * channel, std::string & out_err,
++                             int total_timeout_ms = HANDSHAKE_TIMEOUT_MS) {
++    out_err.clear();
++    if (token.empty()) {
++        return true;
++    }
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
++
++    uint8_t challenge[5 + NONCE_SIZE];
++    int rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->recv_data_deadline(challenge, sizeof(challenge), rem)) {
++        out_err = "failed to receive server auth challenge (is worker running with auth token?)";
++        return false;
++    }
++    if (std::memcmp(challenge, AUTH_MAGIC, 4) != 0 || challenge[4] != PROTO_VERSION) {
++        out_err = "unexpected RPC auth banner from server (check protocol version and auth token)";
++        return false;
++    }
++    const uint8_t * server_nonce = challenge + 5;
++
++    uint8_t resp[NONCE_SIZE + TAG_SIZE];
++    uint8_t * client_nonce = resp;
++    uint8_t * client_tag   = resp + NONCE_SIZE;
++    if (!fill_random_bytes(client_nonce, NONCE_SIZE)) {
++        out_err = "CSPRNG failure generating client nonce";
++        return false;
++    }
++    if (!compute_auth_tag(token, channel, "c2s", server_nonce, client_nonce, client_tag)) {
++        out_err = "internal auth domain label overflow";
++        return false;
++    }
++    rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->send_data_deadline(resp, sizeof(resp), rem) || !sock->flush()) {
++        out_err = "failed to send client auth response";
++        return false;
++    }
++
++    uint8_t server_tag[TAG_SIZE];
++    rem = remaining_ms_until(deadline);
++    if (rem <= 0 || !sock->recv_data_deadline(server_tag, sizeof(server_tag), rem)) {
++        out_err = "server rejected authentication token (connection closed or timeout)";
++        return false;
++    }
++    uint8_t expected_s2c[TAG_SIZE];
++    if (!compute_auth_tag(token, channel, "s2c", client_nonce, server_nonce, expected_s2c)) {
++        out_err = "internal auth domain label overflow";
++        return false;
++    }
++    const bool ok = ct_memeq(server_tag, expected_s2c, TAG_SIZE);
++    Sha256::secure_zero(expected_s2c, sizeof(expected_s2c));
++    if (!ok) {
++        out_err = "server HMAC-SHA256 authentication tag mismatch (possible MITM or token mismatch)";
++        return false;
++    }
++    return true;
++}
++
++} // namespace modchip_rpc_auth
+diff --git a/ggml/src/ggml-rpc/rpc-wire.h b/ggml/src/ggml-rpc/rpc-wire.h
+new file mode 100644
+index 0000000..d0bacc1
+--- /dev/null
++++ b/ggml/src/ggml-rpc/rpc-wire.h
+@@ -0,0 +1,197 @@
++#pragma once
++
++// Overflow-proof, NaN-safe, strict-aliasing-clean symmetric 8-bit block codec (Q8_64: 66 bytes per 64 floats)
++// for llama-modchip pairwise RPC AllReduce.
++//
++// Properties:
++//  - 3.88x wire reduction vs F32 (66 bytes per 64 floats: IEEE FP16 scale + 64 symmetric int8 values).
++//  - Symmetric rounding: both ranks overwrite their local vector with the decoded wire representation
++//    before adding the peer's decoded wire representation -> bit-identical results across both ranks.
++//  - Safe on all IEEE-754 corner cases: amax > FP16_MAX * 127 (caps scale at 65504.0f, never produces
++//    0 * Inf = NaN), +/-Inf, NaN, -0.0f, and subnormals.
++//  - Cross-OS deterministic rounding (clamped in float before std::lround and in long before int8_t).
++//  - Zero reinterpret_cast type punning on uint8_t buffers (uses std::memcpy).
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace modchip_rpc_wire {
++
++static constexpr int64_t Q8_BLOCK_SIZE  = 64;
++static constexpr size_t  Q8_BLOCK_BYTES = 2 + 64; // FP16 scale (2B) + 64 x int8_t
++static constexpr float   Q8_MAX_FP16_SCALE = 65504.0f;
++
++// Standalone IEEE-754 binary32 <-> binary16 converters (round-to-nearest-even, no external table init required)
++inline uint16_t f32_to_f16_bits(float value) {
++    uint32_t bits = 0;
++    std::memcpy(&bits, &value, sizeof(bits));
++    const uint32_t sign = (bits >> 16) & 0x8000u;
++    const uint32_t abs_bits = bits & 0x7fffffffu;
++
++    if (abs_bits >= 0x47800000u) {
++        // Inf or NaN or overflow -> clamp finite overflow to max finite FP16 (0x7bff = 65504.0)
++        if (abs_bits > 0x7f800000u) {
++            return static_cast<uint16_t>(sign | 0x7e00u); // quiet NaN
++        }
++        return static_cast<uint16_t>(sign | 0x7bffu);
++    }
++    if (abs_bits < 0x38800000u) {
++        // Subnormal or underflow to zero
++        if (abs_bits < 0x33000000u) {
++            return static_cast<uint16_t>(sign);
++        }
++        const int shift = 126 - static_cast<int>(abs_bits >> 23);
++        const uint32_t mant = (abs_bits & 0x007fffffu) | 0x00800000u;
++        const uint32_t round_bit = 1u << (shift - 1);
++        const uint32_t sticky_mask = round_bit - 1u;
++        uint32_t frac = mant >> shift;
++        if ((mant & round_bit) && ((mant & sticky_mask) || (frac & 1u))) {
++            ++frac;
++        }
++        return static_cast<uint16_t>(sign | frac);
++    }
++
++    const uint32_t exp = ((abs_bits >> 23) - 112u) << 10;
++    const uint32_t mant = abs_bits & 0x007fffffu;
++    uint32_t frac = mant >> 13;
++    const uint32_t rem = mant & 0x1fffu;
++    if (rem > 0x1000u || (rem == 0x1000u && (frac & 1u))) {
++        ++frac;
++        if (frac == 0x0400u) {
++            frac = 0;
++            if ((exp + 0x0400u) >= 0x7c00u) {
++                return static_cast<uint16_t>(sign | 0x7bffu);
++            }
++            return static_cast<uint16_t>(sign | (exp + 0x0400u));
++        }
++    }
++    return static_cast<uint16_t>(sign | exp | frac);
++}
++
++inline float f16_bits_to_f32(uint16_t h) {
++    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
++    const uint32_t exp  = (h >> 10) & 0x1fu;
++    const uint32_t mant = h & 0x03ffu;
++    uint32_t out_bits = 0;
++
++    if (exp == 0) {
++        if (mant == 0) {
++            out_bits = sign;
++        } else {
++            uint32_t m = mant;
++            int e = -14;
++            while ((m & 0x0400u) == 0) {
++                m <<= 1;
++                --e;
++            }
++            m &= 0x03ffu;
++            out_bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
++        }
++    } else if (exp == 31) {
++        out_bits = sign | 0x7f800000u | (mant << 13);
++    } else {
++        out_bits = sign | ((exp + 112u) << 23) | (mant << 13);
++    }
++
++    float out = 0.0f;
++    std::memcpy(&out, &out_bits, sizeof(out));
++    return out;
++}
++
++inline size_t q8_64_wire_bytes(int64_t ne) {
++    if (ne <= 0) return 0;
++    const size_t n_blocks = static_cast<size_t>((ne + Q8_BLOCK_SIZE - 1) / Q8_BLOCK_SIZE);
++    return n_blocks * Q8_BLOCK_BYTES;
++}
++
++// Packs `vals[0..ne)` into `out` (size >= q8_64_wire_bytes(ne)) and overwrites `vals` in place
++// with the exact decoded wire values so both peers hold bit-identical rounded local vectors.
++inline void q8_64_pack_inplace_round(float * vals, int64_t ne, uint8_t * out) {
++    if (ne <= 0) return;
++    const int64_t n_blocks = (ne + Q8_BLOCK_SIZE - 1) / Q8_BLOCK_SIZE;
++    for (int64_t b = 0; b < n_blocks; ++b) {
++        const int64_t base = b * Q8_BLOCK_SIZE;
++        const int64_t cnt  = std::min<int64_t>(Q8_BLOCK_SIZE, ne - base);
++
++        float amax = 0.0f;
++        bool has_pos_inf = false;
++        bool has_neg_inf = false;
++        for (int64_t i = 0; i < cnt; ++i) {
++            const float v = vals[base + i];
++            if (std::isfinite(v)) {
++                const float av = std::fabs(v);
++                if (av > amax) amax = av;
++            } else if (std::isinf(v)) {
++                if (v > 0.0f) has_pos_inf = true;
++                else has_neg_inf = true;
++            }
++        }
++        if (has_pos_inf || has_neg_inf) {
++            amax = Q8_MAX_FP16_SCALE * 127.0f;
++        }
++
++        // Cap scale strictly <= 65504.0f so FP16 scale NEVER overflows to +Inf (preventing 0 * Inf = NaN!)
++        const float d_raw = std::min(amax / 127.0f, Q8_MAX_FP16_SCALE);
++        const uint16_t d_f16 = f32_to_f16_bits(d_raw);
++        float d = f16_bits_to_f32(d_f16);
++        if (!std::isfinite(d) || d < 0.0f) {
++            d = 0.0f;
++        }
++        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
++
++        uint8_t * blk = out + static_cast<size_t>(b) * Q8_BLOCK_BYTES;
++        std::memcpy(blk, &d_f16, sizeof(d_f16));
++
++        for (int64_t i = 0; i < cnt; ++i) {
++            const float v = vals[base + i];
++            int8_t q = 0;
++            if (std::isnan(v)) {
++                q = 0;
++            } else if (std::isinf(v)) {
++                q = (v > 0.0f) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127);
++            } else if (inv_d > 0.0f) {
++                float scaled = v * inv_d;
++                if (!std::isfinite(scaled)) {
++                    scaled = (v > 0.0f) ? 127.0f : -127.0f;
++                }
++                scaled = std::max(-127.0f, std::min(127.0f, scaled));
++                long ql = std::lround(scaled);
++                ql = std::max(-127L, std::min(127L, ql));
++                q = static_cast<int8_t>(ql);
++            }
++            const uint8_t qb = static_cast<uint8_t>(q);
++            blk[2 + static_cast<size_t>(i)] = qb;
++            vals[base + i] = static_cast<float>(q) * d;
++        }
++        for (int64_t i = cnt; i < Q8_BLOCK_SIZE; ++i) {
++            blk[2 + static_cast<size_t>(i)] = 0;
++        }
++    }
++}
++
++inline void q8_64_unpack_add(const uint8_t * in, float * dst, int64_t ne) {
++    if (ne <= 0) return;
++    const int64_t n_blocks = (ne + Q8_BLOCK_SIZE - 1) / Q8_BLOCK_SIZE;
++    for (int64_t b = 0; b < n_blocks; ++b) {
++        const int64_t base = b * Q8_BLOCK_SIZE;
++        const int64_t cnt  = std::min<int64_t>(Q8_BLOCK_SIZE, ne - base);
++        const uint8_t * blk = in + static_cast<size_t>(b) * Q8_BLOCK_BYTES;
++
++        uint16_t d_f16 = 0;
++        std::memcpy(&d_f16, blk, sizeof(d_f16));
++        float d = f16_bits_to_f32(d_f16);
++        if (!std::isfinite(d)) {
++            d = 0.0f;
++        }
++
++        for (int64_t i = 0; i < cnt; ++i) {
++            const int8_t q = static_cast<int8_t>(blk[2 + static_cast<size_t>(i)]);
++            dst[base + i] += static_cast<float>(q) * d;
++        }
++    }
++}
++
++} // namespace modchip_rpc_wire
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 1fb1748..e03a527 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -8,6 +8,7 @@
+ #  endif
+ #  include <windows.h>
+ #  include <winsock2.h>
++#  include <ws2tcpip.h>
+ #else
+ #  include <arpa/inet.h>
+ #  include <sys/socket.h>
+@@ -15,12 +16,17 @@
+ #  include <netinet/in.h>
+ #  include <netinet/tcp.h>
+ #  include <netdb.h>
++#  include <poll.h>
+ #  include <unistd.h>
+ #endif
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ 
+ #ifdef GGML_RPC_RDMA
+ #  include <infiniband/verbs.h>
+@@ -210,7 +216,11 @@ struct socket_t::impl {
+     ~impl();
+     bool send_data(const void * data, size_t size);
+     bool recv_data(void * data, size_t size);
++    bool send_data_deadline(const void * data, size_t size, int total_timeout_ms);
++    bool recv_data_deadline(void * data, size_t size, int total_timeout_ms);
++    bool exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank);
+     bool flush();
++    bool set_io_timeout(int timeout_ms);
+     void get_caps(uint8_t * local_caps);
+     void update_caps(const uint8_t * remote_caps);
+ 
+@@ -801,6 +811,72 @@ bool socket_t::impl::rdma_cm_activate(uint16_t remote_port) {
+ 
+ #endif // GGML_RPC_RDMA
+ 
++static inline int rpc_send_flags() {
++#ifdef MSG_NOSIGNAL
++    return MSG_NOSIGNAL;
++#else
++    return 0;
++#endif
++}
++
++enum class rpc_wait_status {
++    READY,
++    TIMEOUT_OR_ERR,
++    INTERRUPTED,
++};
++
++static rpc_wait_status rpc_wait_fd(sockfd_t fd, bool want_read, bool want_write, int timeout_ms,
++                                   bool & can_read, bool & can_write) {
++    can_read = false;
++    can_write = false;
++    if (timeout_ms < 0) timeout_ms = 0;
++#ifdef _WIN32
++    fd_set rfds, wfds;
++    FD_ZERO(&rfds);
++    FD_ZERO(&wfds);
++    if (want_read)  FD_SET(fd, &rfds);
++    if (want_write) FD_SET(fd, &wfds);
++    struct timeval tv;
++    tv.tv_sec  = timeout_ms / 1000;
++    tv.tv_usec = (timeout_ms % 1000) * 1000;
++    int r = ::select(0, want_read ? &rfds : nullptr, want_write ? &wfds : nullptr, nullptr, &tv);
++    if (r < 0) {
++        return (WSAGetLastError() == WSAEINTR) ? rpc_wait_status::INTERRUPTED : rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    if (r == 0) {
++        return rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    can_read  = want_read  && FD_ISSET(fd, &rfds) != 0;
++    can_write = want_write && FD_ISSET(fd, &wfds) != 0;
++    return (can_read || can_write) ? rpc_wait_status::READY : rpc_wait_status::TIMEOUT_OR_ERR;
++#else
++    struct pollfd pfd = {};
++    pfd.fd = fd;
++    if (want_read)  pfd.events |= POLLIN;
++    if (want_write) pfd.events |= POLLOUT;
++    errno = 0;
++    int r = ::poll(&pfd, 1, timeout_ms);
++    if (r < 0) {
++        return (errno == EINTR) ? rpc_wait_status::INTERRUPTED : rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    if (r == 0) {
++        errno = ETIMEDOUT;
++        return rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    if (pfd.revents & (POLLERR | POLLNVAL)) {
++        errno = EIO;
++        return rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    can_read  = want_read  && ((pfd.revents & (POLLIN | POLLHUP)) != 0);
++    can_write = want_write && ((pfd.revents & POLLOUT) != 0);
++    if (!can_read && !can_write) {
++        errno = EIO;
++        return rpc_wait_status::TIMEOUT_OR_ERR;
++    }
++    return rpc_wait_status::READY;
++#endif
++}
++
+ bool socket_t::impl::send_data(const void * data, size_t size) {
+     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
+ #ifdef GGML_RPC_RDMA_APPLE
+@@ -815,8 +891,11 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
+     size_t bytes_sent = 0;
+     while (bytes_sent < size) {
+         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
+-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
++        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, rpc_send_flags());
+         if (n < 0) {
++#ifndef _WIN32
++            if (errno == EINTR) continue;
++#endif
+             LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
+                            bytes_sent, size_to_send);
+             return false;
+@@ -842,6 +921,9 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
+         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
+         ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
+         if (n < 0) {
++#ifndef _WIN32
++            if (errno == EINTR) continue;
++#endif
+             LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
+                            bytes_recv, size_to_recv);
+             return false;
+@@ -855,6 +937,204 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
+     return true;
+ }
+ 
++bool socket_t::impl::send_data_deadline(const void * data, size_t size, int total_timeout_ms) {
++    if (use_rdma) {
++        return send_data(data, size);
++    }
++#ifdef _WIN32
++    struct WinNonBlockGuard {
++        sockfd_t s;
++        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
++            u_long mode = 1;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++        ~WinNonBlockGuard() {
++            u_long mode = 0;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++    } nb_guard(fd);
++#endif
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
++    size_t bytes_sent = 0;
++    while (bytes_sent < size) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            return false;
++        }
++        const int rem_ms = std::max(1, static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
++        bool can_r = false, can_w = false;
++        const rpc_wait_status wst = rpc_wait_fd(fd, false, true, rem_ms, can_r, can_w);
++        if (wst == rpc_wait_status::INTERRUPTED) {
++            continue;
++        }
++        if (wst != rpc_wait_status::READY || !can_w) {
++            return false;
++        }
++        size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
++        int flags = rpc_send_flags();
++#ifdef MSG_DONTWAIT
++        flags |= MSG_DONTWAIT;
++#endif
++        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, flags);
++        if (n < 0) {
++#ifndef _WIN32
++            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
++#else
++            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
++#endif
++            return false;
++        }
++        if (n == 0) {
++            return false;
++        }
++        bytes_sent += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool socket_t::impl::recv_data_deadline(void * data, size_t size, int total_timeout_ms) {
++    if (use_rdma) {
++        return recv_data(data, size);
++    }
++#ifdef _WIN32
++    struct WinNonBlockGuard {
++        sockfd_t s;
++        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
++            u_long mode = 1;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++        ~WinNonBlockGuard() {
++            u_long mode = 0;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++    } nb_guard(fd);
++#endif
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
++    size_t bytes_recv = 0;
++    while (bytes_recv < size) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            return false;
++        }
++        const int rem_ms = std::max(1, static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
++        bool can_r = false, can_w = false;
++        const rpc_wait_status wst = rpc_wait_fd(fd, true, false, rem_ms, can_r, can_w);
++        if (wst == rpc_wait_status::INTERRUPTED) {
++            continue;
++        }
++        if (wst != rpc_wait_status::READY || !can_r) {
++            return false;
++        }
++        size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
++        int flags = 0;
++#ifdef MSG_DONTWAIT
++        flags |= MSG_DONTWAIT;
++#endif
++        ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, flags);
++        if (n < 0) {
++#ifndef _WIN32
++            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
++#else
++            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
++#endif
++            return false;
++        }
++        if (n == 0) {
++            return false;
++        }
++        bytes_recv += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool socket_t::impl::exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank) {
++    if (size == 0) {
++        return true;
++    }
++    if (use_rdma) {
++        if (rank == 0) {
++            return send_data(send_buf, size) && flush() && recv_data(recv_buf, size);
++        }
++        return recv_data(recv_buf, size) && send_data(send_buf, size) && flush();
++    }
++#ifdef _WIN32
++    struct WinNonBlockGuard {
++        sockfd_t s;
++        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
++            u_long mode = 1;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++        ~WinNonBlockGuard() {
++            u_long mode = 0;
++            ioctlsocket(s, FIONBIO, &mode);
++        }
++    } nb_guard(fd);
++#endif
++    size_t sent = 0;
++    size_t recvd = 0;
++    const char * sptr = reinterpret_cast<const char *>(send_buf);
++    char * rptr = reinterpret_cast<char *>(recv_buf);
++    while (sent < size || recvd < size) {
++        bool can_r = false, can_w = false;
++        const rpc_wait_status wst = rpc_wait_fd(fd, recvd < size, sent < size, 30000, can_r, can_w);
++        if (wst == rpc_wait_status::INTERRUPTED) {
++            continue;
++        }
++        if (wst != rpc_wait_status::READY) {
++            LOG_ERROR("[%s] poll/select failed or timed out (sent=%zu/%zu, recvd=%zu/%zu)\n",
++                      __func__, sent, size, recvd, size);
++            return false;
++        }
++        if (can_w && sent < size) {
++            const size_t chunk = std::min<size_t>(size - sent, 65536);
++            int flags = rpc_send_flags();
++#ifdef MSG_DONTWAIT
++            flags |= MSG_DONTWAIT;
++#endif
++            ssize_t n = send(fd, sptr + sent, chunk, flags);
++            if (n < 0) {
++#ifndef _WIN32
++                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
++                    return false;
++                }
++#else
++                if (WSAGetLastError() != WSAEWOULDBLOCK) {
++                    return false;
++                }
++#endif
++            } else if (n > 0) {
++                sent += static_cast<size_t>(n);
++            }
++        }
++        if (can_r && recvd < size) {
++            const size_t chunk = std::min<size_t>(size - recvd, 65536);
++            int flags = 0;
++#ifdef MSG_DONTWAIT
++            flags |= MSG_DONTWAIT;
++#endif
++            ssize_t n = recv(fd, rptr + recvd, chunk, flags);
++            if (n < 0) {
++#ifndef _WIN32
++                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
++                    return false;
++                }
++#else
++                if (WSAGetLastError() != WSAEWOULDBLOCK) {
++                    return false;
++                }
++#endif
++            } else if (n == 0) {
++                return false;
++            } else {
++                recvd += static_cast<size_t>(n);
++            }
++        }
++    }
++    return true;
++}
++
+ void socket_t::impl::get_caps(uint8_t * local_caps) {
+     memset(local_caps, 0, RPC_CONN_CAPS_SIZE);
+ #ifdef GGML_RPC_RDMA
+@@ -953,6 +1233,24 @@ bool socket_t::impl::flush() {
+     return true;
+ }
+ 
++bool socket_t::impl::set_io_timeout(int timeout_ms) {
++#ifdef _WIN32
++    DWORD tv = timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : 0;
++    const int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
++    const int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
++    return r1 == 0 && r2 == 0;
++#else
++    struct timeval tv = {};
++    if (timeout_ms > 0) {
++        tv.tv_sec  = timeout_ms / 1000;
++        tv.tv_usec = (timeout_ms % 1000) * 1000;
++    }
++    const int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    const int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    return r1 == 0 && r2 == 0;
++#endif
++}
++
+ /////////////////////////////////////////////////////////////////////////////
+ 
+ socket_t::socket_t(std::unique_ptr<impl> p) : pimpl(std::move(p)) {}
+@@ -967,10 +1265,26 @@ bool socket_t::recv_data(void * data, size_t size) {
+     return pimpl->recv_data(data, size);
+ }
+ 
++bool socket_t::send_data_deadline(const void * data, size_t size, int total_timeout_ms) {
++    return pimpl->send_data_deadline(data, size, total_timeout_ms);
++}
++
++bool socket_t::recv_data_deadline(void * data, size_t size, int total_timeout_ms) {
++    return pimpl->recv_data_deadline(data, size, total_timeout_ms);
++}
++
++bool socket_t::exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank) {
++    return pimpl->exchange_full_duplex(send_buf, recv_buf, size, rank);
++}
++
+ bool socket_t::flush() {
+     return pimpl->flush();
+ }
+ 
++bool socket_t::set_io_timeout(int timeout_ms) {
++    return pimpl->set_io_timeout(timeout_ms);
++}
++
+ void socket_t::get_caps(uint8_t * local_caps) {
+     return pimpl->get_caps(local_caps);
+ }
+@@ -1004,69 +1318,164 @@ static bool set_reuse_addr(sockfd_t sockfd) {
+     return ret == 0;
+ }
+ 
++static void set_no_sigpipe(sockfd_t sockfd) {
++#ifdef SO_NOSIGPIPE
++    int flag = 1;
++    setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, (char *)&flag, sizeof(int));
++#else
++    (void)sockfd;
++#endif
++}
++
++static void close_fd(sockfd_t sockfd) {
++#ifdef _WIN32
++    if (sockfd != INVALID_SOCKET) closesocket(sockfd);
++#else
++    if (sockfd >= 0) close(sockfd);
++#endif
++}
++
++static std::string strip_ipv6_brackets(const char * host) {
++    std::string h = host ? host : "";
++    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
++        return h.substr(1, h.size() - 2);
++    }
++    return h;
++}
++
+ socket_ptr socket_t::accept() {
+     auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
+     if (!is_valid_fd(client_socket_fd)) {
+         return nullptr;
+     }
++    set_no_sigpipe(client_socket_fd);
+     if (!set_no_delay(client_socket_fd)) {
+         LOG_ERROR("Failed to set TCP_NODELAY\n");
++        close_fd(client_socket_fd);
+         return nullptr;
+     }
+     LOG_DBG("[%s] accepted client connection\n", __func__);
+     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
+ }
+ 
+-socket_ptr socket_t::create_server(const char * host, int port) {
+-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+-    if (!is_valid_fd(sockfd)) {
+-        return nullptr;
+-    }
+-    if (!set_reuse_addr(sockfd)) {
+-        LOG_ERROR("Failed to set SO_REUSEADDR\n");
+-        return nullptr;
++socket_ptr socket_t::accept_timeout(int timeout_ms) {
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++    while (true) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            return nullptr;
++        }
++        const int rem_ms = std::max(1, static_cast<int>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
++        bool can_r = false, can_w = false;
++        const rpc_wait_status wst = rpc_wait_fd(pimpl->fd, true, false, rem_ms, can_r, can_w);
++        if (wst == rpc_wait_status::INTERRUPTED) {
++            continue;
++        }
++        if (wst != rpc_wait_status::READY) {
++            return nullptr;
++        }
++        if (can_r) {
++            return accept();
++        }
+     }
+-    if (inet_addr(host) == INADDR_NONE) {
+-        LOG_ERROR("Invalid host address: %s\n", host);
++}
++
++socket_ptr socket_t::create_server(const char * host, int port) {
++    const std::string clean_host = strip_ipv6_brackets(host);
++    char port_str[16];
++    std::snprintf(port_str, sizeof(port_str), "%d", port);
++
++    struct addrinfo hints = {};
++    hints.ai_family   = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    hints.ai_flags    = AI_PASSIVE;
++
++    struct addrinfo * res = nullptr;
++    const int gai = getaddrinfo(clean_host.empty() ? nullptr : clean_host.c_str(), port_str, &hints, &res);
++    if (gai != 0 || res == nullptr) {
++        LOG_ERROR("Invalid bind host '%s': %s\n", host ? host : "", gai_strerror(gai));
+         return nullptr;
+     }
+-    struct sockaddr_in serv_addr;
+-    serv_addr.sin_family = AF_INET;
+-    serv_addr.sin_addr.s_addr = inet_addr(host);
+-    serv_addr.sin_port = htons(port);
+ 
+-    if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
+-        return nullptr;
++    sockfd_t sockfd =
++#ifdef _WIN32
++        INVALID_SOCKET;
++#else
++        -1;
++#endif
++    for (struct addrinfo * p = res; p != nullptr; p = p->ai_next) {
++        sockfd_t fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
++        if (!is_valid_fd(fd)) {
++            continue;
++        }
++        if (!set_reuse_addr(fd)) {
++            close_fd(fd);
++            continue;
++        }
++#ifdef IPV6_V6ONLY
++        if (p->ai_family == AF_INET6) {
++            int v6only = 1;
++            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&v6only, sizeof(v6only));
++        }
++#endif
++        if (bind(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0 && listen(fd, 8) == 0) {
++            sockfd = fd;
++            break;
++        }
++        close_fd(fd);
+     }
+-    if (listen(sockfd, 1) < 0) {
++    freeaddrinfo(res);
++    if (!is_valid_fd(sockfd)) {
+         return nullptr;
+     }
+-    LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
++    LOG_DBG("[%s] listening on %s:%d\n", __func__, clean_host.c_str(), port);
+     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
+ }
+ 
+ socket_ptr socket_t::connect(const char * host, int port) {
+-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+-    if (!is_valid_fd(sockfd)) {
++    const std::string clean_host = strip_ipv6_brackets(host);
++    char port_str[16];
++    std::snprintf(port_str, sizeof(port_str), "%d", port);
++
++    struct addrinfo hints = {};
++    hints.ai_family   = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++
++    struct addrinfo * res = nullptr;
++    const int gai = getaddrinfo(clean_host.c_str(), port_str, &hints, &res);
++    if (gai != 0 || res == nullptr) {
++        LOG_ERROR("Cannot resolve host '%s': %s\n", host ? host : "", gai_strerror(gai));
+         return nullptr;
+     }
+-    if (!set_no_delay(sockfd)) {
+-        LOG_ERROR("Failed to set TCP_NODELAY\n");
+-        return nullptr;
+-    }
+-    struct sockaddr_in addr;
+-    addr.sin_family = AF_INET;
+-    addr.sin_port = htons(port);
+-    struct hostent * server = gethostbyname(host);
+-    if (server == NULL) {
+-        LOG_ERROR("Cannot resolve host '%s'\n", host);
+-        return nullptr;
++
++    sockfd_t sockfd =
++#ifdef _WIN32
++        INVALID_SOCKET;
++#else
++        -1;
++#endif
++    for (struct addrinfo * p = res; p != nullptr; p = p->ai_next) {
++        sockfd_t fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
++        if (!is_valid_fd(fd)) {
++            continue;
++        }
++        set_no_sigpipe(fd);
++        if (!set_no_delay(fd)) {
++            close_fd(fd);
++            continue;
++        }
++        if (::connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
++            sockfd = fd;
++            break;
++        }
++        close_fd(fd);
+     }
+-    memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
+-    if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++    freeaddrinfo(res);
++    if (!is_valid_fd(sockfd)) {
+         return nullptr;
+     }
+-    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
++    LOG_DBG("[%s] connected to %s:%d\n", __func__, clean_host.c_str(), port);
+     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
+ }
+ 
+diff --git a/ggml/src/ggml-rpc/transport.h b/ggml/src/ggml-rpc/transport.h
+index 59b8845..99a116d 100644
+--- a/ggml/src/ggml-rpc/transport.h
++++ b/ggml/src/ggml-rpc/transport.h
+@@ -15,12 +15,19 @@ struct socket_t {
+ 
+     bool send_data(const void * data, size_t size);
+     bool recv_data(void * data, size_t size);
++    // Bounded-deadline send/recv for authentication handshakes (total timeout across all partial I/O).
++    bool send_data_deadline(const void * data, size_t size, int total_timeout_ms);
++    bool recv_data_deadline(void * data, size_t size, int total_timeout_ms);
++    // Full-duplex deadlock-free pairwise TCP exchange (poll-driven interleaved send/recv; ordered on RDMA).
++    bool exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank);
+     // Must be called at every message boundary: the RDMA transport coalesces
+     // writes into fixed-size frames and posts the trailing partial frame only
+     // here. No-op on TCP.
+     bool flush();
++    bool set_io_timeout(int timeout_ms);
+ 
+     socket_ptr accept();
++    socket_ptr accept_timeout(int timeout_ms);
+ 
+     void get_caps(uint8_t * local_caps);
+     void update_caps(const uint8_t * remote_caps);
+diff --git a/tools/rpc/rpc-server.cpp b/tools/rpc/rpc-server.cpp
+index 8aeb15d..a518e60 100644
+--- a/tools/rpc/rpc-server.cpp
++++ b/tools/rpc/rpc-server.cpp
+@@ -1,11 +1,13 @@
+ #include "ggml-backend.h"
+ #include "ggml-rpc.h"
++#include "../../ggml/src/ggml-rpc/rpc-auth.h"
+ #ifdef _WIN32
+ #  define NOMINMAX
+ #  include <windows.h>
+ #  include <fcntl.h>
+ #  include <io.h>
+ #else
++#  include <csignal>
+ #  include <unistd.h>
+ #endif
+ #include <algorithm>
+@@ -76,11 +78,12 @@ static bool common_create_directories(const std::filesystem::path & path, std::e
+ }
+ 
+ struct rpc_server_params {
+-    std::string              host        = "127.0.0.1";
+-    int                      port        = 50052;
+-    bool                     use_cache   = false;
+-    int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
++    std::string              host            = "127.0.0.1";
++    int                      port            = 50052;
++    bool                     use_cache       = false;
++    int                      n_threads       = std::max(1U, std::thread::hardware_concurrency()/2);
+     std::vector<std::string> devices;
++    std::string              auth_token_file;
+ };
+ 
+ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
+@@ -92,6 +95,7 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
+     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
+     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
+     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
++    fprintf(stderr, "  --auth-token-file PATH           0600 file containing >=32-char HMAC-SHA256 PSK (or set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE)\n");
+     fprintf(stderr, "\n");
+ }
+ 
+@@ -139,6 +143,11 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params &
+             }
+         } else if (arg == "-c" || arg == "--cache") {
+             params.use_cache = true;
++        } else if (arg == "--auth-token-file") {
++            if (++i >= argc) {
++                return false;
++            }
++            params.auth_token_file = argv[i];
+         } else if (arg == "-h" || arg == "--help") {
+             print_usage(argc, argv, params);
+             exit(0);
+@@ -196,6 +205,10 @@ static std::vector<ggml_backend_dev_t> get_devices(const rpc_server_params & par
+ 
+ int main(int argc, char * argv[]) {
+     std::setlocale(LC_NUMERIC, "C");
++#ifndef _WIN32
++    // Prevent abrupt peer disconnects from terminating the RPC server daemon via SIGPIPE
++    std::signal(SIGPIPE, SIG_IGN);
++#endif
+ 
+     ggml_backend_load_all();
+ 
+@@ -205,22 +218,47 @@ int main(int argc, char * argv[]) {
+         return 1;
+     }
+ 
+-    if (params.host != "127.0.0.1") {
++    modchip_rpc_auth::ScopedSecret auth_token;
++    std::string auth_err;
++    if (!modchip_rpc_auth::load_configured_token(params.auth_token_file, auth_token.value, auth_err)) {
++        fprintf(stderr, "error: %s\n", auth_err.c_str());
++        return 1;
++    }
++    if (!params.auth_token_file.empty()) {
++#ifdef _WIN32
++        _putenv_s("MODCHIP_RPC_TOKEN_FILE", params.auth_token_file.c_str());
++#else
++        setenv("MODCHIP_RPC_TOKEN_FILE", params.auth_token_file.c_str(), 1);
++#endif
++    }
++
++    const bool is_loopback = modchip_rpc_auth::is_loopback_host(params.host);
++    if (!is_loopback && auth_token.empty()) {
+         fprintf(stderr, "\n");
+-        fprintf(stderr, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+-        fprintf(stderr, "WARNING: Host ('%s') is != '127.0.0.1'\n", params.host.c_str());
+-        fprintf(stderr, "         Never expose the RPC server to an open network!\n");
+-        fprintf(stderr, "         This is an experimental feature and is not secure!\n");
+-        fprintf(stderr, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
++        fprintf(stderr, "ERROR: Refusing to bind ggml-rpc-server to non-loopback host '%s' without authentication!\n", params.host.c_str());
++        fprintf(stderr, "       Unauthenticated RPC allows arbitrary tensor allocation and execution on this host.\n");
++        fprintf(stderr, "       Either:\n");
++        fprintf(stderr, "         1. Bind to 127.0.0.1 (default) and connect via SSH tunnel ('./modchip cluster start --ssh-workers ...'), OR\n");
++        fprintf(stderr, "         2. Generate a 256-bit PSK ('./modchip cluster keygen') and pass --auth-token-file <path> (chmod 0600)\n");
++        fprintf(stderr, "            or set MODCHIP_RPC_TOKEN / MODCHIP_RPC_TOKEN_FILE.\n");
+         fprintf(stderr, "\n");
++        return 1;
++    }
++    if (!is_loopback) {
++        fprintf(stderr, "[modchip-rpc] Non-loopback bind '%s' protected by HMAC-SHA256 mutual challenge-response admission auth.\n", params.host.c_str());
++        fprintf(stderr, "[modchip-rpc] Note: Post-handshake TCP RPC frames are plaintext (trusted switched LAN only);\n");
++        fprintf(stderr, "[modchip-rpc]       use SSH tunneling (--ssh-workers) or WireGuard/Tailscale for transport encryption.\n");
+     }
++    auth_token.wipe();
+ 
+     auto devices = get_devices(params);
+     if (devices.empty()) {
+         fprintf(stderr, "No devices found\n");
+         return 1;
+     }
+-    std::string endpoint = params.host + ":" + std::to_string(params.port);
++    std::string endpoint = (params.host.find(':') != std::string::npos && params.host.front() != '[')
++        ? ("[" + params.host + "]:" + std::to_string(params.port))
++        : (params.host + ":" + std::to_string(params.port));
+     const char * cache_dir = nullptr;
+     std::string cache_dir_str;
+     if (params.use_cache) {

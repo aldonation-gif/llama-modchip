@@ -1,0 +1,1066 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 60b71fd874b3cb9c08df7c3505c10dbe088bdf68..638fa8db739715d902e8733fd9a2f90fafc5945c 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -286,6 +286,7 @@ const std::vector<ggml_type> kv_cache_types = {
+     GGML_TYPE_Q8_0,
+     GGML_TYPE_Q4_0,
+     GGML_TYPE_Q4_1,
++    GGML_TYPE_NVFP4,   // the KV format Qwen4 was trained for (QSA layers; with MODCHIP_IDX_TYPE=q8_0 and LLAMA_ATTN_ROT_DISABLE=1)
+     GGML_TYPE_IQ4_NL,
+     GGML_TYPE_Q5_0,
+     GGML_TYPE_Q5_1,
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984f424573199841633a7fb419ea5d5591..1167a9cc8e4f5f17bfdc1a7a421365281adaaf89 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -16,6 +16,129 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
++#    include <immintrin.h>
++#    define COMMON_FAST_TOPK_AVX2 1
++#endif
++
++// modchip: when the samplers in front of top-k are all no-ops (the empty "?" samplers: no logit bias, penalties, DRY,
++// top-n-sigma) and there is no grammar or reasoning budget, the chain only ever looks at the k best logits.
++// llama_sampler_top_k takes them out of the full candidate array (n_vocab entries filled, then std::partial_sort):
++// ~0.3 ms per sampled position with a 248k vocab. Here they are picked straight from the logits. When the k best logits
++// are distinct and the k-th is above every other logit, partial_sort's first k entries are exactly these, sorted, so
++// the chain sees the same array (size k, sorted); otherwise (ties, NaN) the full array is built as before.
++// MODCHIP_SAMPLER_FAST_TOPK=0 disables it.
++static bool common_fast_top_k_insert(float * tv, int32_t * ti, int & m, int cap, float x, int32_t id) {
++    // tv[0..m) is sorted in descending order; keep the cap largest values
++    int pos = m < cap ? m : cap - 1;
++    if (m == cap && !(x > tv[cap - 1])) {
++        return false;
++    }
++    while (pos > 0 && tv[pos - 1] < x) {
++        tv[pos] = tv[pos - 1];
++        ti[pos] = ti[pos - 1];
++        pos--;
++    }
++    tv[pos] = x;
++    ti[pos] = id;
++    if (m < cap) {
++        m++;
++    }
++    return true;
++}
++
++// the cap = k + 1 largest logits, or false if a logit is NaN
++static bool common_fast_top_k_scan_scalar(const float * logits, int n, float * tv, int32_t * ti, int & m, int cap) {
++    for (int i = 0; i < n; ++i) {
++        const float x = logits[i];
++        if (x != x) {
++            return false;
++        }
++        if (m < cap || x > tv[cap - 1]) {
++            common_fast_top_k_insert(tv, ti, m, cap, x, i);
++        }
++    }
++    return true;
++}
++
++#if defined(COMMON_FAST_TOPK_AVX2)
++__attribute__((target("avx2")))
++static bool common_fast_top_k_scan_avx2(const float * logits, int n, float * tv, int32_t * ti, int & m, int cap) {
++    int i = 0;
++    // fill the buffer from the first cap logits
++    for (; i < n && m < cap; ++i) {
++        const float x = logits[i];
++        if (x != x) {
++            return false;
++        }
++        common_fast_top_k_insert(tv, ti, m, cap, x, i);
++    }
++    __m256 vthr = _mm256_set1_ps(tv[cap - 1]);
++    __m256 vnan = _mm256_setzero_ps();
++    for (; i + 8 <= n; i += 8) {
++        const __m256 v = _mm256_loadu_ps(logits + i);
++        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
++        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vthr, _CMP_GT_OQ));
++        if (mask) {
++            while (mask) {
++                const int j = __builtin_ctz((unsigned) mask);
++                mask &= mask - 1;
++                common_fast_top_k_insert(tv, ti, m, cap, logits[i + j], i + j);
++            }
++            vthr = _mm256_set1_ps(tv[cap - 1]);
++        }
++    }
++    if (_mm256_movemask_ps(vnan)) {
++        return false;
++    }
++    // the tail: ids continue from i
++    for (; i < n; ++i) {
++        const float x = logits[i];
++        if (x != x) {
++            return false;
++        }
++        if (x > tv[cap - 1]) {
++            common_fast_top_k_insert(tv, ti, m, cap, x, i);
++        }
++    }
++    return true;
++}
++#endif
++
++static bool common_fast_top_k(const float * logits, int n, int k, std::vector<llama_token_data> & out) {
++    if (k <= 0 || k > 128 || n <= k) {
++        return false;
++    }
++    const int cap = k + 1;
++    float   tv[129];
++    int32_t ti[129];
++    int     m = 0;
++    bool    ok;
++#if defined(COMMON_FAST_TOPK_AVX2)
++    static const bool has_avx2 = __builtin_cpu_supports("avx2");
++    ok = has_avx2 ? common_fast_top_k_scan_avx2(logits, n, tv, ti, m, cap)
++                  : common_fast_top_k_scan_scalar(logits, n, tv, ti, m, cap);
++#else
++    ok = common_fast_top_k_scan_scalar(logits, n, tv, ti, m, cap);
++#endif
++    if (!ok || m != cap) {
++        return false;
++    }
++    // the k best must be distinct and strictly above the rest, else partial_sort may order or pick them otherwise
++    for (int j = 0; j < k; ++j) {
++        if (!(tv[j] > tv[j + 1])) {
++            return false;
++        }
++    }
++    if (out.size() < (size_t) k) {
++        out.resize(k);
++    }
++    for (int j = 0; j < k; ++j) {
++        out[j] = llama_token_data{ti[j], tv[j], 0.0f};
++    }
++    return true;
++}
++
+ // the ring buffer works similarly to std::deque, but with a fixed capacity
+ // TODO: deduplicate with llama-impl.h
+ template<typename T>
+@@ -125,6 +248,41 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // modchip: k of the top-k fast path (see common_fast_top_k), 0 = not eligible, -1 = not checked yet
++    int32_t fast_k = -1;
++
++    int32_t get_fast_k() {
++        if (fast_k >= 0) {
++            return fast_k;
++        }
++        fast_k = 0;
++        static const bool enabled = [] {
++            const char * e = getenv("MODCHIP_SAMPLER_FAST_TOPK");
++            return !(e && atoi(e) == 0);
++        }();
++        if (!enabled || grmr || rbudget || params.mirostat != 0 || params.top_k <= 0) {
++            return fast_k;
++        }
++        const int32_t n = llama_sampler_chain_n(chain);
++        for (int32_t i = 0; i < n; ++i) {
++            const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
++            if (!name) {
++                return fast_k;
++            }
++            if (name[0] == '?') {
++                continue; // an empty sampler: apply() does nothing
++            }
++            if (name[0] == '+' || name[0] == '-') {
++                name++;
++            }
++            if (strcmp(name, "top-k") == 0) {
++                fast_k = params.top_k;
++            }
++            return fast_k;
++        }
++        return fast_k;
++    }
++
+     void reset() {
+         prev.clear();
+ 
+@@ -156,6 +314,12 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            const int32_t k = get_fast_k();
++            if (k > 0 && common_fast_top_k(logits, n_vocab, k, cur)) {
++                // the state top-k leaves: the k best, sorted
++                cur_p = { cur.data(), (size_t) k, -1, true };
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 52c6e415172469f7129942604640d21c15a0ef72..b8129b56c3394f9da21562cd8a408b62979d2493 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1990,6 +1990,26 @@ public:
+     }
+ };
+ 
++
++// modchip tri-state env (=0 off, unset/=1 on where validated, =2 on everywhere): the default is on only on
++// x86-64 with AVX2+FMA+F16C and no AVX-512, the hosts these paths were measured on
++static bool modchip_spec_env_tristate(const char * name) {
++    const char * e = getenv(name);
++    const int mode = e ? atoi(e) : 1;
++    if (mode <= 0) {
++        return false;
++    }
++    if (mode >= 2) {
++        return true;
++    }
++#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
++    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
++          !__builtin_cpu_supports("avx512f");
++#else
++    return false;
++#endif
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2037,6 +2057,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // modchip: deferred catch-up (one MTP head with its own KV). process() keeps the target batch (tokens and their
++    // paired h rows) instead of decoding it, and draft() decodes its accepted part in the same batch as the first
++    // draft token: one draft graph less per round, and the rejected tokens are never decoded. Rows draft() did not
++    // take are decoded by the next process(). MODCHIP_MTP_DEFER: =0 decodes the catch-up in process(), =2 also
++    // defers it off AVX2 hosts (see modchip_spec_env_tristate).
++    bool defer_catchup = false;
++    std::vector<std::vector<llama_token>> dfr_id;  // [n_seq] deferred tokens
++    std::vector<std::vector<llama_pos>>   dfr_pos; // [n_seq] their positions
++    std::vector<std::vector<float>>       dfr_h;   // [n_seq] their paired h rows, n_embd floats each
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2126,6 +2156,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        defer_catchup = !is_mem_shared && !chain_heads && modchip_spec_env_tristate("MODCHIP_MTP_DEFER");
++        dfr_id.assign(n_seq, {});
++        dfr_pos.assign(n_seq, {});
++        dfr_h.assign(n_seq, {});
++        SPC_TRC("- deferred catch-up: %s\n", defer_catchup ? "yes" : "no");
++    }
++
++    // add the deferred rows of seq_id below pos_end to the batch, without output (rows from pos_end on were
++    // rejected, or are being replayed); the batch points into dfr_h, so clear them only after the decode
++    void dfr_add(llama_seq_id seq_id, llama_pos pos_end) {
++        for (size_t k = 0; k < dfr_id[seq_id].size() && dfr_pos[seq_id][k] < pos_end; ++k) {
++            const int32_t idx = batch.add(dfr_id[seq_id][k], dfr_pos[seq_id][k], seq_id, false);
++            batch.set_embd_state(idx, { dfr_h[seq_id].data() + k * (size_t) n_embd, 1, (size_t) n_embd });
++        }
++    }
++
++    void dfr_clear(llama_seq_id seq_id) {
++        dfr_id[seq_id].clear();
++        dfr_pos[seq_id].clear();
++    }
++
++    // the deferred rows of seq_id continue the draft KV (a restored checkpoint would have dropped decoded rows)
++    bool dfr_follows_kv(llama_seq_id seq_id) const {
++        return !dfr_pos[seq_id].empty() &&
++            dfr_pos[seq_id][0] == llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) + 1;
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -2149,17 +2205,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
++        const int32_t N = (int32_t) prompt.size();
++        // modchip: MODCHIP_MTP_DEFER_TAIL. The last batch of a prompt is often a few tokens (the ones after the last
++        // context checkpoint), so process() defers its rows; they are the tail of this prompt and the first draft
++        // takes them (dfr_add in draft()). Dropping them here left the draft KV without the last positions of every
++        // such prompt ("ctx_dft pos_max < N-1"). Kept when they continue the draft KV and end at the last prompt
++        // position; anything else is dropped as before.
++        bool tail_kept = false;
++        if (seq_id >= 0 && seq_id < (llama_seq_id) dfr_id.size()) {
++            static const bool keep_tail = modchip_spec_env_tristate("MODCHIP_MTP_DEFER_TAIL");
++            tail_kept = keep_tail && defer_catchup && N > 0 && dfr_follows_kv(seq_id) && dfr_pos[seq_id].back() == N - 1;
++            if (!tail_kept) {
++                dfr_clear(seq_id);
++            }
++        }
+         if (seq_id >= 0 && seq_id < (llama_seq_id) prev_verify_pos0.size()) {
+             prev_verify_pos0[seq_id] = -1;
+         }
+ 
+-        const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+         }
+ 
+         auto * ctx_dft = this->params.ctx_dft;
+-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
++        const llama_pos pos_max = tail_kept ? N - 1 : llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+ 
+         if (pos_max < N - 1 && !is_mem_shared) {
+             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
+@@ -2207,6 +2276,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+             const llama_pos p0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
++            // modchip: MODCHIP_MTP_H0_ZERO. No position precedes the first one, so its pending embedding is zero, as in
++            // a context that has decoded nothing yet. Without this the row of position 0 of the draft KV was built
++            // from the last hidden state of the previous request, every draft read it, and the drafts of a request
++            // (with them the sizes of the verify batches, and at a near tie the text) depended on the request before.
++            static const bool h0_zero = modchip_spec_env_tristate("MODCHIP_MTP_H0_ZERO");
++            if (h0_zero && p0 == 0) {
++                std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
++            }
+             if (p0 >= 0 && p0 == prev_verify_pos0[seq_id]) {
+                 std::memcpy(pending_h[seq_id].data(), prev_pending_h[seq_id].data(), row_bytes);
+             } else {
+@@ -2215,8 +2292,64 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        // modchip: decode the deferred rows draft() did not take: the ones below the first position of this
++        // batch were accepted, the rest is dropped (rejected or replayed)
++        bool defer = false;
++        if (defer_catchup) {
++            batch.clear();
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0 && dfr_follows_kv(seq_id)) {
++                    dfr_add(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
++                }
++            }
++            if (batch.size() > 0 && llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++                SPC_ERR("%s", "llama_process(ctx_dft) of the deferred catch-up failed\n");
++                return false;
++            }
++            batch.clear();
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0) {
++                    dfr_clear(seq_id);
++                }
++            }
++
++            // defer a verify-sized batch of tokens that continues the draft KV of every sequence in it
++            defer = n_tokens <= this->params.n_max + 1 &&
++                std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(),
++                        [](const common_batch::token & t) { return t.id != LLAMA_TOKEN_NULL; });
++            for (llama_seq_id seq_id = 0; defer && seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0) {
++                    defer = batch_in.tokens[i_batch_beg[seq_id]].pos[0] ==
++                        llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1;
++                }
++            }
++        }
++
++        if (defer) {
++            // pair each token with the tgt embedding shifted right by one position, as the catch-up below does
++            const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
++            for (int k = 0; k < n_tokens; ++k) {
++                const auto & t = batch_in.tokens[k];
++                const llama_seq_id seq_id = t.seq_id;
++
++                dfr_id[seq_id].push_back(t.id);
++                dfr_pos[seq_id].push_back(t.pos[0]);
++
++                auto & h = dfr_h[seq_id];
++                h.resize(dfr_id[seq_id].size() * (size_t) n_embd);
++                float * dst = h.data() + (dfr_id[seq_id].size() - 1) * (size_t) n_embd;
++                if (k == i_batch_beg[seq_id]) {
++                    std::memcpy(dst, pending_h[seq_id].data(), row_bytes);
++                } else if (dev_rows) {
++                    llama_get_embeddings_nextn_rows(ctx_tgt, k - 1, 1, dst);
++                } else {
++                    std::memcpy(dst, h_tgt + (size_t) (k - 1) * n_embd, row_bytes);
++                }
++            }
++        }
++
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+-        if (!is_mem_shared) {
++        if (!is_mem_shared && !defer) {
+             batch.clear();
+ 
+             // pair each token with the tgt embedding shifted right by one position, and
+@@ -2334,12 +2467,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
++        // modchip: the verify batch will be id_last and the drafts; the PLE rows of its newest token are read in the
++        // background while the next draft step runs (llama_ple_prefetch_tokens; a hint, no effect on the output)
++        auto ple_prefetch_newest = [&](const common_speculative_draft_params & dp) {
++            const int n_pr  = dp.prompt ? (int) dp.prompt->size() : 0;
++            const int n_res = dp.result ? (int) dp.result->size() : 0;
++            const int total = n_pr + 1 + n_res; // prompt, id_last, drafts
++            llama_token w[4];
++            int n = 0;
++            for (int k = std::max(0, total - 4); k < total; ++k) {
++                w[n++] = k < n_pr ? (*dp.prompt)[k] : (k == n_pr ? dp.id_last : (*dp.result)[k - n_pr - 1]);
++            }
++            llama_ple_prefetch_tokens(params.ctx_tgt, w, n, 1);
++        };
++
+         batch.clear();
+ 
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
+ 
++        // sequences whose deferred catch-up rows are in the first batch
++        std::vector<uint8_t> dfr_taken(n_seq, 0);
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
+@@ -2364,11 +2514,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            // modchip: the accepted rows of the deferred catch-up go in the same batch, in front of id_last
++            if (defer_catchup && dfr_follows_kv(seq_id)) {
++                dfr_add(seq_id, dp.pos0);
++                dfr_taken[seq_id] = 1;
++            }
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+ 
+             i_last[seq_id] = idx;
+ 
++            ple_prefetch_newest(dp);
++
+             if (chain_heads) {
+                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
+             }
+@@ -2394,6 +2552,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (i == 0) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (dfr_taken[seq_id]) {
++                        dfr_clear(seq_id);
++                    }
++                }
++            }
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+@@ -2440,6 +2605,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
++                ple_prefetch_newest(dp);
++
+                 if (dp.result_q) {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+@@ -2709,6 +2876,7 @@ struct common_speculative_impl_routecrack2 : public common_speculative_impl {
+ 
+         if (this->params.ctx_dft != nullptr && this->params.ctx_tgt != nullptr) {
+             mtp = std::make_unique<common_speculative_impl_draft_mtp>(spec_params, n_seq);
++            mtp->defer_catchup = false; // routecrack2 builds its own draft batches
+             this->is_heavy_moe     = model_is_heavy_moe(this->params.ctx_tgt);
+             this->sf1bit_fast_stem = is_sf1bit_mtp_enabled() && model_has_giant_vocab(this->params.ctx_tgt) && !this->is_heavy_moe;
+             this->n_max            = resolve_rc2_n_max(spec_params);
+diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
+index 7218ec384a826c8dbf30aa9b7f5f762240a1012a..c61a2d7ded439032d5185847a2eb57eb21dfc6b1 100644
+--- a/tools/imatrix/imatrix.cpp
++++ b/tools/imatrix/imatrix.cpp
+@@ -22,6 +22,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <regex>
+ #include <set>
+ #include <thread>
+ #include <unordered_map>
+@@ -582,6 +583,9 @@ static int32_t rows_to_chunks(int64_t n_rows, int32_t chunk_size) {
+ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data) {
+     GGML_UNUSED(user_data);
+ 
++    // some graph nodes have no sources, so check the op before src0 is used
++    if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) { return false; }
++
+     const struct ggml_tensor * src0 = t->src[0];
+     const struct ggml_tensor * src1 = t->src[1];
+     std::string wname = filter_tensor_name(src0->name);
+@@ -616,6 +620,49 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void *
+     const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
+     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+ 
++    // modchip: MODCHIP_IMATRIX_DUMP=<dir> appends the f32 input rows of the weights whose name matches
++    // MODCHIP_IMATRIX_DUMP_RE to <dir>/<name>.x (and the expert ids of MUL_MAT_ID to <dir>/<name>.ids),
++    // for offline quantization that needs the inputs and not only their squares (GPTQ)
++    {
++        static const char * dump_dir = getenv("MODCHIP_IMATRIX_DUMP");
++        static const std::regex dump_re(getenv("MODCHIP_IMATRIX_DUMP_RE") ? getenv("MODCHIP_IMATRIX_DUMP_RE") : "$^");
++        if (dump_dir && std::regex_search(wname, dump_re)) {
++            const std::string base = std::string(dump_dir) + "/" + wname;
++            const int64_t ne0 = src1->ne[0];
++            if (FILE * fx = fopen((base + ".x").c_str(), "ab")) {
++                // one record per token: src1->ne[1] rows of ne0 floats (MUL_MAT_ID gate/up: 1 broadcast row, down: one row per used expert)
++                for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
++                    for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
++                        for (int64_t i1 = 0; i1 < src1->ne[1]; ++i1) {
++                            fwrite(data + i1 * src1->nb[1] + i2 * src1->nb[2] + i3 * src1->nb[3], sizeof(float), ne0, fx);
++                        }
++                    }
++                }
++                fclose(fx);
++            }
++            if (t->op == GGML_OP_MUL_MAT_ID) {
++                const ggml_tensor * ids = t->src[2];
++                std::vector<int32_t> idv(ggml_nelements(ids));
++                std::vector<char> raw(ggml_nbytes(ids));
++                ggml_backend_tensor_get(ids, raw.data(), 0, raw.size());
++                for (int64_t r = 0; r < ids->ne[1]; ++r) {
++                    for (int64_t k = 0; k < ids->ne[0]; ++k) {
++                        idv[r * ids->ne[0] + k] = *(const int32_t *) (raw.data() + r * ids->nb[1] + k * ids->nb[0]);
++                    }
++                }
++                if (FILE * fi = fopen((base + ".ids").c_str(), "ab")) {
++                    fwrite(idv.data(), sizeof(int32_t), idv.size(), fi);
++                    fclose(fi);
++                }
++            }
++            if (FILE * fm = fopen((base + ".meta").c_str(), "w")) {
++                fprintf(fm, "ne0 %lld ne1 %lld n_ids %lld op %s\n", (long long) ne0, (long long) src1->ne[1],
++                        (long long) (t->op == GGML_OP_MUL_MAT_ID ? t->src[2]->ne[0] : 0), ggml_op_name(t->op));
++                fclose(fm);
++            }
++        }
++    }
++
+     // this has been adapted to the new format of storing merged experts in a single 3d tensor
+     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
+     if (t->op == GGML_OP_MUL_MAT_ID) {
+diff --git a/tools/quantize/quantize.cpp b/tools/quantize/quantize.cpp
+index ebb6d831e830a4a98715eaca0159df1a6fbda97c..535cd7b192c9a66fa2914017b09ae670e64b244a 100644
+--- a/tools/quantize/quantize.cpp
++++ b/tools/quantize/quantize.cpp
+@@ -64,6 +64,16 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
+     { "Q3_K_L",   LLAMA_FTYPE_MOSTLY_Q3_K_L,   " 4.03G, +0.5562 ppl @ Llama-3-8B",  },
+     { "IQ4_NL",   LLAMA_FTYPE_MOSTLY_IQ4_NL,   " 4.50 bpw non-linear quantization", },
+     { "IQ4_XS",   LLAMA_FTYPE_MOSTLY_IQ4_XS,   " 4.25 bpw non-linear quantization", },
++    { "IQ4_KS",   LLAMA_FTYPE_MOSTLY_IQ4_KS,   " 4.25 bpw non-linear quantization, row scales (ik_llama.cpp)", },
++    { "IQ4_K",    LLAMA_FTYPE_MOSTLY_IQ4_K,    " 4.50 bpw non-linear quantization, 16-wide sub-blocks (ik_llama.cpp)", },
++    { "IQ5_KS",   LLAMA_FTYPE_MOSTLY_IQ5_KS,   " 5.25 bpw non-linear quantization, row scales (ik_llama.cpp)", },
++    { "IQ2_KL", LLAMA_FTYPE_MOSTLY_IQ2_KL,   " 2.69 bpw non-linear quantization, 5 bits per pair of weights, row scale (ik_llama.cpp)", },
++    { "IQ2_K",  LLAMA_FTYPE_MOSTLY_IQ2_K,    " 2.38 bpw non-linear quantization, 16-wide sub-blocks (ik_llama.cpp)", },
++    { "IQ2_KS", LLAMA_FTYPE_MOSTLY_IQ2_KS,   " 2.19 bpw non-linear quantization, 32-wide sub-blocks, row scale (ik_llama.cpp)", },
++    { "IQ6_K",  LLAMA_FTYPE_MOSTLY_IQ6_K,    " 6.63 bpw non-linear quantization, 16-wide sub-blocks (ik_llama.cpp)", },
++    { "IQ5_K",  LLAMA_FTYPE_MOSTLY_IQ5_K,    " 5.50 bpw non-linear quantization, 16-wide sub-blocks (ik_llama.cpp)", },
++    { "IQ3_K",  LLAMA_FTYPE_MOSTLY_IQ3_K,    " 3.44 bpw non-linear quantization, 16-wide sub-blocks (ik_llama.cpp)", },
++    { "IQ3_KS", LLAMA_FTYPE_MOSTLY_IQ3_KS,   " 3.19 bpw non-linear quantization, row scales (ik_llama.cpp)", },
+     { "Q4_K",     LLAMA_FTYPE_MOSTLY_Q4_K_M,   "alias for Q4_K_M",                  },
+     { "Q4_K_S",   LLAMA_FTYPE_MOSTLY_Q4_K_S,   " 4.37G, +0.2689 ppl @ Llama-3-8B",  },
+     { "Q4_K_M",   LLAMA_FTYPE_MOSTLY_Q4_K_M,   " 4.58G, +0.1754 ppl @ Llama-3-8B",  },
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf520077fc0e323b75c9c33c5bbf9736e5f7a5..3194a7494f97142b169eb285076da01902b5790a 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -28,6 +28,9 @@
+ #include <chrono>
+ #include <iostream>
+ #include <thread>
++#include <condition_variable>
++#include <functional>
++#include <mutex>
+ 
+ #ifdef _WIN32
+ // windows.h defines min and max as macros, which breaks std::min and std::max
+@@ -843,6 +846,114 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
+     return common_detokenize(ctx, text_tokens, special);
+ }
+ 
++size_t server_align_tokens_to_cache(
++        const struct llama_vocab * vocab,
++        const llama_tokens       & cached,
++        llama_tokens             & tokens,
++        common_chat_msg_spans    & spans,
++        size_t                   & n_windows) {
++    // longest stretch (tokens on each side) in which the two sequences may differ before they meet again
++    static constexpr size_t n_window_max = 64;
++
++    n_windows = 0;
++
++    const size_t nc = cached.size();
++    const size_t nt = tokens.size();
++
++    size_t i = 0; // cached
++    size_t j = 0; // tokens
++    while (i < nc && j < nt && cached[i] == tokens[j]) {
++        i++;
++        j++;
++    }
++    const size_t n_prefix = i;
++    if (i == nc || j == nt) {
++        return n_prefix;
++    }
++
++    const auto is_text = [&](llama_token id) {
++        return id >= 0 && id < llama_vocab_n_tokens(vocab) && !llama_vocab_is_control(vocab, id) && !llama_vocab_is_eog(vocab, id) &&
++            !(llama_vocab_get_attr(vocab, id) & LLAMA_TOKEN_ATTR_USER_DEFINED);
++    };
++
++    // ends of the windows in the new prompt and how much the positions after them move
++    std::vector<std::pair<size_t, int64_t>> moves;
++
++    while (i < nc && j < nt) {
++        if (cached[i] == tokens[j]) {
++            i++;
++            j++;
++            continue;
++        }
++
++        // add a token to the shorter side until both spell the same bytes
++        size_t ie = i;
++        size_t je = j;
++        std::string sc;
++        std::string st;
++        bool ok = false;
++        while (true) {
++            if (sc.size() <= st.size()) {
++                if (ie == nc || ie - i == n_window_max || !is_text(cached[ie])) {
++                    break;
++                }
++                sc += common_token_to_piece(vocab, cached[ie++], false);
++            } else {
++                if (je == nt || je - j == n_window_max || !is_text(tokens[je])) {
++                    break;
++                }
++                st += common_token_to_piece(vocab, tokens[je++], false);
++            }
++            const size_t n = std::min(sc.size(), st.size());
++            if (sc.compare(0, n, st, 0, n) != 0) {
++                break;
++            }
++            if (ie > i && je > j && sc.size() == st.size()) {
++                ok = true;
++                break;
++            }
++        }
++        if (!ok) {
++            break;
++        }
++
++        i = ie;
++        j = je;
++        n_windows++;
++        moves.emplace_back(j, (int64_t) i - (int64_t) j);
++    }
++
++    if (n_windows == 0) {
++        return n_prefix;
++    }
++
++    // a message that starts inside a window cannot be placed: it would have to start with a control token
++    for (auto & span : spans.spans) {
++        const auto shift = [&](size_t pos) {
++            int64_t d = 0;
++            for (const auto & [end, delta] : moves) {
++                if (pos < end) {
++                    break;
++                }
++                d = delta;
++            }
++            return (size_t) ((int64_t) pos + d);
++        };
++        const size_t beg = shift(span.pos);
++        const size_t end = shift(span.pos + span.len);
++        span.pos = beg;
++        span.len = end - beg;
++    }
++
++    llama_tokens res;
++    res.reserve(i + nt - j);
++    res.insert(res.end(), cached.begin(), cached.begin() + i);
++    res.insert(res.end(), tokens.begin() + j, tokens.end());
++    tokens = std::move(res);
++
++    return i;
++}
++
+ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
+     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
+ 
+@@ -1881,6 +1992,143 @@ json format_response_rerank(
+ // other utils
+ //
+ 
++// modchip: expf over an array, the same float as the C library expf for every input. The library expf here (mingw-w64
++// on msvcrt) returns the correctly rounded value: it equals (float) exp((double) x) and (float) expl(x) for all 1.12e9 floats in
++// [-104, 0] (exhaustive check). This computes exp in double precision with AVX2 (2^k * a degree-13 polynomial on
++// |r| <= ln2/2, error a few ulp of double) and rounds once to float. A lane whose double result lies within 2^-46
++// (relative) of a float rounding midpoint, or whose input is outside [-104, 0] (NaN, +-inf, x > 0, tiny results),
++// takes the library expf. The whole function was compared with expf on every float in [-104, 0]: no difference.
++#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
++#include <immintrin.h>
++#define MC_EXPF_EXACT_AVX2 1
++__attribute__((target("avx2,fma")))
++static void mc_expf_exact_avx2(const float * x, float * y, size_t n) {
++    const __m256d log2e = _mm256_set1_pd(1.4426950408889634);
++    const __m256d ln2hi = _mm256_set1_pd(6.93147180369123816490e-01);
++    const __m256d ln2lo = _mm256_set1_pd(1.90821492927058770002e-10);
++    const double  c[14] = { 1.0, 1.0, 1.0/2, 1.0/6, 1.0/24, 1.0/120, 1.0/720, 1.0/5040, 1.0/40320, 1.0/362880,
++                            1.0/3628800, 1.0/39916800, 1.0/479001600, 1.0/6227020800.0 };
++    const __m128  lo    = _mm_set1_ps(-104.0f);
++    const __m128  hi    = _mm_set1_ps(0.0f);
++    const __m256d tol   = _mm256_set1_pd(0x1p-46);
++    const __m256d sign  = _mm256_set1_pd(-0.0);
++    size_t i = 0;
++    for (; i + 4 <= n; i += 4) {
++        const __m128  xf = _mm_loadu_ps(x + i);
++        const int     ok = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(xf, lo), _mm_cmple_ps(xf, hi)));
++        const __m256d xd = _mm256_cvtps_pd(xf);
++        const __m256d k  = _mm256_round_pd(_mm256_mul_pd(xd, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++        __m256d r = _mm256_fnmadd_pd(k, ln2hi, xd);
++        r = _mm256_fnmadd_pd(k, ln2lo, r);
++        __m256d p = _mm256_set1_pd(c[13]);
++        for (int j = 12; j >= 0; --j) {
++            p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(c[j]));
++        }
++        // 2^k with k in [-151, 0]: a normal double
++        const __m256i ki = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k));
++        const __m256d sc = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_add_epi64(ki, _mm256_set1_epi64x(1023)), 52));
++        const __m256d d  = _mm256_mul_pd(p, sc);
++        const __m128  f  = _mm256_cvtpd_ps(d);
++        // the float midpoints next to f: (f + next)/2 and (f + prev)/2 are exact in double
++        const __m128i fb = _mm_castps_si128(f);
++        const __m256d fd = _mm256_cvtps_pd(f);
++        const __m256d up = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_add_epi32(fb, _mm_set1_epi32(1))));
++        const __m256d dn = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_sub_epi32(fb, _mm_set1_epi32(1))));
++        const __m256d mu = _mm256_mul_pd(_mm256_add_pd(fd, up), _mm256_set1_pd(0.5));
++        const __m256d md = _mm256_mul_pd(_mm256_add_pd(fd, dn), _mm256_set1_pd(0.5));
++        const __m256d lim = _mm256_mul_pd(tol, _mm256_andnot_pd(sign, d));
++        const __m256d nu = _mm256_cmp_pd(_mm256_andnot_pd(sign, _mm256_sub_pd(d, mu)), lim, _CMP_LE_OQ);
++        const __m256d nd = _mm256_cmp_pd(_mm256_andnot_pd(sign, _mm256_sub_pd(d, md)), lim, _CMP_LE_OQ);
++        const int mid_hit = _mm256_movemask_pd(_mm256_or_pd(nu, nd));
++        // f == 0 (dn would wrap to -0 - 1 ulp): leave it to expf as well
++        const int zero = _mm_movemask_ps(_mm_cmpeq_ps(f, _mm_setzero_ps()));
++        _mm_storeu_ps(y + i, f);
++        int slow = (~ok | mid_hit | zero) & 0xF;
++        while (slow) {
++            const int j = __builtin_ctz((unsigned) slow);
++            slow &= slow - 1;
++            y[i + j] = expf(x[i + j]);
++        }
++    }
++    for (; i < n; ++i) {
++        y[i] = expf(x[i]);
++    }
++}
++static bool mc_expf_exact_available() {
++    static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
++    return ok;
++}
++#endif
++
++// modchip: a few long-lived threads that run the parts of one loop; run() returns when every part is done.
++// Used by get_token_probabilities: the parts only write their own elements, so the result does not depend on who runs
++// which part. The threads are never joined (they sleep on the condition variable at exit).
++struct mc_part_pool {
++    std::mutex              run_mtx; // one run() at a time
++    std::mutex              mtx;
++    std::condition_variable cv_work;
++    std::condition_variable cv_done;
++    const std::function<void(int)> * job = nullptr;
++    int      n_parts = 0;
++    int      next    = 0;
++    int      done    = 0;
++    uint64_t gen     = 0;
++
++    explicit mc_part_pool(int n_threads) {
++        for (int i = 0; i < n_threads; ++i) {
++            std::thread([this] { work(); }).detach();
++        }
++    }
++
++    // take parts until none is left; called with the lock held, returns with it held
++    void drain(std::unique_lock<std::mutex> & lk) {
++        while (next < n_parts) {
++            const int part = next++;
++            const auto * fn = job;
++            lk.unlock();
++            (*fn)(part);
++            lk.lock();
++            if (++done == n_parts) {
++                cv_done.notify_all();
++            }
++        }
++    }
++
++    void work() {
++        uint64_t seen = 0;
++        std::unique_lock<std::mutex> lk(mtx);
++        for (;;) {
++            cv_work.wait(lk, [&] { return gen != seen; });
++            seen = gen;
++            drain(lk);
++        }
++    }
++
++    void run(int parts, const std::function<void(int)> & fn) {
++        std::lock_guard<std::mutex>  run_lk(run_mtx);
++        std::unique_lock<std::mutex> lk(mtx);
++        job     = &fn;
++        n_parts = parts;
++        next    = 0;
++        done    = 0;
++        gen++;
++        cv_work.notify_all();
++        drain(lk);
++        cv_done.wait(lk, [&] { return done == n_parts; });
++        job = nullptr;
++    }
++};
++
++// MODCHIP_PROBS_THREADS: helper threads for the vocab-wide softmax of the token probabilities (default 7, 0 = serial)
++static mc_part_pool * mc_probs_pool() {
++    static mc_part_pool * pool = [] () -> mc_part_pool * {
++        const char * e = getenv("MODCHIP_PROBS_THREADS");
++        const int n = e ? atoi(e) : 7;
++        return n > 0 ? new mc_part_pool(n) : nullptr; // leaked on purpose, see mc_part_pool
++    }();
++    return pool;
++}
++
+ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top) {
+     std::vector<llama_token_data> cur;
+ 
+@@ -1920,7 +2168,73 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
+             max_l = std::max(max_l, t.logit);
+         }
+     }
++    // modchip: one expf per vocab entry (~8-16 ms for 248k entries with the msvcrt libm) on every generated token when
++    // probabilities are requested. The exponentials are independent: they come from mc_expf_exact_avx2 (the same float
++    // as expf for every input, MODCHIP_PROBS_FAST_EXP=0 keeps the library call) and the pool splits them (same values
++    // whoever computes them); the sum stays one sequential loop in the original order, and the division is elementwise.
++    // the identity was checked against the expf of mingw-w64 on msvcrt (this toolchain): default on only there,
++    // =2 forces it elsewhere (glibc and UCRT do not promise a correctly rounded expf), =0 turns it off
++    static const bool fast_exp = [] {
++        const char * e = getenv("MODCHIP_PROBS_FAST_EXP");
++        const int    v = e ? atoi(e) : -1;
++#if defined(__MINGW32__) && !defined(_UCRT)
++        return v != 0;
++#else
++        return v == 2;
++#endif
++    }();
++    auto exp_range = [&](size_t i0, size_t i1) {
++        float xs[512];
++        float ys[512];
++        for (size_t b = i0; b < i1; b += 512) {
++            const size_t m = std::min<size_t>(512, i1 - b);
++            for (size_t j = 0; j < m; ++j) {
++                xs[j] = cur[b + j].logit - max_l;
++            }
++#if defined(MC_EXPF_EXACT_AVX2)
++            if (fast_exp && mc_expf_exact_available()) {
++                mc_expf_exact_avx2(xs, ys, m);
++            } else
++#endif
++            {
++                for (size_t j = 0; j < m; ++j) {
++                    ys[j] = expf(xs[j]);
++                }
++            }
++            for (size_t j = 0; j < m; ++j) {
++                cur[b + j].p = ys[j];
++            }
++        }
++    };
+     float cum_sum = 0.0f;
++    mc_part_pool * pool = cur.size() >= 16384 ? mc_probs_pool() : nullptr;
++    if (pool || fast_exp) {
++        const int    n_parts = pool ? 32 : 1;
++        const size_t chunk   = (cur.size() + n_parts - 1) / n_parts;
++        auto exp_part = [&](int part) {
++            exp_range(part * chunk, std::min(cur.size(), part * chunk + chunk));
++        };
++        auto div_part = [&](int part) {
++            const size_t i1 = std::min(cur.size(), part * chunk + chunk);
++            for (size_t i = part * chunk; i < i1; ++i) {
++                cur[i].p /= cum_sum;
++            }
++        };
++        if (pool) {
++            pool->run(n_parts, exp_part);
++        } else {
++            exp_part(0);
++        }
++        for (const auto & t : cur) {
++            cum_sum += t.p;
++        }
++        if (pool) {
++            pool->run(n_parts, div_part);
++        } else {
++            div_part(0);
++        }
++        return cur;
++    }
+     for (auto & t : cur) {
+         float p = expf(t.logit - max_l);
+         t.p = p;
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 3fc319a7dcb0c1818a822e5d8bc5bfca8507e2b6..0c9de9a185b09145c165489f9232f0d1913e836c 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -281,6 +281,19 @@ public:
+ };
+ 
+ 
++// modchip: the same text can have two token sequences. A model that samples writes some words with other tokens than the
++// tokenizer gives for the finished text; when the client sends that text back, the first such word ends the common prefix,
++// and a recurrent or hybrid model, whose state cannot be cut, reads the whole message again. This puts the cached tokens in
++// place of the new ones wherever both spell the same bytes, from the first difference on. Control tokens must be equal.
++// The text of the prompt does not change. Returns the length of the common prefix afterwards; tokens and spans (positions)
++// are changed only if it is longer than before. n_windows: places where the tokens differed.
++size_t server_align_tokens_to_cache(
++        const struct llama_vocab * vocab,
++        const llama_tokens       & cached,
++        llama_tokens             & tokens,
++        common_chat_msg_spans    & spans,
++        size_t                   & n_windows);
++
+ //
+ // tokenizer and input processing utils
+ //
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dd17355d53d53e46b642d76d785a3412e4c285ae..4395e8340b6ec6d63e262e1d027b2b0c95878d7c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1825,6 +1825,19 @@ private:
+                             params_base.slot_save_path.c_str(), harp_fingerprint_hash, harp_shm_max_bytes / (1024 * 1024));
+                 }
+             }
++
++            if (!params_base.cache_disk_path.empty()) {
++                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
++
++                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
++
++                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
++                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
++                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
++                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
++                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
++                prompt_cache->disk->lora       = params_base.lora_adapters;
++            }
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+ 
+@@ -3521,6 +3534,63 @@ private:
+         return n_read;
+     }
+ 
++    // modchip: see server_align_tokens_to_cache. MODCHIP_PROMPT_TEXT_ALIGN=0 turns it off.
++    void align_task_to_cache(server_task & task) const {
++        static const bool enabled = [] {
++            const char * e = getenv("MODCHIP_PROMPT_TEXT_ALIGN");
++            return !(e && e[0] != '\0' && atoi(e) == 0);
++        }();
++        if (!enabled || task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_parent() || task.is_child() ||
++                task.tokens.empty() || task.tokens.has_mtmd) {
++            return;
++        }
++
++        // the idle slot or the saved prompt (--cache-ram) that shares the most text with the prompt
++        const server_prompt * best = nullptr;
++        size_t n_best    = 0;
++        size_t n_before  = 0;
++        size_t n_windows = 0;
++        llama_tokens          tokens_best;
++        common_chat_msg_spans spans_best;
++        const auto consider = [&](const server_prompt & prompt) {
++            if (prompt.tokens.empty() || prompt.tokens.has_mtmd) {
++                return;
++            }
++            const size_t n_lcp = prompt.tokens.get_common_prefix(task.tokens);
++            llama_tokens          tokens = task.tokens.get_tokens();
++            common_chat_msg_spans spans  = task.params.message_spans;
++            size_t nw = 0;
++            const size_t n = server_align_tokens_to_cache(vocab, prompt.tokens.get_tokens(), tokens, spans, nw);
++            if (best == nullptr || n > n_best) {
++                best        = &prompt;
++                n_best      = n;
++                n_before    = n_lcp;
++                n_windows   = nw;
++                tokens_best = std::move(tokens);
++                spans_best  = std::move(spans);
++            }
++        };
++        for (const auto & slot : slots) {
++            if (!slot.is_processing()) {
++                consider(slot.prompt);
++            }
++        }
++        if (prompt_cache) {
++            for (const auto & state : prompt_cache->states) {
++                consider(state.prompt);
++            }
++        }
++        if (best == nullptr || n_windows == 0 || n_best <= n_before) {
++            return;
++        }
++
++        SRV_INF("same text with other tokens in %zu places: common prefix %zu -> %zu of %zu cached, prompt %zu -> %zu tokens, id_task = %d\n",
++                n_windows, n_before, n_best, best->tokens.size(), task.tokens.size(), tokens_best.size(), task.id);
++
++        task.tokens               = server_tokens(tokens_best, false);
++        task.params.message_spans = std::move(spans_best);
++    }
++
+     // returns false to decline the task, it is offered again after the decode is done
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe
+@@ -3554,6 +3624,8 @@ private:
+ 
+                     const int id_task = task.id;
+ 
++                    align_task_to_cache(task);
++
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+@@ -5601,7 +5673,14 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                // modchip: the saved sampler is only restored on the checkpoint path; cloning it copies the whole
++                // candidate buffer (n_vocab entries, 3 MB here) on every verification step
++                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5628,11 +5707,6 @@ private:
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {

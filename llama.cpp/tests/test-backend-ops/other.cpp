@@ -651,7 +651,8 @@ struct test_set_rows : public test_case {
     }
 
     double max_nmse_err() override {
-        if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
+        if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_FRACTAL_64 || type_dst == GGML_TYPE_VQ3_64 ||
+            type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
             type_dst == GGML_TYPE_IQ4_NL ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
@@ -659,7 +660,7 @@ struct test_set_rows : public test_case {
             // roughly (2.0 / 2^bits)^2, divided by the mean square value of the reference,
             // which is roughly 0.25 times the number of elements.
             double err_estimate = 1.0f/8.0f;
-            if (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0) {
+            if (type_src == GGML_TYPE_F16 && (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_FRACTAL_64 || type_dst == GGML_TYPE_VQ3_64)) {
                 err_estimate *= 4.0f;
             }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {

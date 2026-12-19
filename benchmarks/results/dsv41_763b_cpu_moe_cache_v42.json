@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "model_label": "DeepSeek-V4.1-Flash-1214 (763.2B, 213.45 GiB on disk, 40L, 384 experts / 6 active, V=129280, D=5120)",
+  "model_path": "DeepSeek-V4.1-Flash-1214-00001-of-00009.gguf",
+  "engine": "llama-modchip v4.2.0 (llama.cpp @ 0e66caddc / b13449)",
+  "hardware": "Single-tenant pure CPU, AMD Ryzen 9 9955HX (16c/32t Zen 5, 2x32 MiB CCD L3, AVX-512BW/VNNI, 74 GiB RAM host limit, NVMe PCIe Gen4, 0 GPU, 0 B Swap)",
+  "configs": {
+    "baseline_plain_n1_56gib": {
+      "cache_mib": 56000,
+      "policy": "classlru",
+      "boot_s": 1.5,
+      "vmhwm_gib": 72.96,
+      "swap_bytes": 0,
+      "hit_rate_pct": 92.90,
+      "cold_t1_tg_tok_per_s": 2.45,
+      "warm_t3_tg_tok_per_s": 5.60,
+      "prefill_626_tok_per_s": 10.08,
+      "peak_3s_tg_tok_per_s": 5.76
+    },
+    "v42_routecrack2_sf1bit_56gib": {
+      "cache_mib": 56000,
+      "policy": "classlru",
+      "extra_drafter_ram_mib": 0,
+      "boot_s": 2.52,
+      "vmhwm_3turn_gib": 60.32,
+      "vmhwm_653p_gib": 61.57,
+      "swap_bytes": 0,
+      "hit_rate_3turn_pct": 94.30,
+      "hit_rate_5turn_pct": 95.51,
+      "nvme_read_3turn_gib": 69.04,
+      "cold_t1_tg_tok_per_s": 3.53,
+      "warm_t3_tg_tok_per_s": 5.87,
+      "warm_t4_tg_tok_per_s": 5.67,
+      "prefill_653_tok_per_s": 10.18,
+      "peak_3s_tg_tok_per_s": 6.88
+    },
+    "v42_dspark_sf1bit_target_46gib": {
+      "cache_mib": 46000,
+      "policy": "classlru",
+      "draft_model": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "boot_s": 8.5,
+      "vmhwm_3turn_gib": 59.08,
+      "vmhwm_653p_gib": 58.98,
+      "swap_bytes": 0,
+      "hit_rate_3turn_pct": 92.51,
+      "nvme_read_3turn_gib": 94.67,
+      "cold_t1_tg_tok_per_s": 2.81,
+      "warm_t3_tg_tok_per_s": 6.44,
+      "warm_t4_tg_tok_per_s": 6.17,
+      "prefill_653_tok_per_s": 10.00,
+      "peak_3s_tg_tok_per_s": 8.16,
+      "dspark_t4_accept_pct": 54.0,
+      "exact_q6k_sha256_parity": "3/3 bit-identical"
+    }
+  }
+}

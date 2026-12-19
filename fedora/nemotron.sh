@@ -2,7 +2,7 @@
 # nemotron.sh — Nemotron 3.5 Lightning 30B-A3B with the llama.cpp web chat on Fedora.
 #
 # Target: GEEKOM A8, AMD Ryzen 7 8745HS (8 Zen 4 cores with AVX-512, Radeon 780M iGPU), 64 GB DDR5.
-# Builds the in-repo llama.cpp/ tree (llama.cpp b13500 @ f35cbca + llama-modchip v4.1.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
+# Builds the in-repo llama.cpp/ tree (llama.cpp b13500 @ f35cbca + llama-modchip v4.2.0) (Qwen4-35B-A3B + SealKV + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2 + zero-collision
 # types 44/45) and runs NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0 (or MaxQ-16GB / VQ3-64) with SPEC=routecrack2.
 #
 # Usage:

@@ -221,6 +221,8 @@ struct llama_context {
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
+    llama_moe_cache_stats moe_cache_stats() const;
+
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
@@ -367,6 +369,15 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    struct active_ctx_ref {
+        const llama_model * model = nullptr;
+        bool active = false;
+        active_ctx_ref() = default;
+        active_ctx_ref(const active_ctx_ref &) = delete;
+        active_ctx_ref & operator=(const active_ctx_ref &) = delete;
+        void acquire(const llama_model & m, llama_context_type ctx_type, llama_context * ctx_other);
+        ~active_ctx_ref();
+    } active_ctx_guard;
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

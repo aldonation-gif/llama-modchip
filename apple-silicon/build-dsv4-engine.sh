@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# build-dsv4-engine.sh — Build unified llama-modchip v4.1.0 engine on Apple Silicon (Qwen4-35B-A3B + SealKV + Metal + ARM64 NEON SDOT + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2).
+# build-dsv4-engine.sh - Build unified llama-modchip v4.2.0 engine on Apple Silicon (0-GPU CPU-RAM MoE Cache + Qwen4-35B-A3B + SealKV + Metal + ARM64 NEON SDOT + RouteCrack 2.0 + Quantized Split-KV + HARP-Cache v2).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, Nemotron-3.5-30B, and Inkling-2-Mini with a single source tree.
 #
 # Environment:
-#   LLAMA_SRC  llama.cpp source tree (default: the in-repo llama.cpp/, llama.cpp b13500 + llama-modchip v4.1.0)
+#   LLAMA_SRC  llama.cpp source tree (default: the in-repo llama.cpp/, llama.cpp b13500 + llama-modchip v4.2.0)
 #   DEST       build root (default: workspace/llama.cpp-v3; binaries in DEST/build/bin)
 #   JOBS       build parallelism (default: number of CPUs)
 #   BUILD      0 = configure only

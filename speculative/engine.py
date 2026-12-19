@@ -68,13 +68,18 @@ class Engine:
         self.model_path = model_path
         print(f"[RouteCrack] Loading model: {model_path}")
 
+        # trust_remote_code stays False: loading a model must never execute
+        # code shipped in the model repo. The prototype targets standard
+        # architectures (tested on Qwen2.5-7B-Instruct); a future model that
+        # genuinely needs custom code must be reviewed and opted in
+        # explicitly here, not loaded implicitly.
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path, cache_dir=cache_dir, trust_remote_code=True)
+            model_path, cache_dir=cache_dir, trust_remote_code=False)
 
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path, cache_dir=cache_dir,
             dtype=torch.bfloat16, device_map="auto",
-            trust_remote_code=True,
+            trust_remote_code=False,
             attn_implementation="flash_attention_2"
         )
         self.model.eval()

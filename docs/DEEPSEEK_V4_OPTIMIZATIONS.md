@@ -29,13 +29,13 @@ Evaluated head-to-head on 16 Zen 5 cores (`0 GPU`, `T = 0`, `192` tok/wl, unprun
 
 ### B. Operator-by-Operator Single-Token Decode Evolution (`N=1`, `4,551` Graph Nodes)
 
-Measured via `LLAMA_PROFILE_OPS` inside `ggml_graph_compute_thread` ([`llama.cpp/`](../llama.cpp/)) on an **AMD Ryzen 9 9955HX (`16C/32T Zen 5`, `0 GPUs`)**:
+Measured via `LLAMA_PROFILE_OPS` inside `ggml_graph_compute_thread` ([`patches/llama-modchip-v4.2.0.patch`](../patches/llama-modchip-v4.2.0.patch)) on an **AMD Ryzen 9 9955HX (`16C/32T Zen 5`, `0 GPUs`)**:
 
 | Operator / Subsystem (`43` Layers) | Tensor Types | Calls / Tok | `v2.3.0` Initial (`169.3 ms`) | Pre-Micro-Opt (`121.9 ms`) | **`v3.1.1` Unpruned `Top-6` (`110.3 ms`)** | **`v3.1.1` `Top-4 L2` (`98.8 ms`)** | What Was Optimized |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **1. MLA & Shared Expert `MUL_MAT`** (`wq_b`, `wo_a`, `wo_b`, `wkv`, `shexp`) | `Q4_K`/`Q6_K`/`FRACTAL_64` | `512` | `78.40 ms` | `62.20 ms` | **`61.81 ms`** | **`61.81 ms`** | AVX-512 `vprorvq` / `vpermi2b`, 3D L1D tiling (`wo_a`), 8-slot `Q8_0` cache, barrier elision (`nr0 < 4096`) |
-| **2. Routed MoE `MUL_MAT_ID`** (`up_exps`, `gate_exps`, `down_exps` — Bulk) | `iq1_s` (`SwiGLU-H2`) | `87` | `25.10 ms` | `22.79 ms` | **`22.27 ms`** | **`15.17 ms`** *(`-33.4%`)* | 8-slot `Q8_K` cache, `MUL_MAT_ID` row-group reuse, `ones256` AVX2 hoist, $L_2$-quadrature tail pruning |
-| **3. Routed MoE `MUL_MAT_ID`** (Anchor Layers `{0,1,26,28,41,42}`) | `iq2_xxs` | `18` | `4.50 ms` | `4.04 ms` | **`4.01 ms`** | **`2.75 ms`** *(`-31.9%`)* | `MUL_MAT_ID` row-group reuse + $L_2$-quadrature tail pruning |
+| **2. Routed MoE `MUL_MAT_ID`** (`up_exps`, `gate_exps`, `down_exps` — Bulk) | `iq1_s` | `87` | `25.10 ms` | `22.79 ms` | **`22.27 ms`** | **`15.17 ms`** *(`-33.4%`)* | 8-slot `Q8_K` cache, `MUL_MAT_ID` row-group reuse, `ones256` AVX2 hoist, $L_2$-quadrature tail pruning |
+| **3. Routed MoE `MUL_MAT_ID`** (Boundary Anchor Layers) | `iq2_xxs` | `18` | `4.50 ms` | `4.04 ms` | **`4.01 ms`** | **`2.75 ms`** *(`-31.9%`)* | `MUL_MAT_ID` row-group reuse + $L_2$-quadrature tail pruning |
 | **4. Routed MoE `MUL_MAT_ID`** (Mid-Sensitivity Layers) | `iq1_m` | `24` | `2.10 ms` | `1.81 ms` | **`1.80 ms`** | **`1.16 ms`** *(`-35.9%`)* | `MUL_MAT_ID` row-group reuse + $L_2$-quadrature tail pruning |
 | **5. Output Head (`lm_head`) + Router Gates** | `q4_K` / `q6_K` / `f32` | `298` | `11.20 ms` | `9.29 ms` | **`9.05 ms`** | **`9.05 ms`** | `_MM_HINT_NTA` non-temporal prefetch in `q4_K` & `q6_K` |
 | **6. Fast Walsh-Hadamard (`HADAMARD`), `RMS_NORM`, `HC_PRE/POST`, `FLASH_ATTN`** | `f32` / `f16` | `1,810` | `19.60 ms` | `10.12 ms` | **`9.85 ms`** | **`8.90 ms`** | 9-stage in-register AVX2 FWHT (`ops.cpp`), AVX2 `HC_PRE/POST`, fused `RMS_NORM+MUL`, MLA 8-step lookahead |
@@ -147,7 +147,7 @@ For historical comparison only, `v2.5.x` shipped earlier 3-shard checkpoints usi
 # Install & SHA-256 verify the recommended v4.1.0 100%-standard-ggml DeepSeek-V4-Flash MaxQ-v4 checkpoint (57.99 GiB):
 ./install.sh --preset dsv4-maxq --yes
 
-# Or build the unified llama-modchip v4.1.0 engine from source (in-repo llama.cpp/ tree, llama.cpp b13500 + llama-modchip):
+# Or build the unified llama-modchip v4.2.0 engine from source (in-repo llama.cpp/ tree, llama.cpp b13500 + llama-modchip):
 BUILD_TESTS=1 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```
 

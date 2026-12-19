@@ -9,8 +9,8 @@
     [string]$SrcRoot = ""
 )
 
-# Builds the llama-modchip v4.1.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA) from the in-repo llama.cpp\ tree
-# (llama.cpp b13500 @ f35cbcac1 + llama-modchip v4.1.0 + CPU decode/prefill optimizations).
+# Builds the llama-modchip v4.2.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA) from the in-repo llama.cpp\ tree
+# (llama.cpp b13500 @ f35cbcac1 + llama-modchip v4.2.0 + CPU decode/prefill optimizations).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
 #   - GGML_TYPE_Q2_0       = 42 (upstream 18 B/64 untouched)
 #   - GGML_TYPE_F8_E4M3    = 43 (upstream untouched)
@@ -33,7 +33,7 @@ $BuildDir   = if ($Cuda) { Join-Path $SrcRoot "build-cuda" } else { Join-Path $S
 function Fail([string]$Msg) { Write-Host "[!] $Msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  llama-modchip v4.1.0 Unified Windows Engine Build (Qwen4 + Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
+Write-Host "  llama-modchip v4.2.0 Unified Windows Engine Build (Qwen4 + Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
 Write-Host ("  Target : {0} | Backend: {1}" -f $Target, $(if ($Cuda) { "CUDA sm_$Arch + CPU (MSVC)" } else { "CPU Native SIMD (MinGW-w64)" })) -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 

@@ -358,6 +358,11 @@ static void test(void) {
         assert(lm_params.moe_cache_fit_keep.threads_batch && lm_params.moe_cache_fit_keep.load_mode && lm_params.moe_cache_fit_keep.cpu_share);
         assert(lm_params.moe_cache_fit_keep.n_batch);
         assert(!lm_params.moe_cache_fit_keep.threads && !lm_params.moe_cache_fit_keep.n_ubatch);
+
+        common_params cpu_cache_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-cpu-mib", "4096"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), cpu_cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(cpu_cache_params.moe_cache_cpu_size == 4096ull * 1024 * 1024);
     }
 
     // multi-value args (CSV)

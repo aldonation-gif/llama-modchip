@@ -281,7 +281,7 @@ def build_corpus(
     print(f"  Tokenizer: {tokenizer_name}")
     print(f"  Prompts: {n_prompts}")
 
-    tok = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=False)
     if backend == "sglang":
         def gen_fn(p):
             return generate_via_sglang(model, p, max_tokens, sglang_port)

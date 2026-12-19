@@ -78,6 +78,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     if (cparams->ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_model_n_layer_nextn(model) == 0) {
         const size_t nd = llama_model_n_devices(model);
+        devs.clear();
+        for (size_t i = 0; i < nd; i++) {
+            devs.push_back(llama_model_get_device(model, i));
+        }
         llama_model_free(model);
         return std::vector<llama_device_memory_data>(nd + 1);
     }

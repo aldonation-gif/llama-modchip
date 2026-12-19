@@ -28,7 +28,7 @@
     },
     "candidate_model": {
       "label": "NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64",
-      "server_model_id": "/opt/models/deepseek-v4/lcc/NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf",
+      "server_model_id": "NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf",
       "model_file": "NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf",
       "model_sha256": "456d5561acf609850c816fa15de7dbff93bd92430f64aadd85682dacc6f02fa4",
       "num_probes": 32,
@@ -248,8 +248,8 @@
         "probe": "Compiler_SSA_Phi",
         "kld_nats": 0.0,
         "matched_prefix_steps": 4,
-        "ref_top1": "\ufffd",
-        "cand_top1": "\ufffd",
+        "ref_top1": "�",
+        "cand_top1": "�",
         "top1_match": true,
         "top5_match": true
       },

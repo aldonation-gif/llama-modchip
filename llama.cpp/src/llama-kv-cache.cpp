@@ -238,6 +238,7 @@ llama_kv_cache::llama_kv_cache(
         const bool use_sealkv_layer =
             sealkv_cfg.mode != MODCHIP_SEALKV_OFF &&
             ggml_backend_buft_is_host(buft) && !v_trans && has_v && !is_indexer && !other &&
+            model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
             !(n_swa > 0 && kv_size <= 512) &&
             modchip_sealkv_detail::is_valid_dim((int) hparams.n_embd_head_k(il)) &&
             modchip_sealkv_detail::is_valid_dim((int) hparams.n_embd_head_v(il));

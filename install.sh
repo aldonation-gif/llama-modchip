@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# install.sh — Interactive Zero-to-Running Installer for llama-modchip (v4.1.0)
+# install.sh - Interactive Zero-to-Running Installer for llama-modchip (v4.2.0)
 # ==============================================================================
 # Usage:
-#   One-liner (from scratch):
-#     curl -sL https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/install.sh | bash
+#   One-liner (from scratch; MODCHIP_BOOTSTRAP_REF / MODCHIP_BOOTSTRAP_COMMIT pin the checkout, see below):
+#     curl -fsSL https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/install.sh | bash
+#   Safer variant: download first, inspect, then run (optional 40-hex commit pin):
+#     curl -fsSLO https://raw.githubusercontent.com/aldonation-gif/llama-modchip/main/install.sh
+#     less install.sh && MODCHIP_BOOTSTRAP_COMMIT=<40-hex commit> bash install.sh
 #   (MODCHIP_REPO=<owner>/<repo> picks the GitHub repository to bootstrap; it must contain the llama.cpp/ tree)
 #
 #   From cloned repo:
@@ -20,8 +23,8 @@
 #                            Vision-SVG: unlimited-svg | unlimited-svg-4bit | unlimited-svg-q8 (baidu/Unlimited-SVG · 2.99 GiB incl. mmproj · MIT)
 #   --model <path>         Use an existing local GGUF file instead of downloading
 #   --skip-model           Install engine & scripts without downloading GGUF weights
-#   --prebuilt             Download the CPU-matched Linux x86_64 v4.1.0 release binary (-avx512 / -avx2; built from
-#                          the upstream v4.1.0 patch, without the in-repo llama.cpp/ tree and its CPU optimizations)
+#   --prebuilt             Download the CPU-matched Linux x86_64 v4.2.0 release binary (-avx512 / -avx2; built from
+#                          the upstream v4.2.0 patch, without the in-repo llama.cpp/ tree and its CPU optimizations)
 #   --source               Compile the in-repo llama.cpp/ engine locally (cmake/g++; default)
 #   --yes, -y              Non-interactive mode: accept hardware-matched aligned defaults
 #   --accept-abliterated   Confirm opt-in consent when selecting an abliterated preset in --yes mode
@@ -31,21 +34,121 @@
 # ==============================================================================
 set -euo pipefail
 
-# If piped via `curl ... | bash`, bootstrap the repository first and re-exec
+# If piped via `curl ... | bash`, bootstrap the repository first and re-exec.
+# MODCHIP_REPO=<owner>/<repo> picks the GitHub repository (it must contain the llama.cpp/ tree). The checkout is pinned:
+# MODCHIP_BOOTSTRAP_COMMIT (40-hex commit) wins, else MODCHIP_BOOTSTRAP_REF, a release tag (vX.Y.Z, verified) or a
+# branch (default: main, the branch of this fork). An existing `./llama-modchip` checkout is reused ONLY if it is a
+# clean git checkout at the pinned tag/commit/branch tip (never executes tampered trees).
 MODCHIP_REPO="${MODCHIP_REPO:-aldonation-gif/llama-modchip}"
+MODCHIP_BOOTSTRAP_REF="${MODCHIP_BOOTSTRAP_REF:-main}"
+MODCHIP_BOOTSTRAP_COMMIT="${MODCHIP_BOOTSTRAP_COMMIT:-}"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 if [[ -z "$SCRIPT_SOURCE" ]] || [[ ! -f "$(dirname "$SCRIPT_SOURCE")/llama.cpp/CMakeLists.txt" ]]; then
-    echo "=============================================================================="
-    echo " [*] Bootstrapping llama-modchip v4.1.0 repository..."
-    echo "=============================================================================="
-    if [[ ! -d "./llama-modchip" ]]; then
-        if command -v git >/dev/null 2>&1; then
-            git clone "https://github.com/${MODCHIP_REPO}.git" ./llama-modchip
-        else
-            mkdir -p ./llama-modchip
-            curl -fsSL "https://github.com/${MODCHIP_REPO}/archive/refs/heads/main.tar.gz" \
-                | tar -xz --strip-components=1 -C ./llama-modchip
+    if [[ ! "$MODCHIP_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo " [!] Invalid MODCHIP_REPO (expected <owner>/<repo>): ${MODCHIP_REPO}" >&2
+        exit 1
+    fi
+    BOOTSTRAP_IS_TAG=0
+    if [[ -n "$MODCHIP_BOOTSTRAP_COMMIT" ]]; then
+        if [[ ! "$MODCHIP_BOOTSTRAP_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo " [!] Invalid MODCHIP_BOOTSTRAP_COMMIT (expected 40 lowercase hex chars): ${MODCHIP_BOOTSTRAP_COMMIT}" >&2
+            exit 1
         fi
+        BOOTSTRAP_LABEL="commit ${MODCHIP_BOOTSTRAP_COMMIT}"
+        BOOTSTRAP_ARCHIVE_URL="https://github.com/${MODCHIP_REPO}/archive/${MODCHIP_BOOTSTRAP_COMMIT}.tar.gz"
+    elif [[ "$MODCHIP_BOOTSTRAP_REF" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?([.-][A-Za-z0-9]+)?$ ]]; then
+        BOOTSTRAP_IS_TAG=1
+        BOOTSTRAP_LABEL="tag ${MODCHIP_BOOTSTRAP_REF}"
+        BOOTSTRAP_ARCHIVE_URL="https://github.com/${MODCHIP_REPO}/archive/refs/tags/${MODCHIP_BOOTSTRAP_REF}.tar.gz"
+    elif [[ "$MODCHIP_BOOTSTRAP_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$MODCHIP_BOOTSTRAP_REF" != *..* ]]; then
+        BOOTSTRAP_LABEL="branch ${MODCHIP_BOOTSTRAP_REF}"
+        BOOTSTRAP_ARCHIVE_URL="https://github.com/${MODCHIP_REPO}/archive/refs/heads/${MODCHIP_BOOTSTRAP_REF}.tar.gz"
+    else
+        echo " [!] Invalid MODCHIP_BOOTSTRAP_REF (expected a release tag vX.Y.Z or a branch name): ${MODCHIP_BOOTSTRAP_REF}" >&2
+        exit 1
+    fi
+    echo "=============================================================================="
+    echo " [*] Bootstrapping llama-modchip v4.2.0 repository ${MODCHIP_REPO} (pinned ${BOOTSTRAP_LABEL})..."
+    echo "=============================================================================="
+    if [[ -e "./llama-modchip" ]]; then
+        if [[ ! -d "./llama-modchip/.git" ]] || ! command -v git >/dev/null 2>&1; then
+            echo " [!] ./llama-modchip already exists and is not a verifiable git checkout." >&2
+            echo "     Refusing to execute it. Move or remove ./llama-modchip and retry." >&2
+            exit 1
+        fi
+        EXISTING_HEAD="$(git -C ./llama-modchip rev-parse --verify HEAD 2>/dev/null || true)"
+        if [[ -n "$MODCHIP_BOOTSTRAP_COMMIT" ]]; then
+            EXPECTED_HEAD="$MODCHIP_BOOTSTRAP_COMMIT"
+        elif [[ "$BOOTSTRAP_IS_TAG" == "1" ]]; then
+            EXPECTED_HEAD="$(git -C ./llama-modchip rev-parse --verify "refs/tags/${MODCHIP_BOOTSTRAP_REF}^{commit}" 2>/dev/null || true)"
+        else
+            EXPECTED_HEAD="$(git -C ./llama-modchip rev-parse --verify "refs/remotes/origin/${MODCHIP_BOOTSTRAP_REF}^{commit}" 2>/dev/null || \
+                             git -C ./llama-modchip rev-parse --verify "refs/heads/${MODCHIP_BOOTSTRAP_REF}^{commit}" 2>/dev/null || true)"
+        fi
+        if [[ -z "$EXISTING_HEAD" || -z "$EXPECTED_HEAD" || "$EXISTING_HEAD" != "$EXPECTED_HEAD" ]]; then
+            echo " [!] ./llama-modchip already exists but is not at the pinned ${BOOTSTRAP_LABEL}" >&2
+            echo "     expected: ${EXPECTED_HEAD:-<${BOOTSTRAP_LABEL} not found>}" >&2
+            echo "     found:    ${EXISTING_HEAD:-<unreadable HEAD>}" >&2
+            echo "     Refusing to execute it. Move it aside, or check out the pinned" >&2
+            echo "     revision yourself and run ./llama-modchip/install.sh directly." >&2
+            exit 1
+        fi
+        if [[ -n "$(git -C ./llama-modchip status --porcelain --untracked-files=normal 2>/dev/null)" ]]; then
+            echo " [!] ./llama-modchip has local modifications or untracked files (dirty working tree)." >&2
+            echo "     Refusing to execute a modified checkout. Clean/move ./llama-modchip or run ./llama-modchip/install.sh directly." >&2
+            exit 1
+        fi
+    elif command -v git >/dev/null 2>&1; then
+        TMP_CLONE_DIR="$(mktemp -d "${PWD}/.llama-modchip-clone.XXXXXX")"
+        trap 'rm -rf "${TMP_CLONE_DIR:-}"' EXIT
+        if [[ -n "$MODCHIP_BOOTSTRAP_COMMIT" ]]; then
+            git init -q "$TMP_CLONE_DIR"
+            git -C "$TMP_CLONE_DIR" remote add origin "https://github.com/${MODCHIP_REPO}.git"
+            git -C "$TMP_CLONE_DIR" fetch --depth 1 origin "$MODCHIP_BOOTSTRAP_COMMIT"
+            git -C "$TMP_CLONE_DIR" checkout --detach FETCH_HEAD
+            CLONED_HEAD="$(git -C "$TMP_CLONE_DIR" rev-parse --verify HEAD)"
+            if [[ "$CLONED_HEAD" != "$MODCHIP_BOOTSTRAP_COMMIT" ]]; then
+                echo " [!] Cloned HEAD ${CLONED_HEAD} != pinned ${MODCHIP_BOOTSTRAP_COMMIT}; aborting." >&2
+                exit 1
+            fi
+        else
+            git clone --branch "$MODCHIP_BOOTSTRAP_REF" --depth 1 --config advice.detachedHead=false \
+                "https://github.com/${MODCHIP_REPO}.git" "$TMP_CLONE_DIR"
+            if [[ "$BOOTSTRAP_IS_TAG" == "1" ]]; then
+                CLONED_HEAD="$(git -C "$TMP_CLONE_DIR" rev-parse --verify HEAD)"
+                TAG_HEAD="$(git -C "$TMP_CLONE_DIR" rev-parse --verify "refs/tags/${MODCHIP_BOOTSTRAP_REF}^{commit}" 2>/dev/null || true)"
+                if [[ -z "$TAG_HEAD" || "$CLONED_HEAD" != "$TAG_HEAD" ]]; then
+                    echo " [!] Cloned HEAD ${CLONED_HEAD} != pinned tag ${MODCHIP_BOOTSTRAP_REF} (${TAG_HEAD:-missing}); aborting." >&2
+                    exit 1
+                fi
+            fi
+        fi
+        if [[ ! -f "${TMP_CLONE_DIR}/install.sh" || ! -f "${TMP_CLONE_DIR}/llama.cpp/CMakeLists.txt" ]]; then
+            echo " [!] Bootstrapped repository is missing install.sh or the llama.cpp/ tree; aborting." >&2
+            exit 1
+        fi
+        mv "$TMP_CLONE_DIR" ./llama-modchip
+        trap - EXIT
+    else
+        if [[ "${MODCHIP_ALLOW_UNVERIFIED_TAR:-0}" != "1" ]]; then
+            echo " [!] 'git' is required to verify the pinned ${BOOTSTRAP_LABEL}." >&2
+            echo "     Install git and retry, or set MODCHIP_ALLOW_UNVERIFIED_TAR=1 to allow unverified tarball download." >&2
+            exit 1
+        fi
+        # Explicit opt-in fallback (MODCHIP_ALLOW_UNVERIFIED_TAR=1): download into a
+        # temporary directory and move atomically so a failed transfer never leaves
+        # an empty ./llama-modchip blocking retries. GitHub does not guarantee a
+        # stable SHA-256 for generated tarballs, so prefer git whenever possible.
+        TMP_EXTRACT_DIR="$(mktemp -d "${PWD}/.llama-modchip-extract.XXXXXX")"
+        trap 'rm -rf "${TMP_EXTRACT_DIR:-}"' EXIT
+        curl -fsSL "$BOOTSTRAP_ARCHIVE_URL" \
+            | tar -xz --strip-components=1 -C "$TMP_EXTRACT_DIR"
+        if [[ ! -f "${TMP_EXTRACT_DIR}/install.sh" || ! -f "${TMP_EXTRACT_DIR}/llama.cpp/CMakeLists.txt" ]]; then
+            echo " [!] Downloaded archive is missing install.sh or the llama.cpp/ tree; aborting." >&2
+            exit 1
+        fi
+        mv "$TMP_EXTRACT_DIR" ./llama-modchip
+        trap - EXIT
     fi
     cd ./llama-modchip
     exec bash ./install.sh "$@"
@@ -159,7 +262,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,28p' "$0"
+            sed -n '2,32p' "$0"
             exit 0
             ;;
         *)
@@ -322,13 +425,13 @@ if [[ "$MODEL_EXPLICIT" == "0" && -z "$MODEL_PRESET" ]]; then
     if [[ "$SKIP_MODEL" == "0" && "$IS_INTERACTIVE" == "1" ]]; then
         echo ""
         echo "------------------------------------------------------------------------------"
-        echo " MAXQ v4.1.0 3-TIER MODEL MATRIX (Detected RAM: ~${TOTAL_RAM_GB} GiB | Physical Cores: ${PHYS_CORES})"
+        echo " MAXQ v4.2.0 3-TIER MODEL MATRIX (Detected RAM: ~${TOTAL_RAM_GB} GiB | Physical Cores: ${PHYS_CORES})"
         echo "------------------------------------------------------------------------------"
         echo "  [64 GB RAM TIER]"
         echo "  1) Qwen3.8-Flash-Next-MaxQ-64GB                 [176.5B (5B Active) · 53.99 GiB · 2 shards]"
         echo "     Default 64GB Flagship (15.34–21.38 t/s RouteCrack 2.0 · PPL 3.43 · 100% std ggml)"
         echo "  2) Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated     [176.5B (5B Active) · 53.99 GiB · 2 shards]"
-        echo "     [OPT-IN UNCENSORED] 64GB v3.0-r2 Heretic-2 (0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
+        echo "     [OPT-IN UNCENSORED] 64GB Opt-In Uncensored (0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
         echo "  3) DeepSeek-V4-Flash-0731-MaxQ-v4               [284B MoE · 57.99 GiB · 3 shards]"
         echo "     284B-A13B Alternative (RouteCrack 2.0 Heavy-MoE Arbiter · 100% std ggml)"
         echo ""
@@ -336,7 +439,7 @@ if [[ "$MODEL_EXPLICIT" == "0" && -z "$MODEL_PRESET" ]]; then
         echo "  4) Qwen3.8-Flash-Next-MaxQ-32GB                 [176.5B (5B Active) · 24.98 GiB + 10.73 GiB PLE]"
         echo "     Default 32GB Flagship (27.44 GiB peak RSS + lazy NVMe PLE · RouteCrack 2.0)"
         echo "  5) Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated     [176.5B (5B Active) · 24.98 GiB + 10.73 GiB PLE]"
-        echo "     [OPT-IN UNCENSORED] 32GB v3.0-r2 Heretic-2 (0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
+        echo "     [OPT-IN UNCENSORED] 32GB Opt-In Uncensored (0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
         echo ""
         echo "  [16 GB RAM TIER]"
         echo "  6) NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64           [30B MoE · 13.30 GiB · v3.1 CPU-Turbo]"
@@ -423,7 +526,7 @@ else
             MODEL_PRESET="qwen38-64gb-ablit"
             MODEL_FAMILY="qwen38"
             IS_ABLITERATED=1
-            MODEL_LABEL="Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated (176.5B (5B Active) · 53.99 GiB · v3.0-r2 Heretic-2 · 0.0818 KLD + blk.48 MTP · 2 shards)"
+            MODEL_LABEL="Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated (176.5B (5B Active) · 53.99 GiB · Opt-In Uncensored · 0.0818 KLD + blk.48 MTP · 2 shards)"
             MODEL_REPO="Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-GGUF"
             MODEL_REV="0a7cac7fdf7d8c299a5e3979ef79680cfa21b585"
             MODEL_SUBDIR="qwen38-maxq-64gb-ablit"
@@ -477,7 +580,7 @@ else
             MODEL_PRESET="qwen38-32gb-ablit"
             MODEL_FAMILY="qwen38"
             IS_ABLITERATED=1
-            MODEL_LABEL="Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated (176.5B (5B Active) · 24.98 GiB Shard 1 + Lazy PLE · v3.0-r2 Heretic-2 · 0.0818 KLD + blk.48 MTP)"
+            MODEL_LABEL="Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated (176.5B (5B Active) · 24.98 GiB Shard 1 + Lazy PLE · Opt-In Uncensored · 0.0818 KLD + blk.48 MTP)"
             MODEL_REPO="Synchopate/Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated-GGUF"
             MODEL_REV="a3b3ddaf955e7f11f6d487cbe9bddf0454ce83b9"
             MODEL_SUBDIR="qwen38-maxq-32gb-ablit"
@@ -494,7 +597,7 @@ else
         6|nemotron-vq3|NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64)
             MODEL_PRESET="nemotron-vq3"
             MODEL_FAMILY="nemotron"
-            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B · 13.30 GiB · v4.1.0 CPU-Turbo)"
+            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B · 13.30 GiB · v4.2.0 CPU-Turbo)"
             MODEL_REPO="Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64-CPU-GGUF"
             MODEL_REV="d113f815ec2b24d9a1b2cb5f825a318ba37b183b"
             MODEL_SHARDS=("NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf")
@@ -515,7 +618,7 @@ else
             MODEL_PRESET="nemotron-ablit"
             MODEL_FAMILY="nemotron"
             IS_ABLITERATED=1
-            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B · 13.30 GiB · v4.1.0)"
+            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B · 13.30 GiB · v4.2.0)"
             MODEL_REPO="Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64-CPU-GGUF"
             MODEL_REV="eb42aabff286f7d5b68ac81269b1d670544089cf"
             MODEL_SHARDS=("NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf")
@@ -587,9 +690,9 @@ else
         dsv4-maxq-fractal|dsv4-vq3|dsv4-fractal|dsv4-ablit|dsv4-abliterated)
             LEGACY_DSV4_PRESET="$MODEL_PRESET"
             echo "[!] NOTICE: Legacy v2.5.4 preset '${LEGACY_DSV4_PRESET}' used retired custom tensor type IDs (42/43) that require llama-modchip v2.5.4."
-            echo "    Redirecting cleanly to v4.1.0 '--preset dsv4-maxq' (DeepSeek-V4-Flash-0731-MaxQ-v4 · 57.99 GiB · 100% standard ggml)."
+            echo "    Redirecting cleanly to v4.2.0 '--preset dsv4-maxq' (DeepSeek-V4-Flash-0731-MaxQ-v4 · 57.99 GiB · 100% standard ggml)."
             if [[ "$LEGACY_DSV4_PRESET" == *ablit* ]]; then
-                echo "    (Tip: For 64 GB opt-in uncensored v4.1.0 deployment, pass '--preset qwen38-64gb-ablit'.)"
+                echo "    (Tip: For 64 GB opt-in uncensored v4.2.0 deployment, pass '--preset qwen38-64gb-ablit'.)"
             fi
             MODEL_PRESET="dsv4-maxq"
             MODEL_FAMILY="dsv4"
@@ -612,7 +715,7 @@ else
         nemotron-fractal)
             MODEL_PRESET="nemotron-fractal"
             MODEL_FAMILY="nemotron"
-            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64 (30B · 14.36 GiB · v4.1.0)"
+            MODEL_LABEL="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64 (30B · 14.36 GiB · v4.2.0)"
             MODEL_REPO="Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64-CPU-GGUF"
             MODEL_REV="d1336d5828ed475d4bd6e6604cadf52250a4c818"
             MODEL_SHARDS=("NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64.gguf")
@@ -631,7 +734,7 @@ else
             ;;
         *)
             echo "[!] ERROR: Unknown --preset '${MODEL_PRESET}'." >&2
-            echo "    Valid v4.1.0 presets: qwen38-64gb, qwen38-64gb-ablit, dsv4-maxq, qwen38-32gb, qwen38-32gb-ablit, nemotron-vq3, nemotron-maxq-16gb, nemotron-ablit, monza, unlimited-svg, unlimited-svg-4bit, unlimited-svg-q8" >&2
+            echo "    Valid v4.2.0 presets: qwen38-64gb, qwen38-64gb-ablit, dsv4-maxq, qwen38-32gb, qwen38-32gb-ablit, nemotron-vq3, nemotron-maxq-16gb, nemotron-ablit, monza, unlimited-svg, unlimited-svg-4bit, unlimited-svg-q8" >&2
             exit 1
             ;;
     esac
@@ -688,18 +791,18 @@ if [[ "$IS_ABLITERATED" == "1" ]]; then
     fi
 fi
 
-# Unified v4.1.0 Engine Installation Mode (Prebuilt binary vs Local Source Build)
+# Unified v4.2.0 Engine Installation Mode (Prebuilt binary vs Local Source Build)
 if [[ "$ENGINE_MODE_EXPLICIT" == "0" ]]; then
     if [[ -n "$X86_PREBUILT_ASSET" ]]; then
         if [[ "$IS_INTERACTIVE" == "1" ]]; then
             echo ""
             echo "------------------------------------------------------------------------------"
-            echo " ENGINE INSTALLATION MODE (Linux x86_64 — CPUID matched: ${X86_PREBUILT_ASSET})"
+            echo " ENGINE INSTALLATION MODE (Linux x86_64 - CPUID matched: ${X86_PREBUILT_ASSET})"
             echo "------------------------------------------------------------------------------"
             echo "  1) Compile the engine from the in-repo llama.cpp/ tree [Recommended, ~5-15 min]"
-            echo "     llama.cpp b13500 + llama-modchip v4.1.0 + the CPU decode/prefill optimizations (needs cmake + g++)."
-            echo "  2) Download the precompiled v4.1.0 release binary (${X86_PREBUILT_ASSET}, ~5s)"
-            echo "     Upstream release built from the v4.1.0 patch: without the in-repo tree and its optimizations"
+            echo "     llama.cpp b13500 + llama-modchip v4.2.0 + the CPU decode/prefill optimizations (needs cmake + g++)."
+            echo "  2) Download the precompiled v4.2.0 release binary (${X86_PREBUILT_ASSET}, ~5s)"
+            echo "     Upstream release built from the v4.2.0 patch: without the in-repo tree and its optimizations"
             echo "     (static libgomp/libstdc++, GLIBC <= 2.30; zero C++ compiler required)."
             echo "------------------------------------------------------------------------------"
             printf " Select engine mode [1-2, Enter=1]: "
@@ -738,17 +841,17 @@ fi
 
 echo ""
 echo "=============================================================================="
-echo " STEP 2/5: INSTALLING UNIFIED LLAMA-MODCHIP v4.1.0 ENGINE"
+echo " STEP 2/5: INSTALLING UNIFIED LLAMA-MODCHIP v4.2.0 ENGINE"
 echo "=============================================================================="
 LLAMA_BUILD_DIR="${WORKSPACE_DIR}/llama.cpp"
 
 PREBUILT_OK=0
 if [[ "$USE_PREBUILT" == "1" && -n "$X86_PREBUILT_ASSET" ]]; then
-    ASSET_URL="https://github.com/synchopate/llama-modchip/releases/download/v4.1.0/${X86_PREBUILT_ASSET}"
+    ASSET_URL="https://github.com/synchopate/llama-modchip/releases/download/v4.2.0/${X86_PREBUILT_ASSET}"
     FALLBACK_ASSET_URL="https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF/resolve/main/${X86_PREBUILT_ASSET}"
-    EXPECTED_BIN_SHA256="1fc7be19459d23e164ac3aa2f7b130d3230e75f462a5454ef21ccf9ee95e06ce"
-    [[ "$X86_PREBUILT_ASSET" == *-avx512 ]] && EXPECTED_BIN_SHA256="71e9a5fc868811feead5796a2385afed39d3f50485bbae258299f8e9dd8ca889"
-    echo "[*] CPUID selected portable v4.1.0 precompiled binary: ${X86_PREBUILT_ASSET}"
+    EXPECTED_BIN_SHA256="8aac427c55d86fd459eb3265480b330ad10ec9ecd57bca2b6cf7673ccf358900"
+    [[ "$X86_PREBUILT_ASSET" == *-avx512 ]] && EXPECTED_BIN_SHA256="7037c09f963a510d772704ccce9c23e3613609cac515d812478f572992c13b94"
+    echo "[*] CPUID selected portable v4.2.0 precompiled binary: ${X86_PREBUILT_ASSET}"
     if curl -fL --progress-bar -o "${WORKSPACE_DIR}/bin/llama-server-nemotron.part" "$ASSET_URL" \
         || curl -fL --progress-bar -o "${WORKSPACE_DIR}/bin/llama-server-nemotron.part" "$FALLBACK_ASSET_URL"; then
         ACTUAL_BIN_SHA256="$(compute_sha256 "${WORKSPACE_DIR}/bin/llama-server-nemotron.part")"
@@ -768,7 +871,7 @@ if [[ "$USE_PREBUILT" == "1" && -n "$X86_PREBUILT_ASSET" ]]; then
             # Purge any stale pre-v3.0 RouteCrack helpers and old v2.x shared libs (libggml/libllama)
             rm -f "${WORKSPACE_DIR}/bin/rc_tokenize_nemotron" "${WORKSPACE_DIR}/bin/rc_build_tables"
             rm -f "${LLAMA_BUILD_DIR}/build/bin"/libggml* "${LLAMA_BUILD_DIR}/build/bin"/libllama* "${LLAMA_BUILD_DIR}/build/bin"/libmtmd* 2>/dev/null || true
-            echo "[+] Installed & verified prebuilt v4.1.0 binary: ${WORKSPACE_DIR}/bin/llama-server-nemotron (${X86_PREBUILT_ASSET}, SHA-256 + --version OK)"
+            echo "[+] Installed & verified prebuilt v4.2.0 binary: ${WORKSPACE_DIR}/bin/llama-server-nemotron (${X86_PREBUILT_ASSET}, SHA-256 + --version OK)"
             PREBUILT_OK=1
         fi
     else
@@ -789,7 +892,8 @@ if [[ "$PREBUILT_OK" == "0" ]]; then
     cp -f "${LLAMA_BUILD_DIR}/build/bin/llama-quantize" "${WORKSPACE_DIR}/bin/llama-quantize" 2>/dev/null || true
     cp -f "${LLAMA_BUILD_DIR}/build/bin/llama-perplexity" "${WORKSPACE_DIR}/bin/llama-perplexity" 2>/dev/null || true
     cp -f "${LLAMA_BUILD_DIR}/build/bin/llama-bench" "${WORKSPACE_DIR}/bin/llama-bench" 2>/dev/null || true
-    echo "[+] Installed unified v4.1.0 binary: ${WORKSPACE_DIR}/bin/llama-server-nemotron"
+    cp -f "${LLAMA_BUILD_DIR}/build/bin/ggml-rpc-server" "${WORKSPACE_DIR}/bin/ggml-rpc-server" 2>/dev/null || true
+    echo "[+] Installed unified v4.2.0 binary: ${WORKSPACE_DIR}/bin/llama-server-nemotron"
 fi
 
 if [[ "$PREBUILT_OK" == "0" && "$MODEL_FAMILY" == "nemotron" && -d "${LLAMA_BUILD_DIR}/include" ]]; then
@@ -974,7 +1078,7 @@ fi
 
 echo ""
 echo "=============================================================================="
-echo " STEP 5/5: GENERATING AUTO-TUNED v4.1.0 LAUNCH SCRIPTS"
+echo " STEP 5/5: GENERATING AUTO-TUNED v4.2.0 LAUNCH SCRIPTS"
 echo "=============================================================================="
 if [[ "$MODEL_FAMILY" == "qwen38" || "$MODEL_FAMILY" == "inkling2" ]]; then
     CTX_SIZE=32768
@@ -1002,19 +1106,32 @@ if [[ -f "${REPO_ROOT}/start_server.sh" && ! -f "${REPO_ROOT}/start_server.sh.ba
     echo "[i] Backed up original start_server.sh -> start_server.sh.bak"
 fi
 
+# Shell-quote every value interpolated into the generated scripts below.
+# Unquoted interpolation inside double quotes would let a path or host
+# containing $(...) or backticks execute when the generated script runs.
+printf -v WORKSPACE_DIR_Q '%q' "${WORKSPACE_DIR}"
+printf -v REPO_ROOT_Q '%q' "${REPO_ROOT}"
+printf -v LLAMA_BUILD_DIR_Q '%q' "${LLAMA_BUILD_DIR}"
+printf -v MODEL_PATH_Q '%q' "${MODEL_PATH}"
+printf -v SERVER_HOST_Q '%q' "${SERVER_HOST}"
+printf -v SERVER_PORT_Q '%q' "${SERVER_PORT}"
+printf -v GATEWAY_HOST_Q '%q' "${GATEWAY_HOST}"
+printf -v GATEWAY_PORT_Q '%q' "${GATEWAY_PORT}"
+
 cat > "${REPO_ROOT}/start_server.sh" <<EOF
 #!/usr/bin/env bash
-# Auto-generated by install.sh (llama-modchip v4.1.0)
+# Auto-generated by install.sh (llama-modchip v4.2.0)
 # Usage: ./start_server.sh [/path/to/model.gguf] [extra llama-server flags]
 set -euo pipefail
 
-export WORKSPACE_DIR="\${WORKSPACE_DIR:-${WORKSPACE_DIR}}"
+if [[ -z "\${WORKSPACE_DIR:-}" ]]; then export WORKSPACE_DIR=${WORKSPACE_DIR_Q}; fi
+MODCHIP_REPO_ROOT=${REPO_ROOT_Q}
 if [[ "${PREBUILT_OK}" == "0" ]]; then
-    export LD_LIBRARY_PATH="${LLAMA_BUILD_DIR}/build/bin:\${LD_LIBRARY_PATH:-}"
-    export DYLD_LIBRARY_PATH="${LLAMA_BUILD_DIR}/build/bin:\${DYLD_LIBRARY_PATH:-}"
+    export LD_LIBRARY_PATH=${LLAMA_BUILD_DIR_Q}/build/bin:"\${LD_LIBRARY_PATH:-}"
+    export DYLD_LIBRARY_PATH=${LLAMA_BUILD_DIR_Q}/build/bin:"\${DYLD_LIBRARY_PATH:-}"
 fi
 
-MODEL="${MODEL_PATH}"
+MODEL=${MODEL_PATH_Q}
 PASS_ARGS=()
 if [[ \$# -gt 0 && "\$1" != -* ]]; then
     MODEL="\$1"
@@ -1045,44 +1162,68 @@ if [[ ! -f "\$MODEL" ]]; then
 fi
 
 # Inspect GGUF header and write per-UID SHM profile
-python3 "${REPO_ROOT}/scripts/llama_modchip.py" --model "\$MODEL" --apply-shm
+python3 "\$MODCHIP_REPO_ROOT/scripts/llama_modchip.py" --model "\$MODEL" --apply-shm
 
-PROFILE_ENV="\$(python3 - "\$MODEL" <<'PYEOF'
+PROFILE_ENV="\$(MODCHIP_REPO_ROOT="\$MODCHIP_REPO_ROOT" python3 - "\$MODEL" <<'PYEOF'
+import os
 import sys
-sys.path.insert(0, "${REPO_ROOT}/scripts")
+sys.path.insert(0, os.path.join(os.environ["MODCHIP_REPO_ROOT"], "scripts"))
 import llama_modchip as mc
 hw = mc.probe_hardware()
 info = mc.inspect_gguf(sys.argv[1])
 prof = mc.compute_modchip_profile(hw, info)
 n_cores = max(1, len(hw.physical_core_cpus))
-print(f"export MODEL_ARCH=\"{info.arch}\"")
-print(f"export MODEL_HAS_MTP=\"{1 if info.has_mtp else 0}\"")
-print(f"export IS_QWEN38_32GB=\"{1 if info.is_qwen38_32gb else 0}\"")
-print(f"export USE_REPACK=\"{1 if prof.use_repack else 0}\"")
-print(f"export N_CORES=\"{n_cores}\"")
-print(f"export LLAMA_KV_L3_WINDOW=\${{LLAMA_KV_L3_WINDOW:-{prof.l3_window}}}")
-print(f"export LLAMA_ATTN_WINDOW=\${{LLAMA_ATTN_WINDOW:-{prof.attn_window}}}")
-print(f"export LLAMA_ATTN_SINKS=\${{LLAMA_ATTN_SINKS:-{prof.attn_sinks}}}")
-print(f"export LLAMA_SWA_STRIDE=\${{LLAMA_SWA_STRIDE:-{prof.swa_stride}}}")
-print(f"export LLAMA_KV_DISABLE_CHUNKING=\${{LLAMA_KV_DISABLE_CHUNKING:-{prof.disable_chunking}}}")
-print(f"export LLAMA_RC_ENABLED=\${{LLAMA_RC_ENABLED:-{prof.rc_enabled}}}")
-print(f"export LLAMA_RC_CERT_D0=\${{LLAMA_RC_CERT_D0:-{prof.rc_cert_d0}}}")
-print(f"export LLAMA_RC_CERT_D1=\${{LLAMA_RC_CERT_D1:-{prof.rc_cert_d1}}}")
-print(f"export LLAMA_RC_CERT_D2=\${{LLAMA_RC_CERT_D2:-{prof.rc_cert_d2}}}")
+
+def emit(key, value, env_override=False):
+    # env_override preserves the old \${VAR:-default} semantics: a non-empty
+    # user-set variable wins over the computed profile value.
+    if env_override and os.environ.get(key):
+        value = os.environ[key]
+    value = str(value)
+    if "\t" in value or "\n" in value or "\r" in value:
+        raise ValueError(f"Refusing unsafe profile value for {key}: {value!r}")
+    print(f"{key}\t{value}")
+
+emit("MODEL_ARCH", info.arch)
+emit("MODEL_HAS_MTP", 1 if info.has_mtp else 0)
+emit("IS_QWEN38_32GB", 1 if info.is_qwen38_32gb else 0)
+emit("USE_REPACK", 1 if prof.use_repack else 0)
+emit("N_CORES", int(n_cores))
+emit("LLAMA_KV_L3_WINDOW", int(prof.l3_window), env_override=True)
+emit("LLAMA_ATTN_WINDOW", int(prof.attn_window), env_override=True)
+emit("LLAMA_ATTN_SINKS", int(prof.attn_sinks), env_override=True)
+emit("LLAMA_SWA_STRIDE", int(prof.swa_stride), env_override=True)
+emit("LLAMA_KV_DISABLE_CHUNKING", int(prof.disable_chunking), env_override=True)
+emit("LLAMA_RC_ENABLED", int(prof.rc_enabled), env_override=True)
+emit("LLAMA_RC_CERT_D0", int(prof.rc_cert_d0), env_override=True)
+emit("LLAMA_RC_CERT_D1", int(prof.rc_cert_d1), env_override=True)
+emit("LLAMA_RC_CERT_D2", int(prof.rc_cert_d2), env_override=True)
 if prof.moe_top_k > 0 and info.arch != "deepseek4":
-    print(f"export LLAMA_MOE_TOP_K=\${{LLAMA_MOE_TOP_K:-{prof.moe_top_k}}}")
-print(f"export OMP_PROC_BIND=\${{OMP_PROC_BIND:-{hw.omp_proc_bind}}}")
-print(f"export OMP_PLACES=\${{OMP_PLACES:-cores}}")
-print(f'export TASKSET_MASK="\${{TASKSET_MASK:-{hw.taskset_mask}}}"')
-print(f"export DECODE_THREADS=\${{DECODE_THREADS:-{prof.hw.decode_threads}}}")
-print(f"export BATCH_THREADS=\${{BATCH_THREADS:-{prof.hw.batch_threads}}}")
+    emit("LLAMA_MOE_TOP_K", int(prof.moe_top_k), env_override=True)
+emit("OMP_PROC_BIND", hw.omp_proc_bind, env_override=True)
+emit("OMP_PLACES", "cores", env_override=True)
+emit("TASKSET_MASK", hw.taskset_mask, env_override=True)
+emit("DECODE_THREADS", int(prof.hw.decode_threads), env_override=True)
+emit("BATCH_THREADS", int(prof.hw.batch_threads), env_override=True)
 PYEOF
 )" || exit 1
-eval "\$PROFILE_ENV"
+# Parse KEY<TAB>value lines without eval: only allow-listed keys are
+# exported, values are treated as literal data, never as shell code.
+while IFS=\$'\t' read -r _profile_key _profile_value; do
+    case "\$_profile_key" in
+        MODEL_ARCH|MODEL_HAS_MTP|IS_QWEN38_32GB|USE_REPACK|N_CORES|LLAMA_KV_L3_WINDOW|LLAMA_ATTN_WINDOW|LLAMA_ATTN_SINKS|LLAMA_SWA_STRIDE|LLAMA_KV_DISABLE_CHUNKING|LLAMA_RC_ENABLED|LLAMA_RC_CERT_D0|LLAMA_RC_CERT_D1|LLAMA_RC_CERT_D2|LLAMA_MOE_TOP_K|OMP_PROC_BIND|OMP_PLACES|TASKSET_MASK|DECODE_THREADS|BATCH_THREADS)
+            export "\$_profile_key=\$_profile_value"
+            ;;
+        *)
+            echo "[!] Ignoring unexpected profile key: \$_profile_key" >&2
+            ;;
+    esac
+done <<< "\$PROFILE_ENV"
+unset _profile_key _profile_value
 
 # Mandatory RouteCrack vocabulary isolation: NEVER load Nemotron 131K tables when serving Qwen3.8 or DeepSeek-V4!
 if [[ "\${MODEL_ARCH:-}" == "nemotron_h_moe" ]]; then
-    export RC_TABLES_DIR="\${RC_TABLES_DIR:-${WORKSPACE_DIR}/routecrack}"
+    export RC_TABLES_DIR="\${RC_TABLES_DIR:-\$WORKSPACE_DIR/routecrack}"
 else
     export RC_TABLES_DIR="/nonexistent"
 fi
@@ -1107,7 +1248,7 @@ DEFAULT_LOAD_MODE="none"
 [[ "\$(uname -s)" == "Darwin" ]] && DEFAULT_LOAD_MODE="mmap"
 
 # Isolate DSV4_MOE_CFG_PATH inside a 0700 per-user directory and reset to unpruned Top-6 on startup
-MODCHIP_PRIV_RUN="\${XDG_RUNTIME_DIR:-${WORKSPACE_DIR}/run}/modchip-\$(id -u)"
+MODCHIP_PRIV_RUN="\${XDG_RUNTIME_DIR:-\$WORKSPACE_DIR/run}/modchip-\$(id -u)"
 mkdir -p "\$MODCHIP_PRIV_RUN"
 chmod 700 "\$MODCHIP_PRIV_RUN" 2>/dev/null || true
 export DSV4_MOE_CFG_PATH="\${DSV4_MOE_CFG_PATH:-\${MODCHIP_PRIV_RUN}/dsv4_moe_cfg.bin}"
@@ -1161,7 +1302,7 @@ elif [[ "\${MODEL_ARCH:-}" == "deepseek4" ]]; then
         if [[ "\${AVAIL_KIB:-62914560}" -lt 67108864 || "${TOTAL_RAM_GB}" -le 68 ]]; then
             [[ -z "\${MODCHIP_CTX_SIZE:-}" ]] && EFFECTIVE_CTX_SIZE=32768
             [[ -z "\${MODCHIP_UBATCH_SIZE:-}" ]] && UBATCH_SIZE=512
-            [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="${WORKSPACE_DIR}/cache"
+            [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="\$WORKSPACE_DIR/cache"
             echo "[i] 64GB OS Headroom Guard: using -c \${EFFECTIVE_CTX_SIZE} -ub \${UBATCH_SIZE} and disk slot cache"
             echo "    so desktop/OS processes retain >=3.4–4.0 GiB free RAM. (Set MODCHIP_CTX_SIZE=262144 on a dedicated headless node.)"
         fi
@@ -1174,7 +1315,7 @@ elif [[ "\${MODEL_ARCH:-}" == inkling2* ]]; then
     [[ -z "\${MODCHIP_UBATCH_SIZE:-}" ]] && UBATCH_SIZE=512
     if [[ "${TOTAL_RAM_GB}" -le 18 ]]; then
         [[ -z "\${MODCHIP_CTX_SIZE:-}" ]] && EFFECTIVE_CTX_SIZE=16384
-        [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="${WORKSPACE_DIR}/cache"
+        [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="\$WORKSPACE_DIR/cache"
     elif [[ "${TOTAL_RAM_GB}" -ge 48 ]]; then
         [[ -z "\${MODCHIP_CTX_SIZE:-}" ]] && EFFECTIVE_CTX_SIZE=65536
     else
@@ -1208,7 +1349,7 @@ else
     if [[ "${TOTAL_RAM_GB}" -le 18 ]]; then
         [[ -z "\${MODCHIP_CTX_SIZE:-}" ]] && EFFECTIVE_CTX_SIZE=32768
         [[ -z "\${MODCHIP_UBATCH_SIZE:-}" ]] && UBATCH_SIZE=512
-        [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="${WORKSPACE_DIR}/cache"
+        [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" ]] && SLOT_SAVE_DIR="\$WORKSPACE_DIR/cache"
         echo "[i] 16GB RAM Swap Guard: defaulting to -c \${EFFECTIVE_CTX_SIZE} -ub \${UBATCH_SIZE} (~14.6 GiB VmRSS) to prevent swap thrashing."
     fi
 fi
@@ -1236,7 +1377,7 @@ fi
 if [[ -z "\${MODCHIP_SLOT_SAVE_PATH:-}" && "\$SLOT_SAVE_DIR" == "/dev/shm" ]]; then
     SHM_FREE_KIB="\$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print \$4}' || echo 0)"
     if [[ ! -d /dev/shm || ! -w /dev/shm || "\${SHM_FREE_KIB:-0}" -lt 1048576 ]]; then
-        SLOT_SAVE_DIR="${WORKSPACE_DIR}/cache"
+        SLOT_SAVE_DIR="\$WORKSPACE_DIR/cache"
         echo "[i] /dev/shm unavailable or <1 GiB free (\${SHM_FREE_KIB:-0} KiB); using disk slot cache at \${SLOT_SAVE_DIR}."
     fi
 fi
@@ -1244,7 +1385,7 @@ mkdir -p "\$SLOT_SAVE_DIR" 2>/dev/null || true
 
 LOAD_MODE="\${MODCHIP_LOAD_MODE:-\${DEFAULT_LOAD_MODE}}"
 
-# Default --repack ON across v4.1.0 (zero-copy 3D MoE mmap preserved on Qwen4/Qwen3.8 + VNNI/AVX2 dense tile repack)
+# Default --repack ON across v4.2.0 (zero-copy 3D MoE mmap preserved on Qwen4/Qwen3.8 + VNNI/AVX2 dense tile repack)
 REPACK_ARGS=()
 [[ "\${USE_REPACK:-1}" == "1" ]] && REPACK_ARGS=(--repack)
 
@@ -1253,14 +1394,14 @@ if command -v taskset >/dev/null 2>&1 && [[ -n "\${TASKSET_MASK:-}" ]]; then
     LAUNCH_PREFIX=(taskset -c "\${TASKSET_MASK}")
 fi
 
-SERVER_HOST="\${SERVER_HOST:-${SERVER_HOST}}"
-SERVER_PORT="\${SERVER_PORT:-${SERVER_PORT}}"
+if [[ -z "\${SERVER_HOST:-}" ]]; then SERVER_HOST=${SERVER_HOST_Q}; fi
+if [[ -z "\${SERVER_PORT:-}" ]]; then SERVER_PORT=${SERVER_PORT_Q}; fi
 EXTRA_ARGS_ARR=()
 if [[ -n "\${EXTRA_SERVER_ARGS:-}" ]]; then
     read -r -a EXTRA_ARGS_ARR <<< "\${EXTRA_SERVER_ARGS}"
 fi
-echo "[*] Starting llama-server v4.1.0 on http://\${SERVER_HOST}:\${SERVER_PORT} (Arch: \${MODEL_ARCH}, Decode: \${DECODE_THREADS}T / Prefill: \${BATCH_THREADS}T [mask: \${TASKSET_MASK}, poll=0], RC_TABLES_DIR=\${RC_TABLES_DIR}, Context: \${EFFECTIVE_CTX_SIZE})..."
-exec \${LAUNCH_PREFIX[@]+"\${LAUNCH_PREFIX[@]}"} "${WORKSPACE_DIR}/bin/llama-server-nemotron" \\
+echo "[*] Starting llama-server v4.2.0 on http://\${SERVER_HOST}:\${SERVER_PORT} (Arch: \${MODEL_ARCH}, Decode: \${DECODE_THREADS}T / Prefill: \${BATCH_THREADS}T [mask: \${TASKSET_MASK}, poll=0], RC_TABLES_DIR=\${RC_TABLES_DIR}, Context: \${EFFECTIVE_CTX_SIZE})..."
+exec \${LAUNCH_PREFIX[@]+"\${LAUNCH_PREFIX[@]}"} "\$WORKSPACE_DIR/bin/llama-server-nemotron" \\
   --model "\$MODEL" \\
   --port "\${SERVER_PORT}" \\
   --host "\${SERVER_HOST}" \\
@@ -1295,19 +1436,22 @@ cat > "${REPO_ROOT}/start_gateway.sh" <<EOF
 # Auto-generated by install.sh — Starts the Agentic SSE Gateway + Live Web UI
 set -euo pipefail
 
-export SERVER_HOST="\${SERVER_HOST:-${SERVER_HOST}}"
-export LLAMA_BACKEND_URL="\${LLAMA_BACKEND_URL:-http://\${SERVER_HOST}:${SERVER_PORT}}"
-export GATEWAY_HOST="\${GATEWAY_HOST:-${GATEWAY_HOST}}"
-export GATEWAY_PORT="\${GATEWAY_PORT:-${GATEWAY_PORT}}"
+if [[ -z "\${SERVER_HOST:-}" ]]; then export SERVER_HOST=${SERVER_HOST_Q}; fi
+if [[ -z "\${SERVER_PORT:-}" ]]; then export SERVER_PORT=${SERVER_PORT_Q}; fi
+_CONNECT_SERVER_HOST="\${SERVER_HOST}"
+[[ "\${_CONNECT_SERVER_HOST}" == "0.0.0.0" ]] && _CONNECT_SERVER_HOST="127.0.0.1"
+export LLAMA_BACKEND_URL="\${LLAMA_BACKEND_URL:-http://\${_CONNECT_SERVER_HOST}:\${SERVER_PORT}}"
+if [[ -z "\${GATEWAY_HOST:-}" ]]; then export GATEWAY_HOST=${GATEWAY_HOST_Q}; fi
+if [[ -z "\${GATEWAY_PORT:-}" ]]; then export GATEWAY_PORT=${GATEWAY_PORT_Q}; fi
 echo "[*] Starting Agentic SSE Gateway & Live Web UI on http://\${GATEWAY_HOST}:\${GATEWAY_PORT} -> Backend \${LLAMA_BACKEND_URL}..."
 echo "[i] 🌐 Open Web Chat & Telemetry HUD : http://\${GATEWAY_HOST}:\${GATEWAY_PORT}"
 echo "[i] 🤖 Connect Claude Code CLI      : ANTHROPIC_BASE_URL=http://\${GATEWAY_HOST}:\${GATEWAY_PORT} claude"
-exec python3 "${REPO_ROOT}/gateway/sse_gateway.py" "\${GATEWAY_PORT}"
+exec python3 ${REPO_ROOT_Q}/gateway/sse_gateway.py "\${GATEWAY_PORT}"
 EOF
 chmod +x "${REPO_ROOT}/start_gateway.sh"
 
 echo "=============================================================================="
-echo " [+] LLAMA-MODCHIP v4.1.0 INSTALLATION COMPLETE!"
+echo " [+] LLAMA-MODCHIP v4.2.0 INSTALLATION COMPLETE!"
 echo "=============================================================================="
 echo " Quickest way to start & chat (Unified ./modchip CLI):"
 echo "      ./modchip start        # Starts server + gateway in background"

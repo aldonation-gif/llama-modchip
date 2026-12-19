@@ -1796,6 +1796,18 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (!params_base.cache_disk_path.empty()) {
+                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+
+                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
+
+                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
+                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->lora       = params_base.lora_adapters;
+            }
             {
                 const auto model_fp = rc_harp_fingerprint::build(
                     params_base.model.path, n_ctx, (int32_t) params_base.cache_type_k, (int32_t) params_base.cache_type_v);

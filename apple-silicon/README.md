@@ -232,7 +232,7 @@ Contributed by Bobby Grayson ([`@notactuallytreyanastasio`](https://github.com/n
 - Detailed report and profiling data: [`apple-silicon/results/dsv4-m5max.md`](results/dsv4-m5max.md).
 
 ### The Five Engineering Fixes for Apple Silicon (Integrated in the in-repo `llama.cpp/` tree)
-1. **Pinned Upstream Commit**: Unified `v4.1.0` builds against `ggml-org/llama.cpp` commit **`f35cbcac1`** (`f35cbcac1201cf73000ad5ad808ee16d8b1e87ed`, `b13500`) with [`llama.cpp/`](../llama.cpp/). Automated worktree setup is handled in [`build-dsv4-engine.sh`](build-dsv4-engine.sh).
+1. **Pinned Upstream Commit**: Unified `v4.2.0` builds against `ggml-org/llama.cpp` commit **`f35cbcac1`** (`f35cbcac1201cf73000ad5ad808ee16d8b1e87ed`, `b13500`) with [`llama.cpp/`](../llama.cpp/). Automated worktree setup is handled in [`build-dsv4-engine.sh`](build-dsv4-engine.sh).
 2. **`FRACTAL_64` NEON & Metal Kernels**: Implements 30-byte `block_fractal64` (`GGML_TYPE_FRACTAL_64 = 44`: `d`, `scales[4]`, `qs[16]`, `qh[8]`, `3.75 bpw`) for ARM64 NEON with dotprod (`vqtbl1q_s8` + `vdotq_s32`) and Metal shaders alongside untouched upstream `Q1_0 = 41` / `Q2_0 = 42` / `F8_E4M3 = 43` (note: `DeepSeek-V4-Flash-0731-MaxQ-v4` `57.99 GiB` uses 100% standard `ggml` types).
 3. **Metal Host-Pointer Run Mapping**: Wraps only contiguous runs of GPU-resident tensors in Metal host-pointer buffers (`newBufferWithBytesNoCopy`, merging gaps < 16 MiB) instead of wrapping the entire mapped file. This prevents CPU-routed experts from exhausting Metal's recommended max working set limit and eliminates `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
 4. **Metal Register Unpack & Computed LUT**: Unpacks 30-byte `FRACTAL_64` blocks using 32-bit word loads via ushort pairs and computes `kvalues_fractal3` directly to avoid SIMD warp-divergent constant memory stalls.
@@ -240,7 +240,7 @@ Contributed by Bobby Grayson ([`@notactuallytreyanastasio`](https://github.com/n
 
 ### Building and Running
 ```bash
-# 1. Build the unified v4.1.0 engine (from the in-repo llama.cpp/ tree)
+# 1. Build the unified v4.2.0 engine (from the in-repo llama.cpp/ tree)
 ./apple-silicon/build-dsv4-engine.sh
 
 # 2. Run with fast profile (requires 64 GB Mac + sudo sysctl iogpu.wired_limit_mb=57344)

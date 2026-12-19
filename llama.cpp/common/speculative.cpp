@@ -12,19 +12,17 @@
 #include "rc_routecrack2.h"
 #include "sampling.h"
 
-#include "../src/llama-ext.h"
-
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <random>
 #include <cinttypes>
-#include <atomic>
-#include <mutex>
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -3940,8 +3938,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
     }
 
     // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
-    result.moe_cache_fit  = false;
+    result.moe_cache_size     = 0;
+    result.moe_cache_cpu_size = 0;
+    result.moe_cache_fit      = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types

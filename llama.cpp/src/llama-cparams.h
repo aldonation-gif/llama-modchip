@@ -59,7 +59,10 @@ struct llama_cparams {
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     size_t moe_cache_size;
+    size_t moe_cache_cpu_size;
     float  moe_cache_cpu_share;
+    int32_t sf1bit_lmhead_mtp_k;
+    int32_t sf1bit_lmhead_tgt_k;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host

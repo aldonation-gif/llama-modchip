@@ -38,7 +38,7 @@
     "MemoryAccounting": "yes",
     "MemoryMax": "60.0 GiB (64,424,509,440 B)",
     "MemorySwapMax": "0",
-    "host_drop_caches": "sync && echo 3 > /proc/sys/vm/drop_caches on hypervisor before each scope + POSIX_FADV_DONTNEED on GGUF shards",
+    "host_drop_caches": "sync && echo 3 > /proc/sys/vm/drop_caches on parent host before each scope + POSIX_FADV_DONTNEED on GGUF shards",
     "cold_server_restart_per_rep": true
   },
   "host_hardware": {

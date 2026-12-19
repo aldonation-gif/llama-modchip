@@ -1131,7 +1131,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                     model.output->nb[1], 0);
             ggml_tensor * lo   = ggml_mul_mat(ctx0, w_lo, cur);
             prec_policy.apply(lo, model.output);
-            llama_sf1bit_mark(lo, true, qwen4exp_draft_sf1bit_k());
+            llama_sf1bit_mark(lo, true, qwen4exp_draft_sf1bit_k(), &cparams, &model.vocab);
             ggml_tensor * mid  = ggml_fill_inplace(ctx0,
                     ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, spec0 - draft_vocab, n_tok), -INFINITY);
             cur = ggml_concat(ctx0, lo, mid, 0);
@@ -1227,10 +1227,10 @@ public:
     llm_graph_input_kpool(
             const llama_memory_hybrid_idx_context * mctx,
             uint32_t kpool,
-            uint32_t max_bypass_pools,
-            bool     allow_prefix_bypass,
-            int      loop_pass_idx = -1,
-            bool     qsa_mask = false) :
+            uint32_t max_bypass_pools    = 0,
+            bool     allow_prefix_bypass = false,
+            int      loop_pass_idx       = -1,
+            bool     qsa_mask            = false) :
         mctx(mctx),
         kpool(kpool),
         max_bypass_pools(max_bypass_pools),
@@ -1344,7 +1344,7 @@ public:
         // enforce exact bypass topology & active stream count match across ubatches (N1/M8)
         res &= ((prefix_mask != nullptr) == want_prefix);
         res &= (n_stream_active == mctx->get_attn()->get_n_stream_active());
-        res &= n_group           == sel_group(params.cparams, params.ubatch, qsa_mask);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, qsa_mask, mctx);
 
         return res;
     }
@@ -1362,8 +1362,12 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, bool qsa_mask) {
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, bool qsa_mask,
+                              const llama_memory_hybrid_idx_context * mctx_hyb = nullptr) {
         if (qsa_mask || !cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+            return 0;
+        }
+        if (mctx_hyb && mctx_hyb->get_attn() && mctx_hyb->get_attn()->has_sealkv()) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
@@ -1444,7 +1448,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     }
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->qsa_mask);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->qsa_mask, mctx_hyb);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);

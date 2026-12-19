@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -1034,6 +1035,9 @@ struct llama_model {
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
+
+    // number of active non-MTP independent contexts sharing this model (guards madvise(MADV_DONTNEED) on mmap)
+    mutable std::atomic<int32_t> active_default_contexts{0};
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();

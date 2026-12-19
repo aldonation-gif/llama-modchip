@@ -54,7 +54,7 @@ def main():
     tok_names = {}
     try:
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V2-Lite", trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V2-Lite", trust_remote_code=False)
         for t in top48:
             try: tok_names[t] = repr(tokenizer.decode([t]))[:15]
             except: tok_names[t] = str(t)

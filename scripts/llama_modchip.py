@@ -182,6 +182,7 @@ class GGUFModelInfo:
     effective_expert_units: int
     has_mtp: bool = False
     ple_dim: int = 0
+    nextn_layers: int = 0
 
     @property
     def is_hybrid_ssm(self) -> bool:
@@ -267,11 +268,18 @@ def inspect_gguf(path: str) -> GGUFModelInfo:
                 pass
 
     arch = str(meta.get("general.architecture", "unknown"))
+    # GGUF metadata is untrusted input (third-party model files): the arch
+    # string flows into generated shell scripts, so reject anything that is
+    # not a plain architecture identifier before it can reach a shell.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", arch):
+        raise ValueError(f"Refusing GGUF with unsafe general.architecture: {arch!r}")
     name = str(meta.get("general.name", os.path.basename(path)))
     block_count = _scalar_or_mean_pos_int(meta.get(f"{arch}.block_count", 0), 0)
     nextn_layers = _scalar_or_mean_pos_int(meta.get(f"{arch}.nextn_predict_layers", 0), 0)
-    has_mtp = bool(nextn_layers > 0 or has_blk48_mtp_tensor or (arch == "qwen4exp" and block_count >= 49))
-    trunk_blocks = (block_count - 1) if (arch == "qwen4exp" and has_mtp and block_count >= 49) else block_count
+    if nextn_layers <= 0 and (has_blk48_mtp_tensor or (arch == "qwen4exp" and block_count >= 49)):
+        nextn_layers = 1
+    has_mtp = bool(nextn_layers > 0)
+    trunk_blocks = (block_count - nextn_layers) if (has_mtp and block_count > nextn_layers) else block_count
     ple_dim = _scalar_or_mean_pos_int(meta.get(f"{arch}.embedding_length_per_layer_input", 0), 0)
 
     context_length = _scalar_or_mean_pos_int(meta.get(f"{arch}.context_length", 4096), 4096)
@@ -393,6 +401,7 @@ def inspect_gguf(path: str) -> GGUFModelInfo:
         effective_expert_units=effective_units,
         has_mtp=has_mtp,
         ple_dim=ple_dim,
+        nextn_layers=nextn_layers,
     )
 
 
@@ -1244,7 +1253,7 @@ def print_profile_report(prof: ModchipProfile) -> None:
     m = prof.model
     hw = prof.hw
     print("┌" + "─" * 98 + "┐")
-    print(f"│ {'llama-modchip v4.1.0 — CPU GGUF Hardware & Topology Profiler':<96} │")
+    print(f"│ {'llama-modchip v4.2.0 - CPU GGUF Hardware & Topology Profiler':<96} │")
     print("├" + "─" * 98 + "┤")
     print(f"│ [HARDWARE] CPU: {hw.cpu_model[:44]:<44} | CCDs: {hw.num_ccds}x{hw.l3_per_ccd_mb:.0f}MB L3 | RAM: {hw.ram_total_gib:.0f} GiB │")
     print(f"│ [ISA/THP]  Flags: {', '.join(hw.isa_flags):<42} | THP: {hw.thp_mode:<10} | Cores: {len(hw.physical_core_cpus):<6} │")
@@ -1414,7 +1423,7 @@ def run_ab_benchmark(prof: ModchipProfile, bench_bin: Optional[str] = None) -> i
     native_top_k = m.expert_used_count if m.is_moe else 0
 
     print("\n" + "=" * 100)
-    print(f" RUNNING 1-COMMAND A/B BENCHMARK: Stock Baseline vs. llama-modchip v4.1.0 ({m.filename})")
+    print(f" RUNNING 1-COMMAND A/B BENCHMARK: Stock Baseline vs. llama-modchip v4.2.0 ({m.filename})")
     print("=" * 100)
 
     # 1. Baseline (Stock FP16 KV, Native Top-K, No SWA, No SHM override)
@@ -1487,7 +1496,7 @@ def run_ab_benchmark(prof: ModchipProfile, bench_bin: Optional[str] = None) -> i
         print("| :--- | :---: | :---: | :--- |")
         print(f"| **Stock Baseline** | `{pp_a:.2f} tok/s` | `{tg_a:.2f} tok/s` | `Top-K={native_top_k or 'Dense'}`, `FP16 KV`, `No SWA` |")
         print(
-            f"| **`llama-modchip v4.1.0`** | **`{pp_b:.2f} tok/s` (`{pp_gain:+.1f}%`)** | "
+            f"| **`llama-modchip v4.2.0`** | **`{pp_b:.2f} tok/s` (`{pp_gain:+.1f}%`)** | "
             f"**`{tg_b:.2f} tok/s` (`{tg_gain:+.1f}%`)** | "
             f"`Top-K={prof.moe_top_k or native_top_k or 'Dense'}`, `SWA_STRIDE={prof.swa_stride}`, `L3_WIN={prof.l3_window}`, `{ctk.upper()}/{ctv.upper()}` |"
         )
@@ -1524,7 +1533,7 @@ def run_tui(prof: ModchipProfile, port: int = 8789) -> None:
             h, w = stdscr.getmaxyx()
             m = prof.model
             hw = prof.hw
-            stdscr.addstr(0, 0, f"=== llama-modchip v4.1.0 (Live SHM TUI) == Target: {m.filename} ==="[:w - 1], curses.A_BOLD)
+            stdscr.addstr(0, 0, f"=== llama-modchip v4.2.0 (Live SHM TUI) == Target: {m.filename} ==="[:w - 1], curses.A_BOLD)
             stdscr.addstr(1, 0, f"CPU: {hw.cpu_model} ({hw.num_ccds}x{hw.l3_per_ccd_mb:.0f}MB L3) | Arch: {m.arch_summary}"[:w - 1])
             stdscr.addstr(2, 0, "-" * min(w - 1, 96))
 

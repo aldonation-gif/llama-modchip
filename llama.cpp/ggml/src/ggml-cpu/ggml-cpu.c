@@ -82,6 +82,16 @@
 #    include "spacemit/ime.h"
 #endif
 
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
+#if defined(_MSC_VER)
+#define MC_TLS __declspec(thread)
+#else
+#define MC_TLS __thread
+#endif
+
 // Note: once we move threading into a separate C++ file
 // will use std::hardware_destructive_interference_size instead of hardcoding it here
 // and we'll use C++ attribute syntax.
@@ -534,6 +544,8 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
     return &type_traits_cpu[type];
 }
+
+#include "sf1bit_lmhead.h"
 
 //
 // Threading defs
@@ -2446,7 +2458,7 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
-    // Stockfish 2-stage 1-bit sign-screen LM head (zero-loss MTP draft & optional target head)
+    // Stockfish 2-stage 1-bit sign-screen LM head (zero-loss draft & optional target head)
     if (ggml_sf1bit_try_mul_mat(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
@@ -2733,8 +2745,8 @@ UseGgmlGemm2:;
 #endif
     }
 
-    // Stream large weight matrices (e.g. lm_head, large Q8_0 attn weights) via NTA on decode
-    // so they never evict KV cache / conv states / hot norms from L3 cache.
+    // Smart-L3: stream large weight matrices (>= 4 MiB) via NTA when batch B <= LLAMA_NT_STREAM_MAX_B (default: 1)
+    // so B==1 decode preserves L3 for KV cache & SF1Bit sign bitplane while B>=2 verify keeps L2/L3 reuse.
     static atomic_int s_nt_stream_mm = -1;
     static atomic_int s_nt_max_b = -1;
     int nt_stream_mm = atomic_load_explicit(&s_nt_stream_mm, memory_order_relaxed);
@@ -3389,7 +3401,7 @@ static void ggml_compute_forward_mul_mat_id(
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
             for (int id = 0; id < n_ids; ++id) {
                 if (ids->ne[1] == 1 && (g_tls_moe_skip_mask & (1 << id))) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
                     continue;
                 }
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
@@ -3419,7 +3431,7 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
                 if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
                 }
             }
         }
@@ -3444,7 +3456,7 @@ static void ggml_compute_forward_mul_mat_id(
     if (ith == 0 && ids->ne[1] == 1 && g_tls_moe_skip_mask != 0) {
         for (int id = 0; id < n_ids; ++id) {
             if (g_tls_moe_skip_mask & (1 << id)) {
-                memset((char *) dst->data + id*nb1, 0, sizeof(float)*ne0);
+                memset((char *) dst->data + id*nb1, 0, ne0*nb0);
             }
         }
     }
@@ -3461,6 +3473,7 @@ static void ggml_compute_forward_mul_mat_id(
         nt_id_max_b = (env_mb && env_mb[0] != '\0') ? atoi(env_mb) : 1;
         atomic_store_explicit(&s_nt_id_max_b, nt_id_max_b, memory_order_relaxed);
     }
+    const bool prev_nt_active = ggml_cpu_nt_stream_active;
     ggml_cpu_nt_stream_active = (nt_stream != 0 && n_as >= 64 && ids->ne[1] <= nt_id_max_b);
 
     const int n_active = active_info[0];
@@ -3538,7 +3551,7 @@ static void ggml_compute_forward_mul_mat_id(
             task_id = atomic_fetch_add_explicit(global_ctr, 1, memory_order_relaxed);
         }
         if (!mc_flat_mmid || mc_n_big == 0) {
-            ggml_cpu_nt_stream_active = false;
+            ggml_cpu_nt_stream_active = prev_nt_active;
             ggml_compute_forward_mul_mat_id_scale(params, dst);
             return;
         }
@@ -3626,7 +3639,7 @@ static void ggml_compute_forward_mul_mat_id(
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
         }
     }
-    ggml_cpu_nt_stream_active = false;
+    ggml_cpu_nt_stream_active = prev_nt_active;
 
     ggml_compute_forward_mul_mat_id_scale(params, dst);
 }
@@ -5516,7 +5529,7 @@ static inline bool mc_gdn_state_dst_enabled(void) {
 static int ggml_cpu_match_gdn_state_cpy(const struct ggml_cgraph * cgraph, int node_n, int node_end, struct ggml_tensor ** cpy_out) {
     const struct ggml_tensor * gdn = cgraph->nodes[node_n];
     const struct ggml_tensor * v   = gdn->src[2];
-    if (gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || v->ne[3] != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+    if (gdn->type != GGML_TYPE_F32 || gdn->src[0]->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || v->ne[3] != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
             ggml_node_get_use_count(cgraph, node_n) != 2) {
         return 0;
     }
@@ -6373,6 +6386,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             }
 
             ggml_compute_forward(&params, node);
+            ggml_cpu_nt_stream_active = false;
 
             if (g_tls_q8l_slot >= 0) {
                 if (g_tls_q8l_done) {

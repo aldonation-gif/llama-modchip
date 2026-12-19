@@ -8,6 +8,7 @@
 #  endif
 #  include <windows.h>
 #  include <winsock2.h>
+#  include <ws2tcpip.h>
 #else
 #  include <arpa/inet.h>
 #  include <sys/socket.h>
@@ -15,12 +16,17 @@
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <netdb.h>
+#  include <poll.h>
 #  include <unistd.h>
 #endif
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <string>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
@@ -210,7 +216,11 @@ struct socket_t::impl {
     ~impl();
     bool send_data(const void * data, size_t size);
     bool recv_data(void * data, size_t size);
+    bool send_data_deadline(const void * data, size_t size, int total_timeout_ms);
+    bool recv_data_deadline(void * data, size_t size, int total_timeout_ms);
+    bool exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank);
     bool flush();
+    bool set_io_timeout(int timeout_ms);
     void get_caps(uint8_t * local_caps);
     void update_caps(const uint8_t * remote_caps);
 
@@ -801,6 +811,72 @@ bool socket_t::impl::rdma_cm_activate(uint16_t remote_port) {
 
 #endif // GGML_RPC_RDMA
 
+static inline int rpc_send_flags() {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+enum class rpc_wait_status {
+    READY,
+    TIMEOUT_OR_ERR,
+    INTERRUPTED,
+};
+
+static rpc_wait_status rpc_wait_fd(sockfd_t fd, bool want_read, bool want_write, int timeout_ms,
+                                   bool & can_read, bool & can_write) {
+    can_read = false;
+    can_write = false;
+    if (timeout_ms < 0) timeout_ms = 0;
+#ifdef _WIN32
+    fd_set rfds, wfds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    if (want_read)  FD_SET(fd, &rfds);
+    if (want_write) FD_SET(fd, &wfds);
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int r = ::select(0, want_read ? &rfds : nullptr, want_write ? &wfds : nullptr, nullptr, &tv);
+    if (r < 0) {
+        return (WSAGetLastError() == WSAEINTR) ? rpc_wait_status::INTERRUPTED : rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    if (r == 0) {
+        return rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    can_read  = want_read  && FD_ISSET(fd, &rfds) != 0;
+    can_write = want_write && FD_ISSET(fd, &wfds) != 0;
+    return (can_read || can_write) ? rpc_wait_status::READY : rpc_wait_status::TIMEOUT_OR_ERR;
+#else
+    struct pollfd pfd = {};
+    pfd.fd = fd;
+    if (want_read)  pfd.events |= POLLIN;
+    if (want_write) pfd.events |= POLLOUT;
+    errno = 0;
+    int r = ::poll(&pfd, 1, timeout_ms);
+    if (r < 0) {
+        return (errno == EINTR) ? rpc_wait_status::INTERRUPTED : rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    if (r == 0) {
+        errno = ETIMEDOUT;
+        return rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    if (pfd.revents & (POLLERR | POLLNVAL)) {
+        errno = EIO;
+        return rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    can_read  = want_read  && ((pfd.revents & (POLLIN | POLLHUP)) != 0);
+    can_write = want_write && ((pfd.revents & POLLOUT) != 0);
+    if (!can_read && !can_write) {
+        errno = EIO;
+        return rpc_wait_status::TIMEOUT_OR_ERR;
+    }
+    return rpc_wait_status::READY;
+#endif
+}
+
 bool socket_t::impl::send_data(const void * data, size_t size) {
     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
 #ifdef GGML_RPC_RDMA_APPLE
@@ -815,8 +891,11 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     size_t bytes_sent = 0;
     while (bytes_sent < size) {
         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
+        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, rpc_send_flags());
         if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
             LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                            bytes_sent, size_to_send);
             return false;
@@ -842,6 +921,9 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
         size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
         ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
         if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
             LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
                            bytes_recv, size_to_recv);
             return false;
@@ -851,6 +933,204 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
             return false;
         }
         bytes_recv += (size_t)n;
+    }
+    return true;
+}
+
+bool socket_t::impl::send_data_deadline(const void * data, size_t size, int total_timeout_ms) {
+    if (use_rdma) {
+        return send_data(data, size);
+    }
+#ifdef _WIN32
+    struct WinNonBlockGuard {
+        sockfd_t s;
+        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
+            u_long mode = 1;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+        ~WinNonBlockGuard() {
+            u_long mode = 0;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+    } nb_guard(fd);
+#endif
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
+    size_t bytes_sent = 0;
+    while (bytes_sent < size) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const int rem_ms = std::max(1, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        bool can_r = false, can_w = false;
+        const rpc_wait_status wst = rpc_wait_fd(fd, false, true, rem_ms, can_r, can_w);
+        if (wst == rpc_wait_status::INTERRUPTED) {
+            continue;
+        }
+        if (wst != rpc_wait_status::READY || !can_w) {
+            return false;
+        }
+        size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
+        int flags = rpc_send_flags();
+#ifdef MSG_DONTWAIT
+        flags |= MSG_DONTWAIT;
+#endif
+        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, flags);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#else
+            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+#endif
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        bytes_sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool socket_t::impl::recv_data_deadline(void * data, size_t size, int total_timeout_ms) {
+    if (use_rdma) {
+        return recv_data(data, size);
+    }
+#ifdef _WIN32
+    struct WinNonBlockGuard {
+        sockfd_t s;
+        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
+            u_long mode = 1;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+        ~WinNonBlockGuard() {
+            u_long mode = 0;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+    } nb_guard(fd);
+#endif
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_timeout_ms);
+    size_t bytes_recv = 0;
+    while (bytes_recv < size) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const int rem_ms = std::max(1, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        bool can_r = false, can_w = false;
+        const rpc_wait_status wst = rpc_wait_fd(fd, true, false, rem_ms, can_r, can_w);
+        if (wst == rpc_wait_status::INTERRUPTED) {
+            continue;
+        }
+        if (wst != rpc_wait_status::READY || !can_r) {
+            return false;
+        }
+        size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
+        int flags = 0;
+#ifdef MSG_DONTWAIT
+        flags |= MSG_DONTWAIT;
+#endif
+        ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, flags);
+        if (n < 0) {
+#ifndef _WIN32
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#else
+            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+#endif
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        bytes_recv += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool socket_t::impl::exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank) {
+    if (size == 0) {
+        return true;
+    }
+    if (use_rdma) {
+        if (rank == 0) {
+            return send_data(send_buf, size) && flush() && recv_data(recv_buf, size);
+        }
+        return recv_data(recv_buf, size) && send_data(send_buf, size) && flush();
+    }
+#ifdef _WIN32
+    struct WinNonBlockGuard {
+        sockfd_t s;
+        explicit WinNonBlockGuard(sockfd_t sock) : s(sock) {
+            u_long mode = 1;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+        ~WinNonBlockGuard() {
+            u_long mode = 0;
+            ioctlsocket(s, FIONBIO, &mode);
+        }
+    } nb_guard(fd);
+#endif
+    size_t sent = 0;
+    size_t recvd = 0;
+    const char * sptr = reinterpret_cast<const char *>(send_buf);
+    char * rptr = reinterpret_cast<char *>(recv_buf);
+    while (sent < size || recvd < size) {
+        bool can_r = false, can_w = false;
+        const rpc_wait_status wst = rpc_wait_fd(fd, recvd < size, sent < size, 30000, can_r, can_w);
+        if (wst == rpc_wait_status::INTERRUPTED) {
+            continue;
+        }
+        if (wst != rpc_wait_status::READY) {
+            LOG_ERROR("[%s] poll/select failed or timed out (sent=%zu/%zu, recvd=%zu/%zu)\n",
+                      __func__, sent, size, recvd, size);
+            return false;
+        }
+        if (can_w && sent < size) {
+            const size_t chunk = std::min<size_t>(size - sent, 65536);
+            int flags = rpc_send_flags();
+#ifdef MSG_DONTWAIT
+            flags |= MSG_DONTWAIT;
+#endif
+            ssize_t n = send(fd, sptr + sent, chunk, flags);
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    return false;
+                }
+#else
+                if (WSAGetLastError() != WSAEWOULDBLOCK) {
+                    return false;
+                }
+#endif
+            } else if (n > 0) {
+                sent += static_cast<size_t>(n);
+            }
+        }
+        if (can_r && recvd < size) {
+            const size_t chunk = std::min<size_t>(size - recvd, 65536);
+            int flags = 0;
+#ifdef MSG_DONTWAIT
+            flags |= MSG_DONTWAIT;
+#endif
+            ssize_t n = recv(fd, rptr + recvd, chunk, flags);
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    return false;
+                }
+#else
+                if (WSAGetLastError() != WSAEWOULDBLOCK) {
+                    return false;
+                }
+#endif
+            } else if (n == 0) {
+                return false;
+            } else {
+                recvd += static_cast<size_t>(n);
+            }
+        }
     }
     return true;
 }
@@ -953,6 +1233,24 @@ bool socket_t::impl::flush() {
     return true;
 }
 
+bool socket_t::impl::set_io_timeout(int timeout_ms) {
+#ifdef _WIN32
+    DWORD tv = timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : 0;
+    const int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+    const int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+    return r1 == 0 && r2 == 0;
+#else
+    struct timeval tv = {};
+    if (timeout_ms > 0) {
+        tv.tv_sec  = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+    }
+    const int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return r1 == 0 && r2 == 0;
+#endif
+}
+
 /////////////////////////////////////////////////////////////////////////////
 
 socket_t::socket_t(std::unique_ptr<impl> p) : pimpl(std::move(p)) {}
@@ -967,8 +1265,24 @@ bool socket_t::recv_data(void * data, size_t size) {
     return pimpl->recv_data(data, size);
 }
 
+bool socket_t::send_data_deadline(const void * data, size_t size, int total_timeout_ms) {
+    return pimpl->send_data_deadline(data, size, total_timeout_ms);
+}
+
+bool socket_t::recv_data_deadline(void * data, size_t size, int total_timeout_ms) {
+    return pimpl->recv_data_deadline(data, size, total_timeout_ms);
+}
+
+bool socket_t::exchange_full_duplex(const void * send_buf, void * recv_buf, size_t size, uint32_t rank) {
+    return pimpl->exchange_full_duplex(send_buf, recv_buf, size, rank);
+}
+
 bool socket_t::flush() {
     return pimpl->flush();
+}
+
+bool socket_t::set_io_timeout(int timeout_ms) {
+    return pimpl->set_io_timeout(timeout_ms);
 }
 
 void socket_t::get_caps(uint8_t * local_caps) {
@@ -1004,69 +1318,164 @@ static bool set_reuse_addr(sockfd_t sockfd) {
     return ret == 0;
 }
 
+static void set_no_sigpipe(sockfd_t sockfd) {
+#ifdef SO_NOSIGPIPE
+    int flag = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, (char *)&flag, sizeof(int));
+#else
+    (void)sockfd;
+#endif
+}
+
+static void close_fd(sockfd_t sockfd) {
+#ifdef _WIN32
+    if (sockfd != INVALID_SOCKET) closesocket(sockfd);
+#else
+    if (sockfd >= 0) close(sockfd);
+#endif
+}
+
+static std::string strip_ipv6_brackets(const char * host) {
+    std::string h = host ? host : "";
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        return h.substr(1, h.size() - 2);
+    }
+    return h;
+}
+
 socket_ptr socket_t::accept() {
     auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
     if (!is_valid_fd(client_socket_fd)) {
         return nullptr;
     }
+    set_no_sigpipe(client_socket_fd);
     if (!set_no_delay(client_socket_fd)) {
         LOG_ERROR("Failed to set TCP_NODELAY\n");
+        close_fd(client_socket_fd);
         return nullptr;
     }
     LOG_DBG("[%s] accepted client connection\n", __func__);
     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
 }
 
+socket_ptr socket_t::accept_timeout(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return nullptr;
+        }
+        const int rem_ms = std::max(1, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        bool can_r = false, can_w = false;
+        const rpc_wait_status wst = rpc_wait_fd(pimpl->fd, true, false, rem_ms, can_r, can_w);
+        if (wst == rpc_wait_status::INTERRUPTED) {
+            continue;
+        }
+        if (wst != rpc_wait_status::READY) {
+            return nullptr;
+        }
+        if (can_r) {
+            return accept();
+        }
+    }
+}
+
 socket_ptr socket_t::create_server(const char * host, int port) {
-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    const std::string clean_host = strip_ipv6_brackets(host);
+    char port_str[16];
+    std::snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints = {};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = AI_PASSIVE;
+
+    struct addrinfo * res = nullptr;
+    const int gai = getaddrinfo(clean_host.empty() ? nullptr : clean_host.c_str(), port_str, &hints, &res);
+    if (gai != 0 || res == nullptr) {
+        LOG_ERROR("Invalid bind host '%s': %s\n", host ? host : "", gai_strerror(gai));
+        return nullptr;
+    }
+
+    sockfd_t sockfd =
+#ifdef _WIN32
+        INVALID_SOCKET;
+#else
+        -1;
+#endif
+    for (struct addrinfo * p = res; p != nullptr; p = p->ai_next) {
+        sockfd_t fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (!is_valid_fd(fd)) {
+            continue;
+        }
+        if (!set_reuse_addr(fd)) {
+            close_fd(fd);
+            continue;
+        }
+#ifdef IPV6_V6ONLY
+        if (p->ai_family == AF_INET6) {
+            int v6only = 1;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&v6only, sizeof(v6only));
+        }
+#endif
+        if (bind(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0 && listen(fd, 8) == 0) {
+            sockfd = fd;
+            break;
+        }
+        close_fd(fd);
+    }
+    freeaddrinfo(res);
     if (!is_valid_fd(sockfd)) {
         return nullptr;
     }
-    if (!set_reuse_addr(sockfd)) {
-        LOG_ERROR("Failed to set SO_REUSEADDR\n");
-        return nullptr;
-    }
-    if (inet_addr(host) == INADDR_NONE) {
-        LOG_ERROR("Invalid host address: %s\n", host);
-        return nullptr;
-    }
-    struct sockaddr_in serv_addr;
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_addr.s_addr = inet_addr(host);
-    serv_addr.sin_port = htons(port);
-
-    if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
-        return nullptr;
-    }
-    if (listen(sockfd, 1) < 0) {
-        return nullptr;
-    }
-    LOG_DBG("[%s] listening on %s:%d\n", __func__, host, port);
+    LOG_DBG("[%s] listening on %s:%d\n", __func__, clean_host.c_str(), port);
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 }
 
 socket_ptr socket_t::connect(const char * host, int port) {
-    auto sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    const std::string clean_host = strip_ipv6_brackets(host);
+    char port_str[16];
+    std::snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints = {};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo * res = nullptr;
+    const int gai = getaddrinfo(clean_host.c_str(), port_str, &hints, &res);
+    if (gai != 0 || res == nullptr) {
+        LOG_ERROR("Cannot resolve host '%s': %s\n", host ? host : "", gai_strerror(gai));
+        return nullptr;
+    }
+
+    sockfd_t sockfd =
+#ifdef _WIN32
+        INVALID_SOCKET;
+#else
+        -1;
+#endif
+    for (struct addrinfo * p = res; p != nullptr; p = p->ai_next) {
+        sockfd_t fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (!is_valid_fd(fd)) {
+            continue;
+        }
+        set_no_sigpipe(fd);
+        if (!set_no_delay(fd)) {
+            close_fd(fd);
+            continue;
+        }
+        if (::connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+            sockfd = fd;
+            break;
+        }
+        close_fd(fd);
+    }
+    freeaddrinfo(res);
     if (!is_valid_fd(sockfd)) {
         return nullptr;
     }
-    if (!set_no_delay(sockfd)) {
-        LOG_ERROR("Failed to set TCP_NODELAY\n");
-        return nullptr;
-    }
-    struct sockaddr_in addr;
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    struct hostent * server = gethostbyname(host);
-    if (server == NULL) {
-        LOG_ERROR("Cannot resolve host '%s'\n", host);
-        return nullptr;
-    }
-    memcpy(&addr.sin_addr.s_addr, server->h_addr, server->h_length);
-    if (::connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        return nullptr;
-    }
-    LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
+    LOG_DBG("[%s] connected to %s:%d\n", __func__, clean_host.c_str(), port);
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
 }
 

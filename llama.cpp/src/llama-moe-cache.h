@@ -9,6 +9,7 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_moe_cache_stats;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -53,9 +54,10 @@ enum llama_moe_cache_scale {
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
-    // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // when force_cpu is true or no GPU backend is present, uses a bounded CPU-RAM slot bank with direct I/O
+    // cpu_share is the share of the misses computed on the CPU instead of uploaded (forced to 0 in CPU mode)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool force_cpu = false);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -82,6 +84,13 @@ public:
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+
+    // when CPU cache bypasses large prefill batches (cache.slots == nullptr), release this layer's
+    // faulted mmap expert pages immediately after its MUL_MAT_ID completes
+    void build_prefill_release(const llm_graph_context & g, int32_t il, ggml_tensor * dep) const;
+
+    // flush any deferred mmap release after graph_compute / decode when mmap_bypass_dirty is set
+    void flush_mmap_bypass() const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
@@ -129,6 +138,8 @@ public:
     void build_borrow(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
+
+    llama_moe_cache_stats get_stats() const;
 
 private:
     struct impl;

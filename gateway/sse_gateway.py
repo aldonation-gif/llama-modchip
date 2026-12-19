@@ -2,6 +2,7 @@
 import os
 import codecs
 import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -17,9 +18,65 @@ from collections import OrderedDict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 UPSTREAM_BASE = os.environ.get("LLAMA_BACKEND_URL", os.environ.get("UPSTREAM_BASE", "http://127.0.0.1:8789"))
-GATEWAY_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1")
+# An empty/whitespace GATEWAY_HOST would make HTTPServer bind every interface,
+# so normalize it to the loopback default instead of failing open.
+GATEWAY_HOST = os.environ.get("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
 _DEFAULT_CORS_HOST = "127.0.0.1" if GATEWAY_HOST == "0.0.0.0" else GATEWAY_HOST
-GATEWAY_CORS_ORIGIN = os.environ.get("GATEWAY_CORS_ORIGIN", f"http://{_DEFAULT_CORS_HOST}:{os.environ.get('GATEWAY_PORT', '8787')}")
+GATEWAY_CORS_ORIGIN = os.environ.get(
+    "GATEWAY_CORS_ORIGIN",
+    f"http://{_DEFAULT_CORS_HOST}:{os.environ.get('GATEWAY_PORT', '8787')}",
+).strip()
+
+
+def _is_loopback_host(host) -> bool:
+    """True only for hosts known to stay on this machine.
+
+    Anything unrecognized (wildcards, LAN/public IPs, hostnames, empty
+    string, non-canonical forms such as "127.1") is treated as
+    non-loopback, so callers fail closed rather than guess.
+    """
+    h = (host or "").strip().lower()
+    if h in ("localhost", "localhost."):
+        return True
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+        if ":" not in h:
+            return False
+    if ":" in h:
+        h = h.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return ip.is_loopback or (mapped is not None and mapped.is_loopback)
+
+
+def _validate_gateway_bind(host, api_key, cors_origin="") -> None:
+    """Fail closed on configurations that expose the gateway unauthenticated.
+
+    Raises ValueError unless: the bind host is loopback or an API key is
+    set, and a wildcard CORS origin is only combined with an API key
+    (otherwise any website could read responses from a loopback gateway).
+    """
+    if (api_key or "").strip():
+        return
+    if not _is_loopback_host(host):
+        raise ValueError(
+            f"GATEWAY_HOST={host!r} is not a loopback address and "
+            "GATEWAY_API_KEY is not set: refusing to expose the gateway "
+            "on the network without authentication (plain HTTP). Set "
+            "GATEWAY_API_KEY, or bind a loopback host (127.0.0.1 or "
+            "localhost)."
+        )
+    if (cors_origin or "").strip() == "*":
+        raise ValueError(
+            "GATEWAY_CORS_ORIGIN='*' without GATEWAY_API_KEY would let "
+            "any website read gateway responses: set GATEWAY_API_KEY or "
+            "restrict GATEWAY_CORS_ORIGIN to a specific origin."
+        )
+
+
 ALLOWED_POST_PATHS = frozenset({
     "/v1/messages",
     "/v1/messages/count_tokens",
@@ -185,6 +242,44 @@ def _copy_file_secure_0600(src_path: str, dst_path: str) -> None:
                 pass
 
 
+def _is_safe_slot0_snapshot(path: str) -> bool:
+    """Validate pre-existing Slot 0 snapshot with os.lstat (regular file, UID match, mode 0600 max)."""
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        _stat.S_ISREG(st.st_mode)
+        and st.st_uid == _EUID
+        and (st.st_mode & 0o077) == 0
+    )
+
+
+def _write_warmup_payload_secure(path: str, payload: dict) -> None:
+    """Write captured warmup payload without following symlinks, enforcing regular file, UID, and 0600."""
+    import stat as _stat
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_uid != _EUID:
+            raise PermissionError(f"Unsafe warmup payload target: {path}")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1
+            json.dump(payload, wf)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _ensure_slot0_restored(target_upstream: str) -> None:
     """Auto-restores the per-UID Slot 0 snapshot (22.2K tokens for Nemotron or 2.94K compact tokens for DeepSeek-V4) in ~19-32 ms if Slot 0 is cold or was evicted."""
     ws_dir = _resolve_workspace_dir()
@@ -193,7 +288,11 @@ def _ensure_slot0_restored(target_upstream: str) -> None:
     shm_snap = f"/dev/shm/{uid_snap_name}"
     restore_filename = uid_snap_name
     custom_cache_dir = os.environ.get("MODCHIP_CACHE_DIR", "")
-    if not os.path.exists(shm_snap):
+    if os.path.lexists(shm_snap):
+        if not _is_safe_slot0_snapshot(shm_snap):
+            print(f"[Gateway] [Slot0-Guard] Refusing unsafe pre-existing SHM snapshot: {shm_snap}", flush=True)
+            return
+    else:
         for disk_cand in (
             os.path.join(custom_cache_dir, SLOT0_SNAPSHOT_NAME) if custom_cache_dir else "",
             os.path.join(ws_dir, "cache", SLOT0_SNAPSHOT_NAME),
@@ -209,11 +308,11 @@ def _ensure_slot0_restored(target_upstream: str) -> None:
                     pass
                 break
 
-    if not os.path.exists(shm_snap) and custom_cache_dir and os.path.exists(os.path.join(custom_cache_dir, SLOT0_SNAPSHOT_NAME)):
+    if not os.path.lexists(shm_snap) and custom_cache_dir and os.path.exists(os.path.join(custom_cache_dir, SLOT0_SNAPSHOT_NAME)):
         shm_snap = os.path.join(custom_cache_dir, SLOT0_SNAPSHOT_NAME)
         restore_filename = SLOT0_SNAPSHOT_NAME
 
-    if not os.path.exists(shm_snap):
+    if not _is_safe_slot0_snapshot(shm_snap):
         return
 
     min_tok_threshold = 2500 if "dsv4" in SLOT0_SNAPSHOT_NAME.lower() else 21500
@@ -1286,7 +1385,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>llama-modchip v4.1.0 — MaxQ 16GB/32GB/64GB CPU + RouteCrack 2.0 HUD</title>
+<title>llama-modchip v4.2.0 - MaxQ 16GB/32GB/64GB CPU + RouteCrack 2.0 HUD</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -1476,7 +1575,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <span>♟️ llama-modchip v4.1.0</span>
+    <span>♟️ llama-modchip v4.2.0</span>
     <span class="badge" id="status-badge">CONNECTING...</span>
   </div>
   <div style="font-family: var(--font-mono); font-size: 12px; color: var(--muted);" id="cpu-banner">
@@ -1521,7 +1620,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 </div>
 
 <main id="chat">
-  <div class="msg assistant">👋 <b>Welcome to the llama-modchip v4.1.0 Live Console!</b>
+  <div class="msg assistant">👋 <b>Welcome to the llama-modchip v4.2.0 Live Console!</b>
 Send any prompt below or click one of the <b>1-Click Benchmarks</b> above to watch real-time token streaming and measure your CPU's <b>Prefill tok/s</b>, <b>Decode tok/s</b>, and <b>RouteCrack 2.0 speculative acceptance</b>.</div>
 </main>
 
@@ -1750,9 +1849,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         self.send_header("X-Modchip-Gateway", GATEWAY_BUILD_HASH)
-        if not GATEWAY_CORS_ORIGIN:
+        cors_origin = (GATEWAY_CORS_ORIGIN or "").strip()
+        if not cors_origin:
             return
-        self.send_header("Access-Control-Allow-Origin", GATEWAY_CORS_ORIGIN)
+        if cors_origin == "*" and not GATEWAY_API_KEY:
+            return
+        self.send_header("Access-Control-Allow-Origin", cors_origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
 
@@ -1776,12 +1878,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _check_auth(self) -> bool:
-        if not GATEWAY_API_KEY:
+        # No key is only acceptable on loopback. Startup refuses a
+        # non-loopback bind without a key; this also fails closed if the
+        # handler is ever served without going through __main__.
+        if not GATEWAY_API_KEY and _is_loopback_host(GATEWAY_HOST):
             return True
         import hmac
         auth_hdr = self.headers.get("Authorization", "")
         token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else self.headers.get("x-api-key", "").strip()
-        if hmac.compare_digest(token.encode("utf-8"), GATEWAY_API_KEY.encode("utf-8")):
+        if GATEWAY_API_KEY and hmac.compare_digest(token.encode("utf-8"), GATEWAY_API_KEY.encode("utf-8")):
             return True
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
@@ -2123,20 +2228,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     and "system" in data
                     and "tools" in data
                     and len(data["tools"]) >= 40
-                    and not os.path.exists(_warmup_path)
+                    and not os.path.lexists(_warmup_path)
                 ):
                     try:
-                        os.makedirs(os.path.dirname(_warmup_path), mode=0o700, exist_ok=True)
-                        _wfd = os.open(_warmup_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                        with os.fdopen(_wfd, "w", encoding="utf-8") as _wf:
-                            json.dump({
-                                "model": resolved_model,
-                                "system": data["system"],
-                                "_ preserved_memory": extracted_memory_blocks,
-                                "tools": data["tools"],
-                                "messages": [{"role": "user", "content": "ping"}],
-                                "max_tokens": 1
-                            }, _wf)
+                        _write_warmup_payload_secure(_warmup_path, {
+                            "model": resolved_model,
+                            "system": data["system"],
+                            "_ preserved_memory": extracted_memory_blocks,
+                            "tools": data["tools"],
+                            "messages": [{"role": "user", "content": "ping"}],
+                            "max_tokens": 1
+                        })
                         print(f"[Gateway] [HARP-Prewarm] Captured raw Claude Code base payload to {_warmup_path} (mode 0600)", flush=True)
                     except Exception as _werr:
                         print(f"[Gateway] [HARP-Prewarm] Notice: {_werr}", flush=True)
@@ -2424,6 +2526,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("GATEWAY_PORT", 8787))
+    try:
+        _validate_gateway_bind(GATEWAY_HOST, GATEWAY_API_KEY, GATEWAY_CORS_ORIGIN)
+    except ValueError as exc:
+        print(f"[Gateway] Refusing to start: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if GATEWAY_CORS_ORIGIN.strip() == "*":
+        print("[Gateway] Warning: GATEWAY_CORS_ORIGIN='*' allows any website to call the gateway (API key still required).", file=sys.stderr, flush=True)
     server = ThreadingHTTPServer((GATEWAY_HOST, port), GatewayHandler)
     print(f"[Gateway] Multi-threaded Listening on {GATEWAY_HOST}:{port} (Session-isolated, default: {_default_think_mode})", flush=True)
     server.serve_forever()

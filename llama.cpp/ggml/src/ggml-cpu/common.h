@@ -57,7 +57,7 @@ static inline int64_t ggml_fa_gqa_blk(
 
 static inline size_t ggml_fa_tiled_scratch_floats(int64_t gqa_blk, int64_t DK, int64_t DV, int64_t pad_f32) {
     return (size_t) (gqa_blk * (GGML_FA_TILE_Q * DK + GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV)
-                     + GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + pad_f32);
+                     + GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + DK + pad_f32);
 }
 
 #ifdef __cplusplus

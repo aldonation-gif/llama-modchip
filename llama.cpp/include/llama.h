@@ -379,6 +379,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool no_moe_repack;   // skip CPU_REPACK for routed MoE tensors so they remain cacheable
     };
 
     struct llama_sampler_seq_config {
@@ -421,7 +422,10 @@ extern "C" {
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        size_t moe_cache_cpu_size;  // CPU-RAM cache in bytes for disk-backed MoE experts read with direct I/O, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        int32_t sf1bit_lmhead_mtp_k; // SF1Bit Stage-2 top-K for draft/MTP head (<0 = auto/env, 0 = off)
+        int32_t sf1bit_lmhead_tgt_k; // SF1Bit Stage-2 top-K for target LM head (<0 = auto/env, 0 = off)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

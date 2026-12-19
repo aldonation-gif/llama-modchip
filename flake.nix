@@ -1,5 +1,5 @@
 {
-  description = "llama.cpp MaxQ inference engine (Qwen4-35B-A3B, SealKV, RouteCrack 2.0, Quantized Split-KV, HARP-Cache v2)";
+  description = "llama.cpp MaxQ inference engine (0-GPU CPU-RAM MoE Cache, Qwen4-35B-A3B, SealKV, RouteCrack 2.0, Quantized Split-KV, HARP-Cache v2)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -39,9 +39,9 @@
       assert lib.assertOneOf "isa" isa ["dispatch" "avx2" "avx512"];
         stdenv.mkDerivation {
           pname = "llama-modchip" + lib.optionalString (!dispatch) "-${isa}";
-          version = "4.1.0";
+          version = "4.2.0";
 
-          # in-repo llama.cpp source tree (llama.cpp b13500 + llama-modchip v4.1.0)
+          # in-repo llama.cpp source tree (llama.cpp b13500 + llama-modchip v4.2.0)
           src = ./llama.cpp;
 
           nativeBuildInputs = [cmake pkg-config];

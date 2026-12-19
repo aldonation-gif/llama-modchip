@@ -6,7 +6,15 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
 #include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -372,10 +380,198 @@ static void ggml_backend_cpu_device_get_memory(ggml_backend_dev_t dev, size_t * 
 #else
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_size = sysconf(_SC_PAGE_SIZE);
-    *total = pages * page_size;
+    size_t phys_total = (pages > 0 && page_size > 0) ? (size_t) pages * (size_t) page_size : 0;
+    size_t phys_avail = SIZE_MAX;
 
-    // "free" system memory is ill-defined, for practical purposes assume that all of it is free:
-    *free = *total;
+#if defined(__linux__)
+    // Respect Linux container / cgroup memory limits (/proc/meminfo + cgroup v2 & v1 hierarchy)
+    // so sysconf(_SC_PHYS_PAGES) does not over-report RAM inside containers and trigger OOM prefetch.
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        size_t mem_free_fallback = SIZE_MAX;
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1 && kb > 0) {
+                const size_t meminfo_total = (size_t) kb * 1024ull;
+                phys_total = phys_total > 0 ? std::min(phys_total, meminfo_total) : meminfo_total;
+            } else if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                phys_avail = (size_t) kb * 1024ull;
+            } else if (sscanf(line, "MemFree: %llu kB", &kb) == 1) {
+                mem_free_fallback = (size_t) kb * 1024ull;
+            }
+        }
+        if (phys_avail == SIZE_MAX && mem_free_fallback != SIZE_MAX) {
+            phys_avail = mem_free_fallback;
+        }
+        fclose(f);
+    }
+
+    auto read_cg_file = [](const std::string & path) -> std::string {
+        std::ifstream f(path);
+        if (!f) {
+            return {};
+        }
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+
+    auto parse_u64 = [](const std::string & s, unsigned long long & out) -> bool {
+        if (s.empty()) {
+            return false;
+        }
+        char * end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (end == s.c_str()) {
+            return false;
+        }
+        out = v;
+        return true;
+    };
+
+    std::vector<std::string> cg_v2_paths;
+    std::vector<std::string> cg_v1_paths;
+    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
+        char line[1024];
+        while (fgets(line, sizeof(line), f)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+                s.pop_back();
+            }
+            const size_t c1 = s.find(':');
+            if (c1 == std::string::npos) {
+                continue;
+            }
+            const size_t c2 = s.find(':', c1 + 1);
+            if (c2 == std::string::npos) {
+                continue;
+            }
+            const std::string ctrls = s.substr(c1 + 1, c2 - c1 - 1);
+            std::string path = s.substr(c2 + 1);
+            if (path.empty()) {
+                path = "/";
+            }
+            if (s.compare(0, 3, "0::") == 0) {
+                cg_v2_paths.push_back(path);
+            } else {
+                // Check comma-separated controller tokens for "memory" (cgroup v1)
+                bool has_mem = false;
+                size_t start = 0;
+                while (start <= ctrls.size()) {
+                    size_t comma = ctrls.find(',', start);
+                    std::string tok = (comma == std::string::npos) ? ctrls.substr(start) : ctrls.substr(start, comma - start);
+                    if (tok == "memory") {
+                        has_mem = true;
+                        break;
+                    }
+                    if (comma == std::string::npos) {
+                        break;
+                    }
+                    start = comma + 1;
+                }
+                if (has_mem) {
+                    cg_v1_paths.push_back(path);
+                }
+            }
+        }
+        fclose(f);
+    }
+    if (cg_v2_paths.empty() && cg_v1_paths.empty()) {
+        cg_v2_paths.push_back("/");
+    }
+
+    bool   has_cg_avail = false;
+    size_t cg_avail_min = SIZE_MAX;
+
+    auto walk_cg_v2 = [&](std::string cg) {
+        while (!cg.empty()) {
+            const std::string dir = (cg == "/") ? "/sys/fs/cgroup" : ("/sys/fs/cgroup" + cg);
+            const std::string max_str = read_cg_file(dir + "/memory.max");
+            unsigned long long limit = 0;
+            if (!max_str.empty() && max_str.compare(0, 3, "max") != 0 && parse_u64(max_str, limit) && limit > 0) {
+                phys_total = phys_total > 0 ? std::min<size_t>(phys_total, (size_t) limit) : (size_t) limit;
+                unsigned long long current = 0;
+                if (parse_u64(read_cg_file(dir + "/memory.current"), current)) {
+                    size_t file_cache = 0;
+                    std::istringstream stat_ss(read_cg_file(dir + "/memory.stat"));
+                    std::string key;
+                    unsigned long long val = 0;
+                    while (stat_ss >> key >> val) {
+                        if (key == "file") {
+                            file_cache = (size_t) val;
+                            break;
+                        }
+                    }
+                    const size_t used = (size_t) current > file_cache ? (size_t) current - file_cache : 0;
+                    const size_t cg_avail = (size_t) limit > used ? (size_t) limit - used : 0;
+                    cg_avail_min = std::min(cg_avail_min, cg_avail);
+                    has_cg_avail = true;
+                }
+            }
+            if (cg == "/") {
+                break;
+            }
+            const size_t pos = cg.find_last_of('/');
+            cg = (pos == std::string::npos || pos == 0) ? "/" : cg.substr(0, pos);
+        }
+    };
+
+    auto walk_cg_v1 = [&](std::string cg) {
+        // cgroup v1 unlimited sentinel is ~LONG_MAX (0x7ffffffffffff000)
+        constexpr unsigned long long k_v1_unlimited = (1ULL << 60);
+        while (!cg.empty()) {
+            const std::string dir = (cg == "/") ? "/sys/fs/cgroup/memory" : ("/sys/fs/cgroup/memory" + cg);
+            const std::string lim_str = read_cg_file(dir + "/memory.limit_in_bytes");
+            unsigned long long limit = 0;
+            if (parse_u64(lim_str, limit) && limit > 0 && limit < k_v1_unlimited) {
+                phys_total = phys_total > 0 ? std::min<size_t>(phys_total, (size_t) limit) : (size_t) limit;
+                unsigned long long usage = 0;
+                if (parse_u64(read_cg_file(dir + "/memory.usage_in_bytes"), usage)) {
+                    size_t cache = 0;
+                    bool have_total_cache = false;
+                    std::istringstream stat_ss(read_cg_file(dir + "/memory.stat"));
+                    std::string key;
+                    unsigned long long val = 0;
+                    while (stat_ss >> key >> val) {
+                        if (key == "total_cache") {
+                            cache = (size_t) val;
+                            have_total_cache = true;
+                            break;
+                        } else if (key == "cache" && !have_total_cache) {
+                            cache = (size_t) val;
+                        }
+                    }
+                    const size_t used = (size_t) usage > cache ? (size_t) usage - cache : 0;
+                    const size_t cg_avail = (size_t) limit > used ? (size_t) limit - used : 0;
+                    cg_avail_min = std::min(cg_avail_min, cg_avail);
+                    has_cg_avail = true;
+                }
+            }
+            if (cg == "/") {
+                break;
+            }
+            const size_t pos = cg.find_last_of('/');
+            cg = (pos == std::string::npos || pos == 0) ? "/" : cg.substr(0, pos);
+        }
+    };
+
+    for (const auto & p : cg_v2_paths) {
+        walk_cg_v2(p);
+    }
+    for (const auto & p : cg_v1_paths) {
+        walk_cg_v1(p);
+    }
+#endif
+
+    *total = phys_total;
+
+    size_t avail = (phys_avail != SIZE_MAX) ? phys_avail : *total;
+#if defined(__linux__)
+    if (has_cg_avail) {
+        avail = std::min(avail, cg_avail_min);
+    }
+#endif
+    *free = std::min(avail, *total);
 #endif // _WIN32
 
     GGML_UNUSED(dev);
@@ -534,9 +730,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_SSM_CONV:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type &&
                    src1->type == GGML_TYPE_F32;
-        case GGML_OP_GATED_DELTA_NET:
-            // modchip: the CPU GDN kernels (fused passes, row split, state written to the cache) read F32 q, k and v only
-            return src0->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:

@@ -628,9 +628,14 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_size      = 0;     // device cache size in bytes for MoE experts kept in CPU/disk, split among GPUs like layers (or CPU-RAM cache on 0-GPU hosts)
+    size_t moe_cache_cpu_size  = 0;     // CPU-RAM cache size in bytes for disk-backed MoE experts read with direct I/O
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+
+    int32_t sf1bit_lmhead_mtp_k = -1;   // SF1Bit Stage-2 candidate budget for draft/MTP head (<0 = auto/env)
+    int32_t sf1bit_lmhead_tgt_k = -1;   // SF1Bit Stage-2 candidate budget for target LM head (<0 = auto/env)
+    int32_t nt_stream_max_b     =  1;   // Smart-L3 max batch size B for non-temporal weight streaming
 
     // parameters set by the user, which moe_cache_fit keeps
     struct {

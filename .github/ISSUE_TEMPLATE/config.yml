@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "💬 Questions & ideas (GitHub Discussions)"
+    url: https://github.com/synchopate/llama-modchip/discussions
+    about: "Ask usage questions, propose ideas, and discuss hardware or presets here instead of opening an issue."
+  - name: "❓ FAQ"
+    url: https://github.com/synchopate/llama-modchip/blob/main/FAQ.md
+    about: "Check the FAQ before opening a bug report."
+  - name: "🔒 Security vulnerability (private)"
+    url: https://github.com/synchopate/llama-modchip/blob/main/SECURITY.md
+    about: "Do not report vulnerabilities in a public issue. Follow SECURITY.md to report privately via GitHub."

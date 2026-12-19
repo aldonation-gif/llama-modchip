@@ -744,7 +744,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        bool no_moe_repack)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -1136,6 +1137,21 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+    this->no_moe_repack = no_moe_repack;
+
+    if (!no_alloc && this->no_moe_repack && !this->use_mmap) {
+        size_t ram_free = 0;
+        size_t ram_total = 0;
+        if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+        }
+        if (ram_total > 0 && this->n_bytes > ram_total) {
+            LLAMA_LOG_WARN("%s: oversized model (%.2f GiB > %.2f GiB RAM) with CPU MoE cache cannot disable mmap; forcing use_mmap=true\n",
+                __func__, (double) this->n_bytes / (double) GiB, (double) ram_total / (double) GiB);
+            this->use_mmap = true;
+            this->use_direct_io = false;
+        }
+    }
 }
 
 std::string llama_model_loader::get_arch_name() const {
@@ -1375,11 +1391,18 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
-static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta, ggml_op op, const buft_list_t * buft_list) {
+static ggml_backend_buffer_type_t select_weight_buft(
+        const llama_hparams & hparams, ggml_tensor * tensor, const ggml_tensor * scale_meta,
+        ggml_op op, const buft_list_t * buft_list, bool skip_cpu_extra = false) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
         ggml_backend_dev_t cur_dev = cur.first;
         ggml_backend_buffer_type_t cur_buft = cur.second;
+        if (skip_cpu_extra && cur_dev != nullptr &&
+                ggml_backend_dev_type(cur_dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                cur_buft != ggml_backend_dev_buffer_type(cur_dev)) {
+            continue;
+        }
         if (weight_buft_supported(hparams, tensor, scale_meta, op, cur_buft, cur_dev)) {
             return cur_buft;
         }
@@ -1602,6 +1625,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // Avoid repacking routed MoE experts (MUL_MAT_ID) into anonymous CPU extra buffers (CPU_REPACK)
+        // when CPU MoE cache is enabled (no_moe_repack) or when an mmap'd model exceeds physical RAM,
+        // keeping dense, attention, MLA, shared expert, and output weights on CPU_REPACK.
+        bool skip_cpu_extra = false;
+        if (op == GGML_OP_MUL_MAT_ID) {
+            if (no_moe_repack) {
+                skip_cpu_extra = true;
+            } else if (use_mmap) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_dev != nullptr) {
+                    size_t ram_free = 0;
+                    size_t ram_total = 0;
+                    ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+                    if (ram_total > 0 && n_bytes > ram_total) {
+                        skip_cpu_extra = true;
+                    }
+                }
+            }
+        }
+
         // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
@@ -1610,7 +1653,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu, skip_cpu_extra);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
@@ -1631,7 +1674,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
-            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
+            buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list, skip_cpu_extra);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }

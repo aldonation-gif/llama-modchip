@@ -18,7 +18,7 @@
     "prefix_matched_top5_agreement_pct": 99.42,
     "reference_model": {
       "label": "DeepSeek-V4-Flash-0731-MaxQ-Fractal-v2.5.3",
-      "server_model_id": "/opt/models/deepseek-v4/lcc/DeepSeek-V4-Flash-0731-MaxQ-Fractal-00001-of-00003.gguf",
+      "server_model_id": "DeepSeek-V4-Flash-0731-MaxQ-Fractal-00001-of-00003.gguf",
       "model_file": "DeepSeek-V4-Flash-0731-MaxQ-Fractal-00001-of-00003.gguf",
       "model_sha256": "0ae64076077f88f5750d7e78403bbf0304a386c86912a47655eb3aaf627d2ce4",
       "num_probes": 32,
@@ -28,7 +28,7 @@
     },
     "candidate_model": {
       "label": "DeepSeek-V4-Flash-0731-Abliterated-Fractal",
-      "server_model_id": "/opt/models/deepseek-v4/lcc/DeepSeek-V4-Flash-0731-Abliterated-Fractal-00001-of-00003.gguf",
+      "server_model_id": "DeepSeek-V4-Flash-0731-Abliterated-Fractal-00001-of-00003.gguf",
       "model_file": "DeepSeek-V4-Flash-0731-Abliterated-Fractal-00001-of-00003.gguf",
       "model_sha256": "69b5bf614a56c119670b1b9535b71e46987e917928fbf09ac4631c3d202ef87f",
       "num_probes": 32,
@@ -158,7 +158,7 @@
         "probe": "Go_Context_Cancel",
         "kld_nats": 0.208256,
         "matched_prefix_steps": 1,
-        "ref_top1": "\u53d6\u6d88",
+        "ref_top1": "取消",
         "cand_top1": " cancel",
         "top1_match": false,
         "top5_match": true

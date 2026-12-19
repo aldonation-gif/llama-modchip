@@ -1,0 +1,374 @@
+diff --git a/ggml/src/ggml-cpu/sf1bit_lmhead.h b/ggml/src/ggml-cpu/sf1bit_lmhead.h
+--- a/ggml/src/ggml-cpu/sf1bit_lmhead.h
++++ b/ggml/src/ggml-cpu/sf1bit_lmhead.h
+@@ -65,12 +65,32 @@
+ #define GGML_SF1BIT_MAX_BATCH 16
+ #define GGML_SF1BIT_CACHE_SLOTS 2
+ 
++// Forced Stage-2 special/EOG/control token pinning (value-encoded in dst->op_params[4..13], zero ABI break):
++//   op_params[4..11] : up to 8 explicit pinned token IDs (e.g. EOS/EOT/EOM/is_eog)
++//   op_params[12]    : pin_range_beg (start of high contiguous special/control block)
++//   op_params[13]    : (0x51u << 24) | (pin_lo_cnt << 14) | (pin_range_len << 4) | n_pin_ids
++//   If op_params[13] lacks version tag 0x51u (legacy caller), defaults to pinning [0, min(256, V)).
++#define GGML_SF1BIT_PIN_VER        0x51u
++#define GGML_SF1BIT_MAX_PIN_IDS    8
++#define GGML_SF1BIT_MAX_PIN_LO     256
++#define GGML_SF1BIT_MAX_PIN_RANGE  256
++#define GGML_SF1BIT_MAX_PIN_TOTAL  (GGML_SF1BIT_MAX_PIN_IDS + GGML_SF1BIT_MAX_PIN_LO + GGML_SF1BIT_MAX_PIN_RANGE)
++#define GGML_SF1BIT_MAX_STAGE2     (GGML_SF1BIT_MAX_K + GGML_SF1BIT_MAX_PIN_TOTAL)
++
+ typedef struct {
+     float   score;
+     int32_t id;
+ } sf1bit_cand_t;
+ 
+ typedef struct {
++    int32_t lo_cnt;   // force-pin [0, lo_cnt)
++    int32_t rng_beg;  // force-pin [rng_beg, rng_end), strictly disjoint from [0, lo_cnt)
++    int32_t rng_end;
++    int32_t n_ids;    // explicit pinned IDs strictly disjoint from both ranges
++    int32_t ids[GGML_SF1BIT_MAX_PIN_IDS];
++} sf1bit_pin_t;
++
++typedef struct {
+     const void     * src0_data;
+     uint64_t         content_hash;
+     int64_t          D;          // ne00 (e.g. 2048 or 4096)
+@@ -95,7 +115,7 @@
+     sf1bit_cand_t  * thr_cands;  // [GGML_SF1BIT_MAX_BATCH * thr_cap * GGML_SF1BIT_MAX_K]
+     int              thr_cap;
+     int32_t          thr_counts[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_THREADS];
+-    int32_t          glob_ids[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_K];
++    int32_t          glob_ids[GGML_SF1BIT_MAX_BATCH][GGML_SF1BIT_MAX_STAGE2];
+     int32_t          glob_n[GGML_SF1BIT_MAX_BATCH];
+ } sf1bit_cache_t;
+ 
+@@ -610,6 +630,82 @@
+ #endif
+ }
+ 
++static inline void sf1bit_decode_pins(
++        const struct ggml_tensor * dst,
++        int64_t V,
++        sf1bit_pin_t * out) {
++    out->lo_cnt  = 0;
++    out->rng_beg = 0;
++    out->rng_end = 0;
++    out->n_ids   = 0;
++
++    // Protected by g_sf1bit_mtx (called only on ith == 0).
++    static int pin_enabled = -1;
++    if (pin_enabled < 0) {
++        const char * env_pin = getenv("MODCHIP_SF1BIT_PIN");
++        if (env_pin && (strcmp(env_pin, "0") == 0 || strcmp(env_pin, "off") == 0 || strcmp(env_pin, "OFF") == 0)) {
++            pin_enabled = 0;
++        } else {
++            pin_enabled = 1;
++        }
++    }
++    if (!pin_enabled || V <= 0) {
++        return;
++    }
++
++    const uint32_t hdr = (uint32_t) ggml_get_op_params_i32(dst, 13);
++    const uint32_t ver = (hdr >> 24) & 0xFFu;
++    if (ver != GGML_SF1BIT_PIN_VER) {
++        // Safe default for legacy callers that only populate op_params[14..15]:
++        // pin low special/control token IDs [0, min(256, V)) so EOS/control tokens are never dropped.
++        out->lo_cnt = (V < GGML_SF1BIT_MAX_PIN_LO) ? (int32_t) V : GGML_SF1BIT_MAX_PIN_LO;
++        return;
++    }
++
++    int32_t n_ids   = (int32_t) (hdr & 0xFu);
++    int32_t rng_len = (int32_t) ((hdr >> 4) & 0x3FFu);
++    int32_t lo_cnt  = (int32_t) ((hdr >> 14) & 0x3FFu);
++
++    if (n_ids > GGML_SF1BIT_MAX_PIN_IDS)     n_ids   = GGML_SF1BIT_MAX_PIN_IDS;
++    if (rng_len > GGML_SF1BIT_MAX_PIN_RANGE) rng_len = GGML_SF1BIT_MAX_PIN_RANGE;
++    if (lo_cnt > GGML_SF1BIT_MAX_PIN_LO)     lo_cnt  = GGML_SF1BIT_MAX_PIN_LO;
++    if ((int64_t) lo_cnt > V)                lo_cnt  = (int32_t) V;
++    out->lo_cnt = lo_cnt;
++
++    if (rng_len > 0) {
++        int32_t rb = ggml_get_op_params_i32(dst, 12);
++        if (rb >= 0 && (int64_t) rb < V) {
++            int64_t re = (int64_t) rb + (int64_t) rng_len;
++            if (re > V) re = V;
++            if (rb < lo_cnt) rb = lo_cnt;
++            if ((int64_t) rb < re) {
++                out->rng_beg = rb;
++                out->rng_end = (int32_t) re;
++            }
++        }
++    }
++
++    for (int32_t k = 0; k < n_ids; ++k) {
++        const int32_t id = ggml_get_op_params_i32(dst, 4 + k);
++        if (id < 0 || (int64_t) id >= V) {
++            continue;
++        }
++        if (id < out->lo_cnt || (id >= out->rng_beg && id < out->rng_end)) {
++            continue;
++        }
++        int dup = 0;
++        for (int32_t j = 0; j < out->n_ids; ++j) {
++            if (out->ids[j] == id) {
++                dup = 1;
++                break;
++            }
++        }
++        if (!dup) {
++            out->ids[out->n_ids++] = id;
++        }
++    }
++}
++
+ static bool ggml_sf1bit_try_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -628,6 +724,9 @@
+     const struct ggml_tensor * src0 = dst->src[0];
+     const struct ggml_tensor * src1 = dst->src[1];
+ 
++    if (dst->src[2] != NULL || dst->src[3] != NULL) {
++        return false;
++    }
+     if (src0->extra != NULL || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
+         return false;
+     }
+@@ -1007,8 +1106,15 @@
+     ggml_barrier(params->threadpool);
+ 
+     // Step 3: Thread 0 merges per-thread heaps into global top-K_top candidates per token
++    //         and appends any force-pinned special/EOG/control tokens not already in top-K_top
++    //         (strictly unique IDs -> zero duplicate Stage-2 vec_dot work and zero write races).
+     if (ith == 0) {
+         sf1bit_cand_t merged[GGML_SF1BIT_MAX_K];
++        sf1bit_pin_t  pin;
++        sf1bit_decode_pins(dst, V, &pin);
++        const int32_t rng_len = pin.rng_end - pin.rng_beg;
++        const int32_t n_pin_total = pin.lo_cnt + rng_len + pin.n_ids;
++
+         for (int64_t b = 0; b < B; ++b) {
+             int msz = 0;
+             for (int t = 0; t < nth; ++t) {
+@@ -1018,10 +1124,50 @@
+                     sf1bit_heap_push(merged, &msz, K_top, tc[i].score, tc[i].id);
+                 }
+             }
+-            c->glob_n[b] = msz;
+             for (int i = 0; i < msz; ++i) {
+                 c->glob_ids[b][i] = merged[i].id;
+             }
++            if (n_pin_total > 0) {
++                uint64_t pin_seen[(GGML_SF1BIT_MAX_PIN_TOTAL + 63) / 64];
++                memset(pin_seen, 0, sizeof(pin_seen));
++                for (int i = 0; i < msz; ++i) {
++                    const int32_t id = merged[i].id;
++                    int32_t pidx = -1;
++                    if (id >= 0 && id < pin.lo_cnt) {
++                        pidx = id;
++                    } else if (id >= pin.rng_beg && id < pin.rng_end) {
++                        pidx = pin.lo_cnt + (id - pin.rng_beg);
++                    } else {
++                        for (int32_t k = 0; k < pin.n_ids; ++k) {
++                            if (id == pin.ids[k]) {
++                                pidx = pin.lo_cnt + rng_len + k;
++                                break;
++                            }
++                        }
++                    }
++                    if (pidx >= 0) {
++                        pin_seen[pidx >> 6] |= (1ULL << (pidx & 63));
++                    }
++                }
++                for (int32_t v = 0; v < pin.lo_cnt; ++v) {
++                    if ((pin_seen[v >> 6] & (1ULL << (v & 63))) == 0ULL) {
++                        c->glob_ids[b][msz++] = v;
++                    }
++                }
++                for (int32_t u = 0; u < rng_len; ++u) {
++                    const int32_t pidx = pin.lo_cnt + u;
++                    if ((pin_seen[pidx >> 6] & (1ULL << (pidx & 63))) == 0ULL) {
++                        c->glob_ids[b][msz++] = pin.rng_beg + u;
++                    }
++                }
++                for (int32_t k = 0; k < pin.n_ids; ++k) {
++                    const int32_t pidx = pin.lo_cnt + rng_len + k;
++                    if ((pin_seen[pidx >> 6] & (1ULL << (pidx & 63))) == 0ULL) {
++                        c->glob_ids[b][msz++] = pin.ids[k];
++                    }
++                }
++            }
++            c->glob_n[b] = msz;
+         }
+     }
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <mutex>
+ #include <numeric>
+ #include <random>
+ #include <sstream>
+@@ -2017,6 +2018,156 @@
+         const bool is_mtp_graph = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+         const int k_top = is_mtp_graph ? cfg.mtp_k : cfg.tgt_k;
+         if (k_top > 0) {
++            // Force-pin EOG/EOS/control/special tokens into Stage-2 exact scoring via value-encoded
++            // op_params[4..13] (zero ABI break, RPC-safe, O(1) cached per vocab).
++            struct sf1bit_pin_spec_t {
++                const llama_vocab * vocab   = nullptr;
++                int32_t             n_vocab = 0;
++                int32_t             eos     = LLAMA_TOKEN_NULL;
++                int32_t             eot     = LLAMA_TOKEN_NULL;
++                int32_t             eom     = LLAMA_TOKEN_NULL;
++                int32_t             bos     = LLAMA_TOKEN_NULL;
++                int32_t             op[10]  = { 0 };
++            };
++            static std::mutex        sf1bit_pin_mtx;
++            static sf1bit_pin_spec_t sf1bit_pin_cache[4];
++            static int               sf1bit_pin_next = 0;
++
++            const llama_vocab & vocab = model.vocab;
++            const int32_t w_vocab = (int32_t) std::min<int64_t>(w->ne[1], INT32_MAX);
++            const bool has_vocab  = (vocab.get_type() != LLAMA_VOCAB_TYPE_NONE && vocab.n_tokens() > 0);
++            const int32_t n_vocab = has_vocab ? std::min<int32_t>((int32_t) vocab.n_tokens(), w_vocab) : w_vocab;
++            const int32_t tok_eos = has_vocab ? vocab.token_eos() : LLAMA_TOKEN_NULL;
++            const int32_t tok_eot = has_vocab ? vocab.token_eot() : LLAMA_TOKEN_NULL;
++            const int32_t tok_eom = has_vocab ? vocab.token_eom() : LLAMA_TOKEN_NULL;
++            const int32_t tok_bos = has_vocab ? vocab.token_bos() : LLAMA_TOKEN_NULL;
++
++            int32_t pin_op[10] = { 0 };
++            bool found = false;
++            {
++                std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
++                for (const auto & e : sf1bit_pin_cache) {
++                    if (e.vocab == &vocab && e.n_vocab == n_vocab &&
++                        e.eos == tok_eos && e.eot == tok_eot && e.eom == tok_eom && e.bos == tok_bos) {
++                        std::memcpy(pin_op, e.op, sizeof(pin_op));
++                        found = true;
++                        break;
++                    }
++                }
++            }
++            if (!found) {
++                int32_t lo_cnt  = std::min<int32_t>(has_vocab ? 64 : 256, n_vocab);
++                int32_t rng_beg = 0;
++                int32_t rng_len = 0;
++                int32_t n_ids   = 0;
++
++                if (has_vocab) {
++                    std::vector<int32_t> eog_ids;
++                    auto push_unique = [](std::vector<int32_t> & v, int32_t id, int32_t lim) {
++                        if (id >= 0 && id < lim && std::find(v.begin(), v.end(), id) == v.end()) {
++                            v.push_back(id);
++                        }
++                    };
++                    push_unique(eog_ids, tok_eos, n_vocab);
++                    push_unique(eog_ids, tok_eot, n_vocab);
++                    push_unique(eog_ids, tok_eom, n_vocab);
++
++                    std::vector<int32_t> hi_special;
++                    for (int32_t id = 0; id < n_vocab; ++id) {
++                        const bool is_eog = vocab.is_eog(id);
++                        if (is_eog) {
++                            push_unique(eog_ids, id, n_vocab);
++                        }
++                        const bool is_spec = is_eog ||
++                            ((vocab.is_control(id) || vocab.is_user_defined(id)) && !vocab.is_unused(id));
++                        if (!is_spec) {
++                            continue;
++                        }
++                        if (id < 256) {
++                            if (id + 1 > lo_cnt) {
++                                lo_cnt = id + 1;
++                            }
++                        } else {
++                            hi_special.push_back(id);
++                        }
++                    }
++
++                    if (!hi_special.empty()) {
++                        int32_t anchor = -1;
++                        for (int32_t id : eog_ids) {
++                            if (id >= lo_cnt) {
++                                anchor = id;
++                                break;
++                            }
++                        }
++                        size_t best_i = 0;
++                        size_t best_cnt = 0;
++                        bool   best_has_anchor = false;
++                        size_t j = 0;
++                        for (size_t i = 0; i < hi_special.size(); ++i) {
++                            while (j < hi_special.size() && hi_special[j] - hi_special[i] < 256) {
++                                ++j;
++                            }
++                            const size_t cnt = j - i;
++                            const bool has_anchor = (anchor >= 0 && hi_special[i] <= anchor && hi_special[j - 1] >= anchor);
++                            if ((has_anchor && !best_has_anchor) ||
++                                (has_anchor == best_has_anchor && cnt > best_cnt)) {
++                                best_has_anchor = has_anchor;
++                                best_cnt = cnt;
++                                best_i = i;
++                            }
++                        }
++                        if (best_cnt > 0) {
++                            const int32_t win_beg = hi_special[best_i];
++                            const int32_t win_end = hi_special[best_i + best_cnt - 1] + 1;
++                            rng_beg = win_beg;
++                            rng_len = std::min<int32_t>(256, win_end - win_beg);
++                        }
++                    }
++
++                    auto in_ranges = [&](int32_t id) {
++                        return id < lo_cnt || (rng_len > 0 && id >= rng_beg && id < rng_beg + rng_len);
++                    };
++                    for (int32_t id : eog_ids) {
++                        if (n_ids < 8 && !in_ranges(id)) {
++                            pin_op[n_ids++] = id;
++                        }
++                    }
++                    for (int32_t id : hi_special) {
++                        if (n_ids >= 8) break;
++                        if (!in_ranges(id)) {
++                            bool dup = false;
++                            for (int32_t k = 0; k < n_ids; ++k) {
++                                if (pin_op[k] == id) { dup = true; break; }
++                            }
++                            if (!dup) {
++                                pin_op[n_ids++] = id;
++                            }
++                        }
++                    }
++                }
++
++                pin_op[8] = rng_beg;
++                pin_op[9] = (int32_t) ((0x51u << 24) |
++                                       (((uint32_t) lo_cnt  & 0x3FFu) << 14) |
++                                       (((uint32_t) rng_len & 0x3FFu) << 4)  |
++                                       ((uint32_t)  n_ids   & 0xFu));
++
++                std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
++                sf1bit_pin_spec_t & dst_slot = sf1bit_pin_cache[sf1bit_pin_next];
++                sf1bit_pin_next = (sf1bit_pin_next + 1) & 3;
++                dst_slot.vocab   = &vocab;
++                dst_slot.n_vocab = n_vocab;
++                dst_slot.eos     = tok_eos;
++                dst_slot.eot     = tok_eot;
++                dst_slot.eom     = tok_eom;
++                dst_slot.bos     = tok_bos;
++                std::memcpy(dst_slot.op, pin_op, sizeof(pin_op));
++            }
++
++            for (int k = 0; k < 10; ++k) {
++                res->op_params[4 + k] = pin_op[k];
++            }
+             res->op_params[14] = k_top;
+             res->op_params[15] = 0x5F1B1701;
+         }

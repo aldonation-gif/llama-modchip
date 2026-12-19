@@ -1,6 +1,6 @@
 # `llama-modchip v4.1.0` 3-Tier Quality, Signal Precision & `RouteCrack 2.0` Parity Gate
 
-- **Release:** `v4.1.0` (Zero-Collision `ggml` ABI `41..45` · Unified `llama.cpp/` tree on `llama.cpp @ 3a4d30417` / `b13148`)
+- **Release:** `v4.2.0` (Zero-Collision `ggml` ABI `41..45` & `143` · Unified [`patches/llama-modchip-v4.2.0.patch`](../patches/llama-modchip-v4.2.0.patch) on `llama.cpp @ 0e66caddc` / `b13449`, with `SF1Bit` EOS/EOM pinning natively baked; quality gate suite anchored on `v3.1.1`/`v3.4.0` and preserved in `v4.2.0`)
 - **Target Flagship Fleet:**
   - **64 GB & 32 GB Tiers — `Qwen3.8-Flash-Next`** (`176.5B` total / `5B` active, `48` blocks: `36` Gated DeltaNet + `12` GQA + `512` routed experts + `320M`-row PLE + `blk.48` NextN MTP)
   - **64 GB Tier (`284B`) — `DeepSeek-V4-Flash-0731-MaxQ-v4`** (`284.33B` total / `13.17B` active, `43` MLA + `256+1s` MoE layers, unpruned `Top-6`, 100% donor-free standard `ggml` tensor types; requires `llama-modchip v3.1.1+` loader for `ConeCollapse` `ffn_down_exps.bias`)
@@ -20,7 +20,7 @@
 
 | `ggml` Enum ID | Symbol (`ggml.h`) | Effective `bpw` | Bytes / 64 W | Direct `BF16` SQNR | Cosine Sim vs. `BF16` | Backends |
 | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
-| `41` | `GGML_TYPE_Q1_0` *(Upstream)* | `1.250` | `10.0 B` | *RaBitQ PLE* | — | AVX-512 / AVX2 / Metal / CUDA |
+| `41` | `GGML_TYPE_Q1_0` *(Upstream)* | `1.250` | `10.0 B` | *Subspace PLE* | — | AVX-512 / AVX2 / Metal / CUDA |
 | `42` | `GGML_TYPE_Q2_0` *(Upstream)* | `2.250` | `18.0 B` | *Signed-scale* | — | AVX-512 / AVX2 / Metal / CUDA |
 | `43` | `GGML_TYPE_F8_E4M3` *(Upstream)* | `8.000` | `64.0 B` | *FP8 E4M3* | — | Upstream intact |
 | **`44`** | **`GGML_TYPE_FRACTAL_64`** *(Modchip)* | **`3.750`** | **`30.0 B`** | **`17.75 dB`** (`+1.45 dB` vs `Q3_K`) | **`99.15%`** | AVX-512 / AVX2 / NEON / **Apple Metal** |
@@ -37,28 +37,28 @@ Evaluated on `40 × 512` blind `wiki-alt.txt` chunks (`0.000000%` 8-gram and 13-
 | Checkpoint | Exact LLM Bytes (`GiB`) | Trunk + PLE (`GiB`) | Built-In MTP | `Mean PPL(Q) ± SE` | `Mean KLD ± SE` | `Median KLD` | `Same Top-1 (%)` | Peak `VmHWM` (`-c 32768`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`MaxQ-64GB`** *(64 GB Flagship)* | **`57,969,748,352 B`** (`53.99 GiB`) | `43.26 + 10.73` (`512/512` exps) | **Yes (`blk.48`)** | **`3.4325 ± 0.0708`** *(`3.4383` repack)* | **`0.4971 ± 0.0099`** | **`0.1060`** | **`78.314 ± 0.408%`** | **`45.08 GiB`** *(`< 60.0 GiB` cgroup)* |
-| **`MaxQ-64GB-Abliterated`** *(`v3.0-r2` Heretic-2)* | **`57,969,748,352 B`** (`53.99 GiB`) | `43.26 + 10.73` (`27` edited + MTP) | **Yes (`blk.48`)** | *`0.0818` KLD vs. base (`0/100` refusals)* | *(`1,058 / 1,085` bit-identical)* | — | — | **`46.34 GiB`** *(`RssAnon = 2.31 GiB`)* |
+| **`MaxQ-64GB-Abliterated`** *(Opt-In)* | **`57,969,748,352 B`** (`53.99 GiB`) | `43.26 + 10.73` (`+MTP`) | **Yes (`blk.48`)** | *`0.0818` KLD vs. base (`0/100` refusals)* | *(`1,058` trunk bit-identical)* | — | — | **`46.34 GiB`** *(`RssAnon = 2.31 GiB`)* |
 | `ISTA-DASLab GSQ-RCO-Coder-IQ1_M` | `58,408,584,928 B` (`54.40 GiB`) | `27.58 + 26.82` (`256/512` pruned) | No | `5.0916 ± 0.1214` | `0.9302 ± 0.0156` | `0.2964` | `69.382 ± 0.456%` | `38.55 GiB` (`--no-repack`) |
 | **`MaxQ-32GB`** *(32 GB Default)* | **`38,341,683,424 B`** (`35.71 GiB`) | **`24.98 + 10.73`** (`512/512` exps) | **Yes (`blk.48`)** | **`5.8120 ± 0.1402`** *(`5.8041` repack)* | **`1.0069 ± 0.0149`** | **`0.3986`** | **`66.275 ± 0.468%`** | **`26.91–27.44 GiB <= 28.5 GiB`** |
-| **`MaxQ-32GB-Abliterated`** *(`v3.0-r2` Heretic-2)* | **`38,341,683,424 B`** (`35.71 GiB`) | **`24.98 + 10.73`** (`32` edited + MTP) | **Yes (`blk.48`)** | *`0.0818` KLD vs. base (`0/100` refusals)* | *(`1,095 / 1,127` bit-identical)* | — | — | **`28.40 GiB <= 28.5 GiB`** |
+| **`MaxQ-32GB-Abliterated`** *(Opt-In)* | **`38,341,683,424 B`** (`35.71 GiB`) | **`24.98 + 10.73`** (`+MTP`) | **Yes (`blk.48`)** | *`0.0818` KLD vs. base (`0/100` refusals)* | *(`1,095` trunk bit-identical)* | — | — | **`28.40 GiB <= 28.5 GiB`** |
 
-- **`MaxQ-64GB` vs. Competitor (`~54 GiB` Class):** Compressing the `320M`-row PLE table from `26.82 GiB` (`IQ4_NL`) to `10.73 GiB` (`PCA-Wiener D=256 + RaBitQ Q1_0`) reinvests `+16.09 GiB` into `512/512` unpruned experts, `FP64 Woodbury DualGram Q2_0`, and built-in `blk.48` MTP — yielding **`-1.6591` PPL**, **`-46.6%` Mean KLD**, **`-64.3%` Median KLD**, and **`+8.93 pp` Top-1 agreement** vs. `ISTA-DASLab GSQ-RCO-Coder-IQ1_M` (note: a coder-tuned `256/512`-pruned checkpoint evaluated on general Wikipedia `wiki-alt.txt`) while `0.41 GiB` smaller.
-- **`MaxQ-32GB` Cold-Cache Cgroup v2 Certification:** Passes cold-cache Linux Cgroup v2 (`drop_caches=3`, `Cached=0.3 GiB`, `memory.max = 28.5 GiB`, `MemorySwapMax = 0`, `oom_kill = 0`, `n = 3` cold restarts in [`results/qwen38_32gb_cgroup28g_v311.json`](results/qwen38_32gb_cgroup28g_v311.json)) at **`28.08 GiB VmHWM` / `28.26 GiB` cgroup peak** (`26.11` / `26.79 GiB` `N=1`, `pgsteal = 0`, `cg.file = 25.14 GiB` out of `35.71 GiB` on disk — proving **`> 10.5 GiB` PLE stays lazily unfaulted**; `14.58 ± 0.32 tok/s` `RouteCrack 2.0` vs `10.00 ± 0.01` `N=1`; `26.91–27.44 GiB` in shorter-context gate; `0 / 18` third-party HF `Qwen3.8` GGUFs fit under `28.5 GiB`). Note that `MaxQ-32GB` applies 42-layer `ConeCollapse` width pruning (`K=640->512` with `ffn_down_exps.bias`, requiring `llama-modchip v3.1.1+`) and trades quality (`5.8120` PPL, `1.0069` KLD vs. `3.4325` / `0.4971` on 64 GB) to fit 32 GB RAM. At `1.63 bpw`, run with `--temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 0.2 --repeat-penalty 1.05` (automated by `./modchip`) for loop-free generation.
+- **`MaxQ-64GB` vs. Competitor (`~54 GiB` Class):** Compressing the `320M`-row PLE table from `26.82 GiB` (`IQ4_NL`) to `10.73 GiB` (`subspace-compressed Q1_0`) reinvests `+16.09 GiB` into `512/512` unpruned experts, calibration-optimized `Q2_0`, and built-in `blk.48` MTP — yielding **`-1.6591` PPL**, **`-46.6%` Mean KLD**, **`-64.3%` Median KLD**, and **`+8.93 pp` Top-1 agreement** vs. `ISTA-DASLab GSQ-RCO-Coder-IQ1_M` (note: a coder-tuned `256/512`-pruned checkpoint evaluated on general Wikipedia `wiki-alt.txt`) while `0.41 GiB` smaller.
+- **`MaxQ-32GB` Cold-Cache Cgroup v2 Verification:** Passes cold-cache Linux Cgroup v2 (`drop_caches=3`, `Cached=0.3 GiB`, `memory.max = 28.5 GiB`, `MemorySwapMax = 0`, `oom_kill = 0`, `n = 3` cold restarts in [`results/qwen38_32gb_cgroup28g_v311.json`](results/qwen38_32gb_cgroup28g_v311.json)) at **`28.08 GiB VmHWM` / `28.26 GiB` cgroup peak** (`26.11` / `26.79 GiB` `N=1`, `pgsteal = 0`, `cg.file = 25.14 GiB` out of `35.71 GiB` on disk — proving **`> 10.5 GiB` PLE stays lazily unfaulted**; `14.58 ± 0.32 tok/s` `RouteCrack 2.0` vs `10.00 ± 0.01` `N=1`; `26.91–27.44 GiB` in shorter-context gate; `0 / 18` third-party HF `Qwen3.8` GGUFs fit under `28.5 GiB`). Note that `MaxQ-32GB` applies 42-layer `ConeCollapse` width pruning (`K=640->512` with `ffn_down_exps.bias`, requiring `llama-modchip v3.1.1+`) and trades quality (`5.8120` PPL, `1.0069` KLD vs. `3.4325` / `0.4971` on 64 GB) to fit 32 GB RAM. At `1.63 bpw`, run with `--temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 0.2 --repeat-penalty 1.05` (automated by `./modchip`) for loop-free generation.
 - **`--repack` Equivalence Gate:** `batch = 1` `--repack` vs. `--no-repack` yields **`KLD = 0.00000 ± 0.00000`** with `RssAnon` reduced `5.4×` (`9.81 GiB -> 1.81 GiB`) via zero-copy 3D MoE `mmap` preservation.
 
 ---
 
-## 3. `RouteCrack 2.0` (`v3.1.1`) Throughput, Cold-Cache Cgroup v2 Suite, & Target Parity
+## 3. `RouteCrack 2.0` (`v3.1.1` / `v4.1.0`) Throughput, Cold-Cache Cgroup v2 Suite, & Target Parity
 
 Verified across all three flagship families (`T = 0`, 16 Zen 5 cores, `0 GPU`, `74.0 GiB` container): uncapped single-run `W1–W4` head-to-head logs in `benchmarks/results/*_routecrack2_v31.json`, plus **all four cold-cache Linux Cgroup v2 (`drop_caches=3`, `Cached=0.3 GiB`, `MemorySwapMax=0`, `oom_kill=0`, `n = 3` independent cold restarts each) JSONs**:
-- **Certified strictly below cap (`pgsteal = 0`, `workingset_refault = 0`):**
+- **Verified strictly below cap (`pgsteal = 0`, `workingset_refault = 0`):**
   - [`results/qwen38_64gb_cgroup60g_v311.json`](results/qwen38_64gb_cgroup60g_v311.json) (`60.0 GiB` cap): `N=1` **`8.78 ± 0.02`** (`46.53 GiB` cg.peak) vs `RC2` **`15.64 ± 0.05 tok/s`** (`W1 22.00 ± 0.19`, `48.35 GiB` cg.peak)
   - [`results/qwen38_32gb_cgroup28g_v311.json`](results/qwen38_32gb_cgroup28g_v311.json) (`28.5 GiB` cap): `N=1` **`10.00 ± 0.01`** (`26.79 GiB` cg.peak) vs `RC2` **`14.58 ± 0.32 tok/s`** (`W1 15.31`, `28.26 GiB` cg.peak — tight `0.24 GiB` headroom at 32K, `>10.5 GiB` PLE unfaulted)
 - **Near-cap boundary (`~0.22 GiB` refault):**
   - [`results/nemotron_16gb_cgroup15g_v311.json`](results/nemotron_16gb_cgroup15g_v311.json) (`15.0 GiB` cap, `N=1`): **`22.64 ± 0.03 tok/s`** (`~15.03 GiB` needed, `55,521–59,708` refaulted pages = `0.22 GiB` refault — borderline fit at `15.0 GiB`; higher than earlier unpinned `-t 15 --poll 0` `15.10 t/s` `llama-bench` gate due to pinned `16C` `taskset` + `q8_0/q4_0` KV)
-- **Exceeds cap at `-c 32768` (OOM-free via continuous host-ZFS-ARC-backed file reclaim; bare-metal throughput unverified):**
-  - [`results/dsv4_64gb_cgroup60g_v311.json`](results/dsv4_64gb_cgroup60g_v311.json) (`60.0 GiB` cap): requires `~60.3–60.7 GiB` (`>= 61 GiB` free RAM for zero refaults); completes OOM-free via `10.7–30.7 GiB`/run ZFS-ARC-backed file reclaim (`8.88 ± 0.25` RC2 / `7.68 ± 0.01` N=1)
-  - [`results/nemotron_16gb_cgroup15g_v311.json`](results/nemotron_16gb_cgroup15g_v311.json) (`15.0 GiB` cap, `RC2`): requires `~15.75 GiB` (`>= 16 GiB` free RAM for zero refaults); completes OOM-free via `8.4–9.2 GiB`/run ZFS-ARC-backed file reclaim (`26.28 ± 0.19`)
+- **Exceeds cap at `-c 32768` (OOM-free via continuous parent host page-cache-backed file reclaim; bare-metal throughput unverified):**
+  - [`results/dsv4_64gb_cgroup60g_v311.json`](results/dsv4_64gb_cgroup60g_v311.json) (`60.0 GiB` cap): requires `~60.3–60.7 GiB` (`>= 61 GiB` free RAM for zero refaults); completes OOM-free via `10.7–30.7 GiB`/run parent host page-cache reclaim (`8.88 ± 0.25` RC2 / `7.68 ± 0.01` N=1)
+  - [`results/nemotron_16gb_cgroup15g_v311.json`](results/nemotron_16gb_cgroup15g_v311.json) (`15.0 GiB` cap, `RC2`): requires `~15.75 GiB` (`>= 16 GiB` free RAM for zero refaults); completes OOM-free via `8.4–9.2 GiB`/run parent host page-cache reclaim (`26.28 ± 0.19`)
 
 | Flagship Checkpoint | Pure `N=1` (`none`) | `v3.0` Default | **`RouteCrack 2.0` (`v3.1.1`)** | `W1` / `W2` / `W3` / `W4` (`tok/s`) | Accept (`Mean Len`) | Exact Token Match vs. `N=1` (`T=0`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -81,7 +81,7 @@ Built 100% donor-free from `deepseek-ai/DeepSeek-V4-Flash-0731` (`7872f01b1d1fe2
 | `antirez` `IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-0731` | `80.76 GiB` | No (`96 GB+`) | `5.5484 ± 0.0762` | `5.6025 ± 0.0377` |
 | `unsloth` `UD-IQ1_S` | `76.87 GiB` | No (`96 GB+`) | — | `5.9734` |
 | `AtomicChat` `AD-IQ1_M` | `65.42 GiB` | No (`>64 GiB` OOM) | — | `6.3813` |
-| **`Synchopate` `MaxQ-v4-0731` *(100% Donor-Free Default)*** | **`57.99 GiB`** | `~60.5 GiB` WS (needs `>= 61G` free; `60G` cg OOM-free via ARC reclaim, [`JSON`](results/dsv4_64gb_cgroup60g_v311.json)) | **`6.8026 ± 0.0977`** | **`6.8592 ± 0.0482`** (`Mean KLD = 0.6485`, `Median = 0.1838`, `Top-1 = 73.283%`; [`log`](results/atomicchat_wikialt_ctx5632_51c_dsv4_maxq_v4.log)) |
+| **`Synchopate` `MaxQ-v4-0731` *(100% Donor-Free Default)*** | **`57.99 GiB`** | `~60.5 GiB` WS (needs `>= 61G` free; `60G` cg OOM-free via page-cache reclaim, [`JSON`](results/dsv4_64gb_cgroup60g_v311.json)) | **`6.8026 ± 0.0977`** | **`6.8592 ± 0.0482`** (`Mean KLD = 0.6485`, `Median = 0.1838`, `Top-1 = 73.283%`; [`log`](results/atomicchat_wikialt_ctx5632_51c_dsv4_maxq_v4.log)) |
 | `Synchopate` `MaxQ-Fractal-0731` *(Historical `v2.5.3`)* | `56.93 GiB` | `74 GiB` host (`58.13 GiB` `VmRSS`; legacy) | `7.3180 ± 0.1039` | `7.2977 ± 0.0504` (`Mean KLD = 0.7400`, `Top-1 = 70.397%`; [`log`](results/atomicchat_wikialt_ctx5632_51c_dsv4_maxq_fractal.log)) |
 | `DevQuasar` `Q2_K` *(uncalibrated outlier)* | `95.99 GiB` | No (`128 GB+`) | `9.4237 ± 0.1402` | `9.1127 ± 0.0647` |
 
@@ -91,7 +91,7 @@ Built 100% donor-free from `deepseek-ai/DeepSeek-V4-Flash-0731` (`7872f01b1d1fe2
 
 ## 5. `NVIDIA-Nemotron-3.5-30B-A3B` (`16 GB` Tier — `VQ3-64`, `Fractal-64`, & `MaxQ-16GB`)
 
-### Blind `wiki-alt.txt` (`40 × 512`), True-`BF16` `WikiText-2` (`12,288` tok), & Cgroup Certification
+### Blind `wiki-alt.txt` (`40 × 512`), True-`BF16` `WikiText-2` (`12,288` tok), & Cgroup Verification
 
 | `Nemotron-3.5-30B-A3B` Checkpoint | `ggml` ABI | Disk Size | Blind `wiki-alt` `PPL` (`Mean KLD` vs `MXFP4`) | `WikiText-2` `PPL ± σ` (`12,288` tok) | KLD vs. True `BF16` (`Step-0` / Matched) | Gate / Cgroup Verdict |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |

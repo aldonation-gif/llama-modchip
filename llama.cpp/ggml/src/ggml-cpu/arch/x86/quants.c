@@ -1080,12 +1080,9 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     // Main loop
     for (; ib < nb; ++ib) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from weight streaming pollution
         if (nt_pf && ib + 4 < nb) {
-            _mm_prefetch((const char *)&x[ib + 4], _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[ib + 4], _MM_HINT_NTA);
         }
-#endif
         /* Compute combined scale for the block */
         const __m256 d = _mm256_set1_ps( GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d) );
 
@@ -1421,9 +1418,9 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     for (; ib + 1 < nb; ib += 2) {
         if (ib + 6 < nb) {
             if (nt_pf) {
-                _mm_prefetch((const char *)&x[ib + 6], _MM_HINT_NTA);
+                _mm_prefetch((const char *) &x[ib + 6], _MM_HINT_NTA);
             }
-            _mm_prefetch((const char *)&y[ib + 6], _MM_HINT_T0);
+            _mm_prefetch((const char *) &y[ib + 6], _MM_HINT_T0);
         }
         const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
         const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
@@ -1733,12 +1730,9 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     // Main loop
     for (; ib < nb; ++ib) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from weight streaming pollution
         if (nt_pf && ib + 4 < nb) {
-            _mm_prefetch((const char *)&x[ib + 4], _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[ib + 4], _MM_HINT_NTA);
         }
-#endif
         /* Compute combined scale for the block */
         const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
 
@@ -2229,14 +2223,11 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from Q6_K weight streaming
         if (nt_pf && i + 2 < nb) {
-                _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 128, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 192, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64,  _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 128, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 192, _MM_HINT_NTA);
         }
-#endif
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
@@ -2437,14 +2428,11 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     uint32_t aux[3];
 
     for (int i = 0; i < nb; ++i) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from Q6_K weight streaming
         if (nt_pf && i + 2 < nb) {
-                _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 128, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 192, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64,  _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 128, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 192, _MM_HINT_NTA);
         }
-#endif
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
 
@@ -2726,14 +2714,11 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m128 acc_m = _mm_setzero_ps();
 
    for (int i = 0; i < nb; ++i) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from Q6_K weight streaming
         if (nt_pf && i + 2 < nb) {
-                _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 128, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 192, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64,  _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 128, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 192, _MM_HINT_NTA);
         }
-#endif
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
         const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
@@ -2925,9 +2910,9 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     for (int i = 0; i < nb; ++i) {
         if (nt_pf && i + 2 < nb) {
-            _mm_prefetch((const char *)&x[i + 2], _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 128, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2],       _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64,  _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 128, _MM_HINT_NTA);
         }
         const uint8_t * GGML_RESTRICT q5 = x[i].qs;
         const int8_t  * GGML_RESTRICT q8 = y[i].qs;
@@ -3147,14 +3132,11 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-#if defined(__AVX2__) || defined(__AVX512F__)
-        // RouteCrack Non-Temporal prefetch: protect L3 KV cache from Q6_K weight streaming
         if (nt_pf && i + 2 < nb) {
-                _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 128, _MM_HINT_NTA);
-            _mm_prefetch((const char *)&x[i + 2] + 192, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64,  _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 128, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 192, _MM_HINT_NTA);
         }
-#endif
 
         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
 
@@ -3440,7 +3422,7 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         if (nt_pf && i + 2 < nb) {
-                _mm_prefetch((const char *)&x[i + 2] + 64, _MM_HINT_NTA);
+            _mm_prefetch((const char *) &x[i + 2] + 64, _MM_HINT_NTA);
         }
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
         const uint16_t * GGML_RESTRICT q2 = x[i].qs;
@@ -4862,6 +4844,7 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     sumf = hsum_float_8(_mm256_add_ps(accum1, accum2));
 
 #elif defined __AVX2__
+    const bool nt_pf = ggml_cpu_nt_stream_active;
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
@@ -4870,6 +4853,9 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     __m256 accum1 = _mm256_setzero_ps();
     __m256 accum2 = _mm256_setzero_ps();
     for (; ib + 1 < nb; ib += 2) {
+        if (nt_pf && ib + 6 < nb) {
+            _mm_prefetch((const char *) &x[ib + 6], _MM_HINT_NTA);
+        }
         const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
         const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
         const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)y[ib + 0].qs);

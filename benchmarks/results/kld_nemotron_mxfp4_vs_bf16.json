@@ -28,7 +28,7 @@
     },
     "candidate_model": {
       "label": "NVIDIA-Nemotron-3.5-30B-A3B-Fractal-MXFP4",
-      "server_model_id": "/opt/models/nemotron/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-MXFP4.gguf",
+      "server_model_id": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-MXFP4.gguf",
       "model_file": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-MXFP4.gguf",
       "model_sha256": "76ec27ae3fd90c42a75ef6716dbc914a64e24a4b5c85ec915017fcbe570667eb",
       "num_probes": 32,
@@ -248,8 +248,8 @@
         "probe": "Compiler_SSA_Phi",
         "kld_nats": 5e-06,
         "matched_prefix_steps": 7,
-        "ref_top1": "\ufffd",
-        "cand_top1": "\ufffd",
+        "ref_top1": "�",
+        "cand_top1": "�",
         "top1_match": true,
         "top5_match": true
       },

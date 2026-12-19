@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1973,13 +1974,182 @@ static void llama_sf1bit_k(int & mtp_k, int & tgt_k, bool & configured) {
     configured = cfg.configured;
 }
 
-void llama_sf1bit_mark(ggml_tensor * mm, bool is_mtp_graph, int default_k) {
+// modchip 4.2: the EOG/EOS/control/special tokens pinned into the Stage-2 exact scoring of a 1-bit screened head,
+// value-encoded in op_params[4..13] (see sf1bit_decode_pins in ggml-cpu/sf1bit_lmhead.h); w_rows = rows of the head
+static void llama_sf1bit_pins(const llama_vocab * vocab_p, int64_t w_rows, int32_t pin_op[10]) {
+    // Force-pin EOG/EOS/control/special tokens into Stage-2 exact scoring via value-encoded
+    // op_params[4..13] (zero ABI break, O(1) cached per vocab).
+    struct sf1bit_pin_spec_t {
+        const llama_vocab * vocab   = nullptr;
+        int32_t             n_vocab = 0;
+        int32_t             eos     = LLAMA_TOKEN_NULL;
+        int32_t             eot     = LLAMA_TOKEN_NULL;
+        int32_t             eom     = LLAMA_TOKEN_NULL;
+        int32_t             bos     = LLAMA_TOKEN_NULL;
+        int32_t             op[10]  = { -1, -1, -1, -1, -1, -1, -1, -1, 0, 0 };
+    };
+    static std::mutex        sf1bit_pin_mtx;
+    static sf1bit_pin_spec_t sf1bit_pin_cache[4];
+    static int               sf1bit_pin_next = 0;
+
+    const int32_t w_vocab = (int32_t) std::min<int64_t>(w_rows, INT32_MAX);
+    const bool has_vocab  = (vocab_p != nullptr && vocab_p->get_type() != LLAMA_VOCAB_TYPE_NONE && vocab_p->n_tokens() > 0);
+    const int32_t n_vocab = has_vocab ? std::min<int32_t>((int32_t) vocab_p->n_tokens(), w_vocab) : w_vocab;
+    const int32_t tok_eos = has_vocab ? vocab_p->token_eos() : LLAMA_TOKEN_NULL;
+    const int32_t tok_eot = has_vocab ? vocab_p->token_eot() : LLAMA_TOKEN_NULL;
+    const int32_t tok_eom = has_vocab ? vocab_p->token_eom() : LLAMA_TOKEN_NULL;
+    const int32_t tok_bos = has_vocab ? vocab_p->token_bos() : LLAMA_TOKEN_NULL;
+
+    static const int32_t pin_none[10] = { -1, -1, -1, -1, -1, -1, -1, -1, 0, 0 };
+    std::memcpy(pin_op, pin_none, sizeof(pin_none));
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
+        for (const auto & e : sf1bit_pin_cache) {
+            if (e.vocab == vocab_p && e.n_vocab == n_vocab &&
+                e.eos == tok_eos && e.eot == tok_eot && e.eom == tok_eom && e.bos == tok_bos) {
+                std::memcpy(pin_op, e.op, 10 * sizeof(int32_t));
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        int32_t lo_cnt  = std::min<int32_t>(has_vocab ? 64 : 256, n_vocab);
+        int32_t rng_beg = 0;
+        int32_t rng_len = 0;
+        int32_t n_ids   = 0;
+
+        if (has_vocab) {
+            std::vector<int32_t> eog_ids;
+            auto push_unique = [](std::vector<int32_t> & v, int32_t id, int32_t lim) {
+                if (id >= 0 && id < lim && std::find(v.begin(), v.end(), id) == v.end()) {
+                    v.push_back(id);
+                }
+            };
+            push_unique(eog_ids, tok_eos, n_vocab);
+            push_unique(eog_ids, tok_eot, n_vocab);
+            push_unique(eog_ids, tok_eom, n_vocab);
+
+            std::vector<int32_t> hi_special;
+            for (int32_t id = 0; id < n_vocab; ++id) {
+                const bool is_eog = vocab_p->is_eog(id);
+                if (is_eog) {
+                    push_unique(eog_ids, id, n_vocab);
+                }
+                const bool is_spec = is_eog ||
+                    ((vocab_p->is_control(id) || vocab_p->is_user_defined(id)) && !vocab_p->is_unused(id));
+                if (!is_spec) {
+                    continue;
+                }
+                if (id < 256) {
+                    if (id + 1 > lo_cnt) {
+                        lo_cnt = id + 1;
+                    }
+                } else {
+                    hi_special.push_back(id);
+                }
+            }
+
+            if (!hi_special.empty()) {
+                int32_t anchor = -1;
+                for (int32_t id : eog_ids) {
+                    if (id >= lo_cnt) {
+                        anchor = id;
+                        break;
+                    }
+                }
+                size_t best_i = 0;
+                size_t best_cnt = 0;
+                bool   best_has_anchor = false;
+                size_t j = 0;
+                for (size_t i = 0; i < hi_special.size(); ++i) {
+                    while (j < hi_special.size() && hi_special[j] - hi_special[i] < 256) {
+                        ++j;
+                    }
+                    const size_t cnt = j - i;
+                    const bool has_anchor = (anchor >= 0 && hi_special[i] <= anchor && hi_special[j - 1] >= anchor);
+                    if ((has_anchor && !best_has_anchor) ||
+                        (has_anchor == best_has_anchor && cnt > best_cnt)) {
+                        best_has_anchor = has_anchor;
+                        best_cnt = cnt;
+                        best_i = i;
+                    }
+                }
+                if (best_cnt > 0) {
+                    const int32_t win_beg = hi_special[best_i];
+                    const int32_t win_end = hi_special[best_i + best_cnt - 1] + 1;
+                    rng_beg = win_beg;
+                    rng_len = std::min<int32_t>(256, win_end - win_beg);
+                }
+            }
+
+            auto in_ranges = [&](int32_t id) {
+                return id >= 0 && (id < lo_cnt || (rng_len > 0 && id >= rng_beg && id < rng_beg + rng_len));
+            };
+            for (int32_t id : eog_ids) {
+                if (id >= 0 && id < n_vocab && n_ids < 8 && !in_ranges(id)) {
+                    pin_op[n_ids++] = id;
+                }
+            }
+            for (int32_t id : hi_special) {
+                if (n_ids >= 8) {
+                    break;
+                }
+                if (id >= 0 && id < n_vocab && !in_ranges(id)) {
+                    bool dup = false;
+                    for (int32_t k = 0; k < n_ids; ++k) {
+                        if (pin_op[k] == id) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        pin_op[n_ids++] = id;
+                    }
+                }
+            }
+        }
+
+        pin_op[8] = rng_beg;
+        pin_op[9] = (int32_t) ((0x51u << 24) |
+                               (((uint32_t) lo_cnt  & 0x3FFu) << 14) |
+                               (((uint32_t) rng_len & 0x3FFu) << 4)  |
+                               ((uint32_t)  n_ids   & 0xFu));
+
+        std::lock_guard<std::mutex> lk(sf1bit_pin_mtx);
+        sf1bit_pin_spec_t & dst_slot = sf1bit_pin_cache[sf1bit_pin_next];
+        sf1bit_pin_next = (sf1bit_pin_next + 1) & 3;
+        dst_slot.vocab   = vocab_p;
+        dst_slot.n_vocab = n_vocab;
+        dst_slot.eos     = tok_eos;
+        dst_slot.eot     = tok_eot;
+        dst_slot.eom     = tok_eom;
+        dst_slot.bos     = tok_bos;
+        std::memcpy(dst_slot.op, pin_op, 10 * sizeof(int32_t));
+    }
+}
+
+void llama_sf1bit_mark(ggml_tensor * mm, bool is_draft_head, int default_k, const llama_cparams * cparams,
+        const llama_vocab * vocab) {
     int mtp_k = 0;
     int tgt_k = 0;
     bool configured = false;
     llama_sf1bit_k(mtp_k, tgt_k, configured);
-    const int k_top = !configured ? default_k : is_mtp_graph ? mtp_k : tgt_k;
+    int k_top = !configured ? default_k : is_draft_head ? mtp_k : tgt_k;
+    // --sf1bit-lmhead / llama_context_params::sf1bit_lmhead_{mtp,tgt}_k (< 0 = not set)
+    if (cparams) {
+        const int32_t k_param = is_draft_head ? cparams->sf1bit_lmhead_mtp_k : cparams->sf1bit_lmhead_tgt_k;
+        if (k_param >= 0) {
+            k_top = k_param;
+        }
+    }
     if (k_top > 0 && mm->op == GGML_OP_MUL_MAT) {
+        int32_t pin_op[10];
+        llama_sf1bit_pins(vocab, mm->src[0]->ne[1], pin_op);
+        for (int k = 0; k < 10; ++k) {
+            mm->op_params[4 + k] = pin_op[k];
+        }
         mm->op_params[14] = k_top;
         mm->op_params[15] = 0x5F1B1701;
     }
@@ -2000,13 +2170,27 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     // Universal Stockfish 2-stage 1-bit sign-screen LM head for giant-vocab models (V >= 65536).
     // Controlled via `--sf1bit-lmhead off|mtp|both|Km:Kt` (env: LLAMA_MODCHIP_SF1BIT) or
-    // MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT. Zero effect on LoRA, prefill (B > 16), or small vocabs.
+    // MODCHIP_SF1BIT_MTP / MODCHIP_SF1BIT_TGT / llama_context_params::sf1bit_lmhead_{mtp,tgt}_k.
+    const bool is_other_output = (cparams.ctx_other != nullptr && w == llama_get_model(cparams.ctx_other)->output);
     if ((!loras || loras->empty()) &&
         res->op == GGML_OP_MUL_MAT &&
+        res->src[2] == nullptr && res->src[3] == nullptr &&
         w->ne[1] >= 65536 &&
         cur_mm->ne[1] <= 16 &&
-        (w == model.output || std::strcmp(w->name, "output.weight") == 0 || std::strstr(w->name, "shared_head.head") != nullptr)) {
-        llama_sf1bit_mark(res, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+        (w == model.output || is_other_output ||
+         std::strcmp(w->name, "output.weight") == 0 ||
+         std::strstr(w->name, "shared_head.head") != nullptr)) {
+        // Masked-diffusion DFlash/DSpark draft heads predict from <MASK> embeddings with flat
+        // hidden states where low-K 1-bit sign screening drops draft acceptance by 12-23 pp.
+        // Keep their borrowed output.weight exact while still accelerating MTP, Eagle3, and target heads.
+        const bool is_dflash_draft = (model.arch == LLM_ARCH_DFLASH || is_other_output);
+        const bool is_draft_head   = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
+                                      cparams.ctx_other != nullptr ||
+                                      model.arch == LLM_ARCH_DFLASH ||
+                                      model.arch == LLM_ARCH_EAGLE3);
+        if (!is_dflash_draft) {
+            llama_sf1bit_mark(res, is_draft_head, 0, &cparams, &model.vocab);
+        }
     }
 
     for (const auto & lora : *loras) {
@@ -2313,6 +2497,7 @@ ggml_tensor * llm_graph_context::build_ffn(
     ggml_tensor * tmp = nullptr;
     if (up && !gate && !up_b &&
         (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+        hparams.relu_clamp == 0.0f &&
         modchip_sparse_up::is_dense_enabled() &&
         cur->ne[1] >= 1 && cur->ne[1] <= modchip_sparse_up::max_batch() &&
         cur->ne[2] == 1 && cur->ne[3] == 1 &&
@@ -2645,6 +2830,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         modchip_ink2::fusion_enabled(9) &&
         (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) &&
         !modchip_ink2::moe_prune_env_active() &&
+        !hparams.router_bias_on_logits &&
         modchip_ink2::tensor_on_cpu(probs_in ? probs_in : gate_inp) &&
         modchip_ink2::tensor_on_cpu(exp_probs_b) &&
         modchip_ink2::tensor_on_cpu(down_exps) &&
@@ -2846,6 +3032,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             // separate gate and up path
             if (!has_gate && up_exps && !up_exps_b && mm_ids == nullptr &&
                 (type_op == LLM_FFN_RELU_SQR || type_op == LLM_FFN_RELU) &&
+                hparams.relu_clamp == 0.0f &&
                 modchip_sparse_up::is_enabled() &&
                 cur->ne[1] == 1 &&
                 ids->ne[1] >= 1 && ids->ne[1] <= modchip_sparse_up::max_batch() &&
@@ -3058,6 +3245,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
+
+    if (moe_cache != nullptr && cache.slots == nullptr) {
+        moe_cache->build_prefill_release(*this, il, experts);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -3959,7 +4150,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = inp->mctx;
 
-    modchip_sealkv_layer * skv = (!cparams.training && kq_b == nullptr && mask == nullptr && k_cur && v_cur && inp->self_attn_mask.raw)
+    auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+    const auto & kv_rows = inp->self_attn_mask.rows;
+
+    modchip_sealkv_layer * skv = (!cparams.training && kq_b == nullptr && k_cur && v_cur && kq_mask)
                                ? mctx_cur->get_sealkv(il) : nullptr;
 
     ggml_tensor * cur = nullptr;
@@ -3973,8 +4167,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 ctx0, gf, skv,
                 q_cur, k_cur, v_cur,
                 inp->get_k_idxs(),
-                inp->self_attn_mask.raw,
-                inp->self_attn_mask.rows,
+                kq_mask,
+                kv_rows,
                 sinks,
                 kq_scale,
                 hparams.f_max_alibi_bias,
@@ -4020,9 +4214,6 @@ ggml_tensor * llm_graph_context::build_attn(
             k = mctx_cur->get_k(ctx0, il);
             v = mctx_cur->get_v(ctx0, il);
         }
-
-        auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-        const auto & kv_rows = inp->self_attn_mask.rows;
 
         cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
                 mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

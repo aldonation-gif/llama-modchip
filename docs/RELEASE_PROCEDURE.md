@@ -16,6 +16,7 @@
 
 ## Gate 1 — In-Repo Engine Source, ABI Enum & Header Sync
 1. The engine source is the plain-file [`llama.cpp/`](../llama.cpp/) tree (upstream `ggml-org/llama.cpp @ <commit>` with llama-modchip merged in); no patch is applied at build time. Update it by merging the new upstream commit into the engine branch and replacing the tree (`git read-tree --prefix=llama.cpp/`), then record `upstream_llama_cpp.{commit,build_number}` in `release_manifest.json` and the build scripts.
+   The tree is also kept as patch layers ([`patches/fork/README.md`](../patches/fork/README.md)): llama-modchip's patches byte-identical (`patch_file` / `patch_sha256` in `release_manifest.json`, superseded ones under `patches/archive/`), the upstream bump (`0000`), this fork's changes by area. After changing the tree run `python3 scripts/fork_patches.py export`; before a release `python3 scripts/fork_patches.py check` must pass.
 2. Verify byte-for-byte identity between `speculative/cpp/{rc_arbiter_l1.h,rc_predictor.h,rc_routecrack2.h,rc_stockfish.h,rc_trie_v2.h}` and their `llama.cpp/common/rc_*.h` copies.
 3. Verify [`scripts/gguf_tensor_type.py`](../scripts/gguf_tensor_type.py) `GGML_TYPES` matches `llama.cpp/ggml/include/ggml.h` for **every** enum ID (`0..45+`).
 

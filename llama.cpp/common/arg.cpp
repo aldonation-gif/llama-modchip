@@ -1212,6 +1212,9 @@ static void add_rpc_devices(const std::string & servers) {
     }
     for (const auto & server : rpc_servers) {
         auto reg = ggml_backend_rpc_add_server_fn(server.c_str());
+        if (!reg) {
+            throw std::invalid_argument("failed to connect or authenticate to RPC server: " + server);
+        }
         ggml_backend_register(reg);
     }
 }
@@ -2533,7 +2536,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--sf1bit-lmhead"}, "MODE",
         "Stockfish 2-stage 1-bit sign-screen LM head for giant-vocab models V>=65536 (off, mtp, both, or Km:Kt; default: off)",
-        [](common_params & /*params*/, const std::string & value) {
+        [](common_params & params, const std::string & value) {
+            int mtp_k = 0;
+            int tgt_k = 0;
+            if (value == "mtp") {
+                mtp_k = 128;
+                tgt_k = 0;
+            } else if (value == "both" || value == "on" || value == "1") {
+                mtp_k = 128;
+                tgt_k = 256;
+            } else if (value == "off" || value == "0") {
+                mtp_k = 0;
+                tgt_k = 0;
+            } else {
+                int km = 0, kt = 0;
+                if (std::sscanf(value.c_str(), "%d:%d", &km, &kt) == 2) {
+                    mtp_k = km > 0 ? km : 0;
+                    tgt_k = kt > 0 ? kt : 0;
+                } else if (std::sscanf(value.c_str(), "%d", &km) == 1 && km > 0) {
+                    mtp_k = km;
+                    tgt_k = 0;
+                } else {
+                    throw std::invalid_argument("invalid value for --sf1bit-lmhead (expected off, mtp, both, or Km:Kt)");
+                }
+            }
+            params.sf1bit_lmhead_mtp_k = mtp_k;
+            params.sf1bit_lmhead_tgt_k = tgt_k;
 #ifdef _WIN32
             _putenv_s("LLAMA_MODCHIP_SF1BIT", value.c_str());
 #else
@@ -2559,7 +2587,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--nt-stream-max-b"}, "N",
         "max batch size B for non-temporal weight streaming on CPU (default: 1 = Smart L3 protection on single-token decode while preserving B>=2 verify reuse)",
-        [](common_params & /*params*/, int value) {
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value for --nt-stream-max-b");
+            }
+            params.nt_stream_max_b = value;
             std::string s = std::to_string(value);
 #ifdef _WIN32
             _putenv_s("LLAMA_NT_STREAM_MAX_B", s.c_str());
@@ -2956,7 +2988,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        "MoE expert cache size in MiB (split among GPUs like --tensor-split, or used as a bounded CPU-RAM cache on 0-GPU hosts) (default: 0, disabled)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
@@ -2964,6 +2996,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-cpu-mib"}, "N",
+        "CPU-RAM cache size in MiB for disk-backed MoE experts read with direct I/O on 0-GPU or CPU-layer hosts (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_cpu_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),

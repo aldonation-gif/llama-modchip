@@ -1257,7 +1257,9 @@ void common_moe_cache_fit(common_params & params) {
     const auto & keep = params.moe_cache_fit_keep;
 
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+    const bool spec_rc2  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_ROUTECRACK2) != params.speculative.types.end();
+    const bool spec_mtp  = spec_rc2 || std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     // the memory that the model and its context need with the current params, without allocating it
@@ -1705,10 +1707,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP)   != params.speculative.types.end() ||
-                           std::find(params.speculative.types.begin(), params.speculative.types.end(),
+    const bool spec_rc2  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_ROUTECRACK2) != params.speculative.types.end();
+    const bool spec_mtp  = spec_rc2 || std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     common_params params_dft = common_base_params_to_speculative(params);
 
@@ -2053,6 +2055,9 @@ char * common_get_model_or_exit(int argc, char * argv[]) {
 }
 
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
+    if (!ctx) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
@@ -2169,6 +2174,31 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
+    mparams.no_moe_repack   = params.moe_cache_cpu_size > 0 || (params.moe_cache_size > 0 && (params.n_gpu_layers == 0 || !llama_supports_gpu_offload()));
+    if (params.moe_cache_cpu_size > 0 && !params.no_alloc &&
+        (mparams.load_mode == LLAMA_LOAD_MODE_NONE || mparams.load_mode == LLAMA_LOAD_MODE_DIRECT_IO)) {
+        size_t model_file_bytes = 0;
+        std::error_code ec;
+        for (const std::string & p : params.model.get_paths()) {
+            const auto sz = std::filesystem::file_size(p, ec);
+            if (!ec) {
+                model_file_bytes += (size_t) sz;
+            }
+        }
+        size_t ram_free = 0;
+        size_t ram_total = 0;
+        if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+        }
+        if (ram_total > 0 && model_file_bytes > ram_total) {
+            LOG_WRN("%s: --moe-cache-cpu-mib cannot be combined with --load-mode %s on oversized model (%.2f GiB > %.2f GiB RAM); forcing --load-mode mmap\n",
+                __func__, llama_load_mode_name(mparams.load_mode),
+                (double) model_file_bytes / (1024.0 * 1024.0 * 1024.0),
+                (double) ram_total / (1024.0 * 1024.0 * 1024.0));
+            mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+            params.load_mode  = LLAMA_LOAD_MODE_MMAP;
+        }
+    }
     mparams.no_host         = params.no_host;
 
     if (params.kv_overrides.empty()) {
@@ -2245,7 +2275,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
 
     cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_cpu_size  = params.moe_cache_cpu_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.sf1bit_lmhead_mtp_k = params.sf1bit_lmhead_mtp_k;
+    cparams.sf1bit_lmhead_tgt_k = params.sf1bit_lmhead_tgt_k;
 
     return cparams;
 }

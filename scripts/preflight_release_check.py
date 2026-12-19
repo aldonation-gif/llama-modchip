@@ -62,6 +62,7 @@ OPSEC_FORBIDDEN_PATTERNS: list[tuple[str, str]] = [
     (r"\bsk-[A-Za-z0-9]{20,}\b", "API secret key"),
     (r"(?i)\bproxmox\b", "Hypervisor vendor name (Proxmox)"),
     (r"/usr/share/ollama\b", "Host-specific Ollama storage path"),
+    (r"/opt/models\b", "Internal model store path (/opt/models)"),
 ]
 
 
@@ -86,8 +87,8 @@ def run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> subprocess.CompletedProces
     return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
 
 
-# the vendored engine source (ggml-org/llama.cpp + llama-modchip), skipped by the doc/OPSEC/syntax scans
-VENDORED_PREFIXES = ("llama.cpp/",)
+# the vendored engine source (ggml-org/llama.cpp + llama-modchip) and its patch layers, skipped by the doc/OPSEC/syntax scans
+VENDORED_PREFIXES = ("llama.cpp/", "patches/")
 
 
 def git_tracked_files(include_vendored: bool = False) -> list[Path]:
@@ -166,14 +167,73 @@ def check_version_and_build_parity(manifest: dict[str, Any], g: GateResult) -> N
     src_dir = REPO_ROOT / manifest["source_dir"]
     if not (src_dir / "CMakeLists.txt").exists():
         g.fail(f"Engine source tree missing: {manifest['source_dir']}/CMakeLists.txt")
-    stale = sorted((REPO_ROOT / "patches").glob("**/*.patch")) if (REPO_ROOT / "patches").exists() else []
-    if stale:
-        g.fail(f"Stale patch files (the engine source is in {manifest['source_dir']}/): {[p.name for p in stale]}")
+    # The same tree is kept as patch layers (patches/fork/series): llama-modchip's own patch
+    # byte-identical to its release, then the upstream bump and this fork's patches.
+    _verify_patch_layers(manifest, g)
+
+    # SF1Bit EOS/EOM Stage-2 pinning (v4.2.0) is part of the in-repo engine tree
+    _verify_eos_pin_tree(manifest, g)
+
+    # flake.nix <-> flake.lock coherence (no nix required): a bumped pin with
+    # a stale lock must fail here instead of breaking the Nix build silently.
+    try:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_flake_lock import check_flake_lock
+
+        flake_text = (REPO_ROOT / "flake.nix").read_text(encoding="utf-8")
+        lock = json.loads((REPO_ROOT / "flake.lock").read_text(encoding="utf-8"))
+        for err in check_flake_lock(flake_text, lock):
+            g.fail(err)
+    except Exception as exc:
+        g.fail(f"flake.nix/flake.lock coherence check failed to run: {exc}")
 
 
-# ---------------------------------------------------------------------------
-# Gate 2: ABI Enum Extraction from the In-Repo ggml.h vs gguf_tensor_type.py & Docs
-# ---------------------------------------------------------------------------
+def _verify_patch_layers(manifest: dict[str, Any], g: GateResult) -> None:
+    series = REPO_ROOT / manifest.get("patch_series", "patches/fork/series")
+    if not series.exists():
+        g.fail(f"Missing patch series: {series.relative_to(REPO_ROOT)}")
+        return
+    listed = []
+    for raw in series.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line and not line.startswith("base "):
+            listed.append(line.split()[0])
+    for rel in listed:
+        if not (REPO_ROOT / rel).exists():
+            g.fail(f"{series.relative_to(REPO_ROOT)}: missing patch {rel}")
+    patch_file = manifest.get("patch_file")
+    if patch_file:
+        if patch_file not in listed:
+            g.fail(f"{series.relative_to(REPO_ROOT)}: does not list {patch_file}")
+        p = REPO_ROOT / patch_file
+        want = manifest.get("patch_sha256")
+        if p.exists() and want and sha256_file(p) != want:
+            g.fail(f"{patch_file}: SHA-256 differs from release_manifest.json (llama-modchip's patch must stay byte-identical)")
+    # Full rebuild (fetches upstream): MODCHIP_CHECK_PATCH_LAYERS=1
+    if os.environ.get("MODCHIP_CHECK_PATCH_LAYERS") == "1":
+        res = run_cmd([sys.executable, str(REPO_ROOT / "scripts" / "fork_patches.py"), "check"])
+        if res.returncode != 0:
+            g.fail(f"scripts/fork_patches.py check: {(res.stdout or '').strip()[-400:]}")
+
+
+def _verify_eos_pin_tree(manifest: dict[str, Any], g: GateResult) -> None:
+    """SF1Bit EOS/EOM Stage-2 pinning (llama-modchip v4.2.0) must be in the in-repo engine tree."""
+    src_dir = REPO_ROOT / manifest["source_dir"]
+    required = {
+        "ggml/src/ggml-cpu/sf1bit_lmhead.h": ("sf1bit_pin_t", "op_params[13]", "sf1bit_decode_pins", "id < pin.lo_cnt"),
+        "src/llama-graph.cpp": ("sf1bit_pin_spec_t", "token_eom()", "e.eom == tok_eom", "op_params[4 + k]", "op_params[14] = k_top;"),
+    }
+    for rel, symbols in required.items():
+        p = src_dir / rel
+        if not p.exists():
+            g.fail(f"{manifest['source_dir']}/{rel}: missing (SF1Bit EOS/EOM pinning)")
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for sym in symbols:
+            if sym not in txt:
+                g.fail(f"{manifest['source_dir']}/{rel}: missing SF1Bit EOS/EOM pin symbol '{sym}'")
+
+
 def check_abi_enums(manifest: dict[str, Any], g: GateResult) -> None:
     hdr_rel = f"{manifest['source_dir']}/ggml/include/ggml.h"
     hdr_path = REPO_ROOT / hdr_rel
@@ -328,7 +388,45 @@ def nested_get(data: dict[str, Any], dotted_key: str) -> Any:
     return cur
 
 
+def _is_raw_fs_path(val: str) -> bool:
+    return (
+        val.startswith(("/", "~/"))
+        or "\\" in val
+        or bool(re.match(r"^[A-Za-z]:[/\\]", val))
+    )
+
+
+def _walk_json_paths(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            full = f"{prefix}.{k}" if prefix else str(k)
+            if k in ("server_model_id", "model_path") and isinstance(v, str):
+                hits.append((full, v))
+            else:
+                hits.extend(_walk_json_paths(v, full))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_walk_json_paths(item, f"{prefix}[{idx}]"))
+    return hits
+
+
 def check_benchmarks_vs_docs(manifest: dict[str, Any], g: GateResult) -> None:
+    results_dir = REPO_ROOT / "benchmarks/results"
+    if results_dir.exists():
+        for jp in sorted(results_dir.glob("*.json")):
+            rel_j = jp.relative_to(REPO_ROOT).as_posix()
+            try:
+                raw_j = json.loads(jp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                g.fail(f"{rel_j}: invalid JSON ({exc})")
+                continue
+            for key_path, val in _walk_json_paths(raw_j):
+                if _is_raw_fs_path(val):
+                    g.fail(
+                        f"{rel_j}: '{key_path}' contains raw filesystem path '{val}' (sanitize to filename)"
+                    )
+
     rc2_wkeys = (
         "w1_claude_refactor",
         "w2_claude_multitool_json",
@@ -564,9 +662,14 @@ def check_syntax_and_tests(run_cpp: bool, g: GateResult) -> None:
             g.fail(f"Python syntax error in {py.relative_to(REPO_ROOT)}: {exc}")
 
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    for suite in ("gateway", "kv_cache", "scripts"):
+    for suite, pattern in (
+        ("gateway", "test_*.py"),
+        ("kv_cache", "test_*.py"),
+        ("scripts", "test_*.py"),
+        ("speculative", "test_trust_remote_code.py"),
+    ):
         res = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", suite, "-p", "test_*.py", "-v"],
+            [sys.executable, "-m", "unittest", "discover", "-s", suite, "-p", pattern, "-v"],
             cwd=REPO_ROOT,
             text=True,
             capture_output=True,
@@ -623,6 +726,22 @@ def check_syntax_and_tests(run_cpp: bool, g: GateResult) -> None:
                         run_h = run_cmd([str(harp_bin)])
                         if run_h.returncode != 0:
                             g.fail(f"test_harp_radix failed (rc={run_h.returncode}):\n{run_h.stdout}\n{run_h.stderr}")
+                sf1bit_test = REPO_ROOT / "speculative/cpp/test_sf1bit_pin.cpp"
+                if sf1bit_test.exists():
+                    for label, extra_flags in isa_profiles:
+                        sf_bin = Path(td) / f"test_sf1bit_pin_{label}"
+                        comp_s = run_cmd([
+                            "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                            *extra_flags,
+                            "-fsanitize=address,undefined",
+                            str(sf1bit_test), "-o", str(sf_bin),
+                        ])
+                        if comp_s.returncode != 0:
+                            g.fail(f"C++ compile failed (test_sf1bit_pin {label}):\n{comp_s.stderr.strip()}")
+                            continue
+                        run_s = run_cmd([str(sf_bin)])
+                        if run_s.returncode != 0:
+                            g.fail(f"test_sf1bit_pin ({label}) failed (rc={run_s.returncode}):\n{run_s.stdout}\n{run_s.stderr}")
 
 
 # ---------------------------------------------------------------------------

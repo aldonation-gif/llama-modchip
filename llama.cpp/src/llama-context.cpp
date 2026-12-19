@@ -113,6 +113,20 @@ static void llama_verify_hadamard_graph(
     }
 }
 
+void llama_context::active_ctx_ref::acquire(const llama_model & m, llama_context_type ctx_type, llama_context * ctx_other) {
+    if (!active && ctx_type != LLAMA_CONTEXT_TYPE_MTP && ctx_other == nullptr) {
+        model = &m;
+        model->active_default_contexts.fetch_add(1, std::memory_order_acq_rel);
+        active = true;
+    }
+}
+
+llama_context::active_ctx_ref::~active_ctx_ref() {
+    if (active && model != nullptr) {
+        model->active_default_contexts.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -181,6 +195,9 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+
+    // keep track of independent non-MTP contexts sharing this model (guards mmap MADV_DONTNEED)
+    active_ctx_guard.acquire(model, params.ctx_type, params.ctx_other);
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
@@ -402,7 +419,10 @@ llama_context::llama_context(
     }
 
     cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_cpu_size  = params.moe_cache_cpu_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.sf1bit_lmhead_mtp_k = params.sf1bit_lmhead_mtp_k;
+    cparams.sf1bit_lmhead_tgt_k = params.sf1bit_lmhead_tgt_k;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -616,7 +636,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && cparams.moe_cache_cpu_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -644,8 +664,10 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        const size_t moe_cache_bytes = cparams.moe_cache_cpu_size > 0 ? cparams.moe_cache_cpu_size : cparams.moe_cache_size;
+        const bool   moe_cache_force_cpu = cparams.moe_cache_cpu_size > 0;
+        if (moe_cache_bytes > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, moe_cache_bytes, cparams.moe_cache_cpu_share, moe_cache_force_cpu);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -2980,6 +3002,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
+    if (moe_cache) {
+        moe_cache->flush_mmap_bypass();
+    }
+
     if (mc_decode_timing()) {
         const int64_t mc_exit = ggml_time_us();
         fprintf(stderr, "mc_decode_timing: ctx=%p n_tok=%u since_prev_exit=%.2f pre=%.2f apply=%.2f build=%.2f(reused=%d) alloc=%.2f inputs=%.2f compute=%.2f total=%.2f ms\n",
@@ -3289,7 +3315,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || cparams.moe_cache_cpu_size > 0) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -3537,6 +3563,12 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    // Release bypassed prefill mmap expert pages immediately so multi-ubatch / prompt-only runs
+    // (e.g. llama-bench -p 512 -n 0) keep VmHWM strictly bounded.
+    if (moe_cache) {
+        moe_cache->flush_mmap_bypass();
     }
 
     // stop polling while the other backends wrap up
@@ -4646,6 +4678,10 @@ size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
 
+llama_moe_cache_stats llama_context::moe_cache_stats() const {
+    return moe_cache ? moe_cache->get_stats() : llama_moe_cache_stats{};
+}
+
 //
 // training
 //
@@ -4916,7 +4952,10 @@ llama_context_params llama_context_default_params() {
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
+        /*.moe_cache_cpu_size          =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.sf1bit_lmhead_mtp_k         =*/ -1,
+        /*.sf1bit_lmhead_tgt_k         =*/ -1,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5686,6 +5725,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+llama_moe_cache_stats llama_get_moe_cache_stats(const struct llama_context * ctx) {
+    return ctx->moe_cache_stats();
 }
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {

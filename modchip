@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ♟️ ./modchip — Unified CLI for llama-modchip v4.1.0 (Qwen4 + 16GB / 32GB / 64GB MaxQ)
+# ♟️ ./modchip - Unified CLI for llama-modchip v4.2.0 (0-GPU CPU-RAM MoE Cache + Qwen4 + 16GB / 32GB / 64GB MaxQ)
 # ==============================================================================
 # Usage:
-#   ./modchip setup [args]          # Install unified v4.1.0 engine & select 16GB/32GB/64GB GGUF
-#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v4.1.0 binary (--all-tools adds bench/perplexity/quantize)
-#   ./modchip start [model.gguf]    # Start v4.1.0 CPU/Hybrid Server + Web UI Gateway in background
+#   ./modchip setup [args]          # Install unified v4.2.0 engine & select 16GB/32GB/64GB GGUF
+#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v4.2.0 binary (--all-tools adds bench/perplexity/quantize)
+#   ./modchip start [model.gguf]    # Start v4.2.0 CPU/Hybrid Server + Web UI Gateway in background
 #   ./modchip chat [-p "prompt"]    # Interactive terminal chat with live tok/s & RouteCrack 2.0 telemetry
 #   ./modchip bench                 # Run 2-stage speed test & print shareable CPU scorecard
 #   ./modchip eval [args]           # Run 100-pt Quality, Tool-Calling, Coding & Needle Gate
 #   ./modchip web                   # Open Live Web Chat & Telemetry HUD (http://127.0.0.1:8787)
 #   ./modchip claude [args]         # Launch Claude Code CLI wired to local CPU engine
 #   ./modchip status                # Inspect live server, HugePages & per-UID Modchip SHM
-#   ./modchip checksums             # Print pinned v4.1.0 Fleet GGUF & portable binary SHA-256s
+#   ./modchip cluster <cmd> [args]  # Multi-node CPU/Hybrid cluster (keygen|worker|plan|start|doctor|status|stop)
+#   ./modchip checksums             # Print pinned v4.2.0 Fleet GGUF & portable binary SHA-256s
 #   ./modchip tui                   # Launch interactive Curses TUI controller
 #   ./modchip stop                  # Stop background server & gateway
 # ==============================================================================
@@ -179,13 +180,16 @@ find_any_active_endpoint() {
         return 0
     fi
     if [[ "$GATEWAY_HOST" != "127.0.0.1" ]] && is_port_up "$GATEWAY_PORT" "$GATEWAY_HOST"; then
-        echo "http://${GATEWAY_HOST}:${GATEWAY_PORT}"
+        local gw_ep_host="$GATEWAY_HOST"
+        [[ "$gw_ep_host" == "0.0.0.0" ]] && gw_ep_host="127.0.0.1"
+        echo "http://${gw_ep_host}:${GATEWAY_PORT}"
         return 0
     fi
     for p in "$GATEWAY_PORT" "$SERVER_PORT" 8080 8001; do
         if is_port_up "$p" "$GATEWAY_HOST"; then
             local h="$GATEWAY_HOST"
             [[ "$p" == "$SERVER_PORT" ]] && h="$SERVER_HOST"
+            [[ "$h" == "0.0.0.0" ]] && h="127.0.0.1"
             echo "http://${h}:${p}"
             return 0
         fi
@@ -263,7 +267,10 @@ cmd_start() {
                     echo $! > "$SERVER_PID_FILE"
                 fi
                 if ! is_port_up "$GATEWAY_PORT" "$GATEWAY_HOST"; then
-                    GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" UPSTREAM_BASE="http://${SERVER_HOST}:${SERVER_PORT}" \
+                    local mac_backend_host="$SERVER_HOST"
+                    [[ "$mac_backend_host" == "0.0.0.0" ]] && mac_backend_host="127.0.0.1"
+                    GATEWAY_HOST="$GATEWAY_HOST" GATEWAY_PORT="$GATEWAY_PORT" UPSTREAM_BASE="http://${mac_backend_host}:${SERVER_PORT}" \
+                        LLAMA_BACKEND_URL="http://${mac_backend_host}:${SERVER_PORT}" \
                         nohup "${REPO_ROOT}/apple-silicon/run-gateway.sh" > "${WORKSPACE_DIR}/logs/gateway.log" 2>&1 &
                     echo $! > "$GATEWAY_PID_FILE"
                 fi
@@ -300,7 +307,7 @@ cmd_start() {
 
     if [[ ! -f "$model" ]]; then
         echo -e "${YELLOW}[!] Model file not found at: ${model}${RESET}"
-        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v4.1.0 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
+        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v4.2.0 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
         echo -e "    • Or bring your own GGUF: ${BOLD}./modchip start /path/to/your_model.gguf${RESET}"
         exit 1
     fi
@@ -336,7 +343,7 @@ cmd_start() {
             echo -e "${YELLOW}[!] start_server.sh not found. Running './modchip setup --skip-model --model $model' first...${RESET}"
             "${REPO_ROOT}/install.sh" --skip-model --model "$model"
         fi
-        echo -e "${CYAN}[*] Starting llama-modchip v4.1.0 Engine ($(basename "$model")) in background...${RESET}"
+        echo -e "${CYAN}[*] Starting llama-modchip v4.2.0 Engine ($(basename "$model")) in background...${RESET}"
         SERVER_HOST="${SERVER_HOST}" nohup "${REPO_ROOT}/start_server.sh" "$model" "$@" > "${WORKSPACE_DIR}/logs/server.log" 2>&1 &
         echo $! > "$SERVER_PID_FILE"
         if [[ -n "$explicit_model" ]]; then
@@ -393,13 +400,17 @@ cmd_start() {
     else
         start_gw=1
     fi
+    local gw_pid_launched=""
     if [[ "$start_gw" -eq 1 ]]; then
-        export LLAMA_BACKEND_URL="http://${SERVER_HOST}:${SERVER_PORT}"
+        local backend_host="$SERVER_HOST"
+        [[ "$backend_host" == "0.0.0.0" ]] && backend_host="127.0.0.1"
+        export LLAMA_BACKEND_URL="http://${backend_host}:${SERVER_PORT}"
         export GATEWAY_HOST="${GATEWAY_HOST}"
         export GATEWAY_PORT="${GATEWAY_PORT}"
         echo "${GATEWAY_HOST}" > "$GATEWAY_HOST_FILE"
         nohup python3 "${REPO_ROOT}/gateway/sse_gateway.py" "${GATEWAY_PORT}" > "${WORKSPACE_DIR}/logs/gateway.log" 2>&1 &
-        echo $! > "$GATEWAY_PID_FILE"
+        gw_pid_launched=$!
+        echo "$gw_pid_launched" > "$GATEWAY_PID_FILE"
     fi
 
     local probe_server_host="$SERVER_HOST"
@@ -430,10 +441,30 @@ cmd_start() {
         return 1
     fi
 
+    if [[ "$start_gw" -eq 1 && -n "$gw_pid_launched" ]]; then
+        for _ in $(seq 1 15); do
+            if ! kill -0 "$gw_pid_launched" 2>/dev/null; then
+                break
+            fi
+            if is_port_up "$GATEWAY_PORT" "$GATEWAY_HOST"; then
+                break
+            fi
+            sleep 0.1
+        done
+        if ! kill -0 "$gw_pid_launched" 2>/dev/null; then
+            echo -e "${YELLOW}[!] Agentic SSE Gateway (pid ${gw_pid_launched}) exited during startup (fail-closed). Last log lines:${RESET}" >&2
+            tail -n 25 "${WORKSPACE_DIR}/logs/gateway.log" >&2 2>/dev/null || true
+            rm -f "$GATEWAY_PID_FILE" "$GATEWAY_HOST_FILE"
+            return 1
+        fi
+    fi
+
+    local gw_display_host="$GATEWAY_HOST"
+    [[ "$gw_display_host" == "0.0.0.0" ]] && gw_display_host="127.0.0.1"
     echo -e "${BOLD}${GREEN}╔══════════════════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${BOLD}${GREEN}║   llama-modchip v4.1.0 is LIVE — Choose how you want to interact:            ║${RESET}"
+    echo -e "${BOLD}${GREEN}║   llama-modchip v4.2.0 is LIVE - Choose how you want to interact:            ║${RESET}"
     echo -e "${BOLD}${GREEN}╠══════════════════════════════════════════════════════════════════════════════╣${RESET}"
-    echo -e "  🌐 ${BOLD}Live Web Chat & Telemetry HUD${RESET} : ${CYAN}http://${GATEWAY_HOST}:${GATEWAY_PORT}${RESET}"
+    echo -e "  🌐 ${BOLD}Live Web Chat & Telemetry HUD${RESET} : ${CYAN}http://${gw_display_host}:${GATEWAY_PORT}${RESET}"
     echo -e "  💬 ${BOLD}Interactive Terminal Chat${RESET}     : ${GREEN}./modchip chat${RESET}"
     echo -e "  📊 ${BOLD}Run 2-Stage Speed Benchmark${RESET}   : ${GREEN}./modchip bench${RESET}"
     echo -e "  🤖 ${BOLD}Launch Claude Code Agent CLI${RESET}  : ${GREEN}./modchip claude${RESET}"
@@ -520,7 +551,7 @@ ensure_ready_and_running() {
         return 0
     fi
     if [[ ! -f "$DEFAULT_MODEL" ]] || [[ ! -x "${WORKSPACE_DIR}/bin/llama-server-nemotron" ]]; then
-        echo -e "${CYAN}[*] First run detected — installing v4.1.0 engine & downloading model automatically...${RESET}"
+        echo -e "${CYAN}[*] First run detected - installing v4.2.0 engine & downloading model automatically...${RESET}"
         "${REPO_ROOT}/install.sh"
         DEFAULT_MODEL="$(resolve_default_model)"
     fi
@@ -564,7 +595,7 @@ cmd_quantize() {
     if [[ $# -gt 0 && -x "$qbin" ]]; then
         exec "$qbin" "$@"
     fi
-    echo -e "${CYAN}[i] Pre-quantized MaxQ v4.1.0 checkpoints (16 GB / 24 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
+    echo -e "${CYAN}[i] Pre-quantized MaxQ v4.2.0 checkpoints (16 GB / 24 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
     echo -e "    Run ${BOLD}./modchip setup${RESET} to download & verify any Aligned or Abliterated checkpoint."
     echo -e "    For standard GGUF quantization via llama-quantize, install all binaries with ${BOLD}./modchip download-bin --all-tools${RESET}."
 }
@@ -588,13 +619,13 @@ cmd_claude() {
     if [[ "$raw_model" == *[Qq]wen3.8* || "$raw_model" == *[Qq]wen38* ]]; then
         if [[ "$raw_model" == *32[Gg][Bb]* && "$raw_model" == *[Aa]blit* ]]; then
             model_id="Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated"
-            model_banner="Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated (176.5B (5B Active) · 24.98 GiB + Lazy PLE · v3.0-r2 Heretic-2 · 0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
+            model_banner="Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated (176.5B (5B Active) · 24.98 GiB + Lazy PLE · Opt-In Uncensored · 0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
         elif [[ "$raw_model" == *32[Gg][Bb]* ]]; then
             model_id="Qwen3.8-Flash-Next-MaxQ-32GB"
             model_banner="Qwen3.8-Flash-Next-MaxQ-32GB (176.5B (5B Active) · 24.98 GiB + Lazy PLE · RouteCrack 2.0)"
         elif [[ "$raw_model" == *[Aa]blit* ]]; then
             model_id="Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated"
-            model_banner="Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated (176.5B (5B Active) · 53.99 GiB Full-RAM · v3.0-r2 Heretic-2 · 0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
+            model_banner="Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated (176.5B (5B Active) · 53.99 GiB Full-RAM · Opt-In Uncensored · 0.0818 KLD + blk.48 MTP · RouteCrack 2.0)"
         else
             model_id="Qwen3.8-Flash-Next-MaxQ-64GB"
             model_banner="Qwen3.8-Flash-Next-MaxQ-64GB (176.5B (5B Active) · 53.99 GiB Full-RAM · RouteCrack 2.0)"
@@ -619,13 +650,13 @@ cmd_claude() {
     elif [[ "$raw_model" == *[Nn]emotron* ]]; then
         if [[ "$raw_model" == *[Aa]bliterated* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.1.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.2.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         elif [[ "$raw_model" == *[Mm]ax[Qq]*16* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB (30B-A3B Hybrid Mamba-2 · Standard ggml · RouteCrack 2.0 · CPU/Metal/CUDA)"
         elif [[ "$raw_model" == *[Vv][Qq]3* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.1.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v4.2.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         else
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64 (30B-A3B Hybrid Mamba-2 · 256K CPU)"
@@ -692,29 +723,29 @@ cmd_download_bin() {
     local flags=""
     [[ -r /proc/cpuinfo ]] && flags="$(grep -m1 -E '^flags' /proc/cpuinfo || true)"
     local isa_suffix="avx2"
-    local srv_sha256="1fc7be19459d23e164ac3aa2f7b130d3230e75f462a5454ef21ccf9ee95e06ce"
-    local cli_sha256="96e377f49c2ce496dd072c2df23a8bec9799e16d0f1562f728a7f15928c8e237"
-    local bnc_sha256="31fbc81a72a1820aad6fecd0b5e7cc0ffceb788ba443f11e5f151eba9419e40e"
-    local ppl_sha256="610579807fa0d0f4f46830bcb620a32ced3cf0d015cfaf09e7344104e274e099"
-    local qnt_sha256="d036405744354e541efa344ba682605043e205393399b9ff638e8bea64705833"
+    local srv_sha256="8aac427c55d86fd459eb3265480b330ad10ec9ecd57bca2b6cf7673ccf358900"
+    local cli_sha256="f89d120b992baddc18b1fcd383aae3f46cdc5a82fea24b7a2c8f7888a973d8d3"
+    local bnc_sha256="605f7a031d6cee32606530941aa18184ece69ad95440b03ba2ac1ed75af7b819"
+    local ppl_sha256="2076fd27a27542039ee194cdc37f24d44852ba8a0dc06998831610c31e68898d"
+    local qnt_sha256="c7a63c827a73c0b25856ede7e28cef4ef20674be54afb8dd1466d39327ef20e8"
     if echo "$flags" | grep -q "avx512f" && echo "$flags" | grep -qE "avx512_?vbmi" && echo "$flags" | grep -qE "avx512_?vnni"; then
         isa_suffix="avx512"
-        srv_sha256="71e9a5fc868811feead5796a2385afed39d3f50485bbae258299f8e9dd8ca889"
-        cli_sha256="6f2be6cf97a70c59534d897f3a12f921f788af401ca67c3dde234b75fc2d1fd1"
-        bnc_sha256="4997f06245729851bbd2a3617dd943bd9616587adca853bf0e2a27cf972950af"
-        ppl_sha256="0afafc35cb132eea0ca2a39770da97e9687ae135fc77d2afa101a486c8930970"
-        qnt_sha256="c02e8cbdc9717abf9f7a8c0f7f12d582bb915bd26d80ce9c6121df0f22afe908"
+        srv_sha256="7037c09f963a510d772704ccce9c23e3613609cac515d812478f572992c13b94"
+        cli_sha256="c42b5a7562310e43f38bc0da49ce717bcf9ba840980ce3aa79bb66c980633f71"
+        bnc_sha256="01d770148d4e3d016b0539b597a84256cb31844df78d7f28b928ab79ffc74f16"
+        ppl_sha256="32fcf829e7861cbbfeae9fb9ee6bf8a6e5389a00c71e8d7ad8bb7b558822ebbf"
+        qnt_sha256="cf8a04e07ae4ae1efcb34e2bced0bc230af06ed044022f90c2247d5338874d5a"
     elif ! echo "$flags" | grep -q "avx2"; then
         echo -e "${YELLOW}[!] CPU lacks AVX2; run './modchip setup --source' to compile scalar/AVX1 fallback from source.${RESET}"
         exit 1
     fi
     local srv_asset="llama-server-modchip-linux-x86_64-${isa_suffix}"
     local cli_asset="llama-cli-modchip-linux-x86_64-${isa_suffix}"
-    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v4.1.0"
+    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v4.2.0"
     local fallback_url="https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF/resolve/main"
     local tools_msg="${srv_asset} & ${cli_asset}"
     [[ "$all_tools" == "1" ]] && tools_msg="${srv_asset}, ${cli_asset}, llama-bench, llama-perplexity & llama-quantize"
-    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA — downloading portable v4.1.0 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
+    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA - downloading portable v4.2.0 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
     if ! (curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${base_url}/${srv_asset}" \
         || curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${fallback_url}/${srv_asset}"); then
         echo -e "${YELLOW}[!] Failed to download ${srv_asset} from both GitHub Release and Hugging Face mirror.${RESET}" >&2
@@ -773,7 +804,7 @@ cmd_download_bin() {
             exit 1
         fi
     done
-    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v4.1.0 SHA-256 + --version OK)${RESET}"
+    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v4.2.0 SHA-256 + --version OK)${RESET}"
     if [[ "$all_tools" == "1" ]]; then
         echo -e "${GREEN}[✓] Companion tools ready in ${dest_dir}: llama-cli, llama-bench, llama-perplexity, llama-quantize${RESET}"
     else
@@ -782,7 +813,7 @@ cmd_download_bin() {
 }
 
 cmd_checksums() {
-    echo -e "${BOLD}Pinned llama-modchip v4.1.0 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
+    echo -e "${BOLD}Pinned llama-modchip v4.2.0 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
     echo "# 32 GB & 64 GB Tiers — Qwen3.8-Flash-Next-MaxQ"
     printf '%s  %s\n' "$QWEN38_64GB_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb)"
     printf '%s  %s\n' "$QWEN38_64GB_ABLIT_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb-ablit)"
@@ -807,23 +838,28 @@ cmd_checksums() {
     printf '%s  %s\n' "$UNLIMITED_SVG_Q8_SHA256" "Synchopate-Unlimited-SVG-Q8_0.gguf (3,125,988,704 B · unlimited-svg-q8 · Q8_0)"
     printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_F16_SHA256" "mmproj-Unlimited-SVG-F16.gguf (825,245,792 B · Vision Projector F16)"
     printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_BF16_SHA256" "mmproj-Unlimited-SVG-BF16.gguf (826,425,440 B · Vision Projector BF16)"
-    echo "# Portable llama-modchip v4.1.0 Linux x86_64 Binaries & Tarball (GLIBC <= 2.30)"
-    printf '%s  %s\n' "71e9a5fc868811feead5796a2385afed39d3f50485bbae258299f8e9dd8ca889" "llama-server-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "1fc7be19459d23e164ac3aa2f7b130d3230e75f462a5454ef21ccf9ee95e06ce" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
-    printf '%s  %s\n' "6f2be6cf97a70c59534d897f3a12f921f788af401ca67c3dde234b75fc2d1fd1" "llama-cli-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "96e377f49c2ce496dd072c2df23a8bec9799e16d0f1562f728a7f15928c8e237" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
-    printf '%s  %s\n' "4997f06245729851bbd2a3617dd943bd9616587adca853bf0e2a27cf972950af" "llama-bench-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "31fbc81a72a1820aad6fecd0b5e7cc0ffceb788ba443f11e5f151eba9419e40e" "llama-bench-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "0afafc35cb132eea0ca2a39770da97e9687ae135fc77d2afa101a486c8930970" "llama-perplexity-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "610579807fa0d0f4f46830bcb620a32ced3cf0d015cfaf09e7344104e274e099" "llama-perplexity-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "c02e8cbdc9717abf9f7a8c0f7f12d582bb915bd26d80ce9c6121df0f22afe908" "llama-quantize-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "d036405744354e541efa344ba682605043e205393399b9ff638e8bea64705833" "llama-quantize-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "514d7ae7e485c891b3298730aac9e3a9b2e43e094f75ea6293f325f7da78a216" "llama-modchip-v4.1.0-linux-x86_64.tar.gz"
+    echo "# Portable llama-modchip v4.2.0 Linux x86_64 Binaries, Tarball & Patch (GLIBC <= 2.30)"
+    printf '%s  %s\n' "9e3863eea061840b843ca96dff3b7c5a2a2fae525e72c67d0c9d97c6a2217d01" "patches/llama-modchip-v4.2.0.patch"
+    printf '%s  %s\n' "7037c09f963a510d772704ccce9c23e3613609cac515d812478f572992c13b94" "llama-server-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "8aac427c55d86fd459eb3265480b330ad10ec9ecd57bca2b6cf7673ccf358900" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
+    printf '%s  %s\n' "c42b5a7562310e43f38bc0da49ce717bcf9ba840980ce3aa79bb66c980633f71" "llama-cli-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "f89d120b992baddc18b1fcd383aae3f46cdc5a82fea24b7a2c8f7888a973d8d3" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
+    printf '%s  %s\n' "01d770148d4e3d016b0539b597a84256cb31844df78d7f28b928ab79ffc74f16" "llama-bench-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "605f7a031d6cee32606530941aa18184ece69ad95440b03ba2ac1ed75af7b819" "llama-bench-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "32fcf829e7861cbbfeae9fb9ee6bf8a6e5389a00c71e8d7ad8bb7b558822ebbf" "llama-perplexity-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "2076fd27a27542039ee194cdc37f24d44852ba8a0dc06998831610c31e68898d" "llama-perplexity-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "cf8a04e07ae4ae1efcb34e2bced0bc230af06ed044022f90c2247d5338874d5a" "llama-quantize-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "c7a63c827a73c0b25856ede7e28cef4ef20674be54afb8dd1466d39327ef20e8" "llama-quantize-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "9466b8e8ba32dda908074ff8cadd52c14e046ced798d25df6f75c4105f1acb03" "llama-modchip-v4.2.0-linux-x86_64.tar.gz"
 }
 
 cmd_tui() {
     local model="${1:-$DEFAULT_MODEL}"
     exec python3 "${REPO_ROOT}/scripts/llama_modchip.py" --model "$model" --port "$SERVER_PORT" --tui
+}
+
+cmd_cluster() {
+    WORKSPACE_DIR="$WORKSPACE_DIR" exec python3 "${REPO_ROOT}/scripts/modchip_cluster.py" "$@"
 }
 
 cmd_help() {
@@ -846,6 +882,7 @@ case "$SUBCMD" in
     web|ui)          cmd_web "$@" ;;
     claude)          cmd_claude "$@" ;;
     status|info)     cmd_status ;;
+    cluster)         cmd_cluster "$@" ;;
     checksums|sha256) cmd_checksums ;;
     tui)             cmd_tui "$@" ;;
     -h|--help|help)  cmd_help ;;

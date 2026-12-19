@@ -13,9 +13,9 @@
 #include <string_view>
 #include <vector>
 
-extern const std::array<ggml_type, 30> all_types;
+extern const std::array<ggml_type, 32> all_types;
 
-extern const std::array<ggml_type, 12> base_types;
+extern const std::array<ggml_type, 14> base_types;
 
 #ifdef __EMSCRIPTEN__
 #   define N_THREADS 1

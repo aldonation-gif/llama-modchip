@@ -1,0 +1,17 @@
+# Layers of the llama.cpp/ tree, applied in this order (scripts/fork_patches.py).
+# base: the upstream ggml-org/llama.cpp commit llama-modchip's patch applies to (b13449).
+base 0e66caddc718cfabf35b7c04c4097a8cfa26eb4e
+
+# llama-modchip v4.2.0, byte-identical to its release
+patches/llama-modchip-v4.2.0.patch
+patches/modchip-rpc-cluster.patch
+
+# upstream 0e66caddc (b13449) -> f35cbcac1 (b13500), merged with llama-modchip
+patches/fork/0000-upstream-f35cbcac.patch
+
+# this fork's own changes, one patch per area (scripts/fork_patches.py export writes them)
+patches/fork/0001-cpu-kernels.patch            ggml/src/ggml-cpu/
+patches/fork/0002-ggml-types.patch             ggml/
+patches/fork/0003-model-graph.patch            src/ include/
+patches/fork/0004-server-common-tools.patch    tools/ common/
+patches/fork/0005-tests-misc.patch             *

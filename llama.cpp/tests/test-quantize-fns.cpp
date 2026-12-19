@@ -366,13 +366,15 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0       ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PTQ1_0     ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_FRACTAL_64 ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_VQ3_64     ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
-                type == GGML_TYPE_PTQ1_0     ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_IQ2_K   || type == GGML_TYPE_IQ2_KS || type == GGML_TYPE_IQ2_KL ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS : // modchip fork: ik_llama.cpp 2-bit types
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                type == GGML_TYPE_IQ3_K   || type == GGML_TYPE_IQ3_KS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS : // modchip fork: ik_llama.cpp 3-bit types
                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
                 type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
             bool failed = !(total_error < max_quantization_error);
@@ -390,11 +392,12 @@ static int test_vec_dot_q(bool verbose) {
 
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
-                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
+                type == GGML_TYPE_IQ2_K || type == GGML_TYPE_IQ2_KS || type == GGML_TYPE_IQ2_KL // modchip fork: ik_llama.cpp 2-bit types
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_FRACTAL_64 || type == GGML_TYPE_VQ3_64 || type == GGML_TYPE_PTQ1_0
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_FRACTAL_64 || type == GGML_TYPE_VQ3_64
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -454,6 +457,67 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     }
 
     return num_failed;
+}
+
+// Weights that are already ternary with one scale per 128 elements must survive a
+// PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
+static int test_ptq1_0_roundtrip(bool verbose) {
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_PTQ1_0);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PTQ1_0);
+    static_assert(GGML_TYPE_PTQ1_0 == 143, "published PTQ1_0 tensor type");
+    if (qfns->blck_size != 128 || qfns->type_size != 28 || ggml_blck_size(GGML_TYPE_TQ1_0) != 256) {
+        return 1;
+    }
+
+    int byte_failures = 0;
+    for (int value : {0, 1, -1}) {
+        std::vector<float> block(128, (float) value);
+        std::vector<uint8_t> encoded(28);
+        qfns->from_float_ref(block.data(), encoded.data(), 128);
+        // the scale is a ggml_half in host byte order, so compare against the host encoding of 0 or 1
+        const ggml_fp16_t d = ggml_fp32_to_fp16(value == 0 ? 0.0f : 1.0f);
+        uint8_t d_bytes[2];
+        memcpy(d_bytes, &d, sizeof(d_bytes));
+        for (size_t i = 0; i < encoded.size(); ++i) {
+            const uint8_t expected = i < 24 ? (value == 0 ? 128 : value == 1 ? 255 : 0) :
+                                     i < 26 ? (value == 0 ? 127 : value == 1 ? 253 : 0) :
+                                     d_bytes[i - 26];
+            byte_failures += encoded[i] != expected;
+        }
+    }
+    if (byte_failures || verbose) {
+        printf("ptq1_0 published block bytes:        %s (%d differing bytes)\n", RESULT_STR[byte_failures != 0], byte_failures);
+    }
+
+    const int n_blocks = 64;
+    const int n        = n_blocks * 128;
+
+    std::vector<float>   x(n), y(n);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_0, n));
+
+    uint32_t seed = 1;
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = 0.25f * (1 + b % 8);
+        for (int i = 0; i < 128; i++) {
+            seed = seed * 1103515245u + 12345u;
+            x[b*128 + i] = scale * (float) ((int) ((seed >> 16) % 3) - 1);
+        }
+        x[b*128 + b % 128] = scale; // keep the block maximum at the scale
+    }
+
+    qfns_cpu->from_float(x.data(), q.data(), n);
+    qfns->to_float(q.data(), y.data(), n);
+
+    int n_diff = 0;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+    }
+
+    const bool failed = n_diff != 0;
+    if (failed || verbose) {
+        printf("%5s ternary round trip:            %s (%d of %d values differ)\n", ggml_type_name(GGML_TYPE_PTQ1_0), RESULT_STR[failed], n_diff, n);
+    }
+    return failed || byte_failures != 0;
 }
 
 // Exact reference dequantize + dot parity test (< 1e-5 max relative error) for
@@ -559,67 +623,6 @@ static int test_vec_dot_dequant_exact(bool verbose) {
     }
 
     return num_failed;
-}
-
-// Weights that are already ternary with one scale per 128 elements must survive a
-// PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
-static int test_ptq1_0_roundtrip(bool verbose) {
-    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_PTQ1_0);
-    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PTQ1_0);
-    static_assert(GGML_TYPE_PTQ1_0 == 143, "published PTQ1_0 tensor type");
-    if (qfns->blck_size != 128 || qfns->type_size != 28 || ggml_blck_size(GGML_TYPE_TQ1_0) != 256) {
-        return 1;
-    }
-
-    int byte_failures = 0;
-    for (int value : {0, 1, -1}) {
-        std::vector<float> block(128, (float) value);
-        std::vector<uint8_t> encoded(28);
-        qfns->from_float_ref(block.data(), encoded.data(), 128);
-        // the scale is a ggml_half in host byte order, so compare against the host encoding of 0 or 1
-        const ggml_fp16_t d = ggml_fp32_to_fp16(value == 0 ? 0.0f : 1.0f);
-        uint8_t d_bytes[2];
-        memcpy(d_bytes, &d, sizeof(d_bytes));
-        for (size_t i = 0; i < encoded.size(); ++i) {
-            const uint8_t expected = i < 24 ? (value == 0 ? 128 : value == 1 ? 255 : 0) :
-                                     i < 26 ? (value == 0 ? 127 : value == 1 ? 253 : 0) :
-                                     d_bytes[i - 26];
-            byte_failures += encoded[i] != expected;
-        }
-    }
-    if (byte_failures || verbose) {
-        printf("ptq1_0 published block bytes:        %s (%d differing bytes)\n", RESULT_STR[byte_failures != 0], byte_failures);
-    }
-
-    const int n_blocks = 64;
-    const int n        = n_blocks * 128;
-
-    std::vector<float>   x(n), y(n);
-    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_0, n));
-
-    uint32_t seed = 1;
-    for (int b = 0; b < n_blocks; b++) {
-        const float scale = 0.25f * (1 + b % 8);
-        for (int i = 0; i < 128; i++) {
-            seed = seed * 1103515245u + 12345u;
-            x[b*128 + i] = scale * (float) ((int) ((seed >> 16) % 3) - 1);
-        }
-        x[b*128 + b % 128] = scale; // keep the block maximum at the scale
-    }
-
-    qfns_cpu->from_float(x.data(), q.data(), n);
-    qfns->to_float(q.data(), y.data(), n);
-
-    int n_diff = 0;
-    for (int i = 0; i < n; i++) {
-        n_diff += x[i] != y[i];
-    }
-
-    const bool failed = n_diff != 0;
-    if (failed || verbose) {
-        printf("%5s ternary round trip:            %s (%d of %d values differ)\n", ggml_type_name(GGML_TYPE_PTQ1_0), RESULT_STR[failed], n_diff, n);
-    }
-    return failed || byte_failures != 0;
 }
 
 int main(int argc, char * argv[]) {

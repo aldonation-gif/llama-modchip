@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// llama-modchip SealKV — Calibration-Free Low-Bit KV Cache Compression for CPU
+// llama-modchip SealKV - Calibration-Free Low-Bit KV Cache Compression for CPU
 // Inspired by SealKV (arXiv:2612.02036, Yang, Dao & Netravali, Dec 2026)
 //
 // Architecture:
@@ -169,7 +169,7 @@ static inline bool is_valid_dim(int D) {
     return D == 64 || D == 128 || D == 256;
 }
 
-// Deterministic balanced ±1 sign vector (seed 0, exactly D/2 of +1 and D/2 of -1)
+// Deterministic balanced +/-1 sign vector (seed 0, exactly D/2 of +1 and D/2 of -1)
 static inline void make_balanced_signs(int D, float * s) {
     for (int i = 0; i < D; ++i) {
         s[i] = (i < D / 2) ? 1.0f : -1.0f;
@@ -1410,7 +1410,7 @@ struct modchip_sealkv_layer {
         const int64_t * idxs  = (const int64_t *)k_idxs->data;
 
         // =====================================================================
-        // ZERO-MALLOC O(1) DECODE FAST PATH (n_tok == 1 — 99.9% of decode!)
+        // ZERO-MALLOC O(1) DECODE FAST PATH (n_tok == 1 - 99.9% of decode!)
         // Eliminates ALL heap allocations & full-cache scans during decode!
         // =====================================================================
         if (n_tok == 1) {
@@ -1637,11 +1637,11 @@ struct modchip_sealkv_layer {
             }
         }
 
-        // Step 3 (thread 0 ONLY — zero race with other threads because Step 2 is read-only
+        // Step 3 (thread 0 ONLY - zero race with other threads because Step 2 is read-only
         // on metadata? Wait: other threads might STILL be executing Step 2A reading st.cell_state/block_sealed!
         // CRITICAL THREAD-SAFETY FIX: Never mutate st.cell_state/block_sealed while other threads
         // could still be in Step 2A! Instead, put metadata update inside a tiny 1-task op OR
-        // make Step 2A NOT depend on metadata written by thread 0 — wait: Step 2A DOES read
+        // make Step 2A NOT depend on metadata written by thread 0 - wait: Step 2A DOES read
         // st.cell_state[lc] and st.block_sealed[bp.j]! If thread 0 finishes faster than thread 1
         // and mutates st.block_sealed[bp.j] = 1, thread 1 could see the mutated value!
         // SOLUTION: Do NOT mutate metadata in op_write_and_seal when nth > 1; OR put Step 3 in
@@ -1651,7 +1651,7 @@ struct modchip_sealkv_layer {
         (void)dst;
     }
 
-    // 1-task metadata commit op (runs after ggml barrier following op_write_and_seal — 100% race-free!)
+    // 1-task metadata commit op (runs after ggml barrier following op_write_and_seal - 100% race-free!)
     static void op_commit_meta(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
         (void)nth;
         if (ith != 0) return;
@@ -1954,7 +1954,7 @@ struct modchip_sealkv_layer {
 #endif
                         }
 
-                        // 1. SealKV Eq. (6): q' · mu_hat_j^K ONCE per 16 tokens!
+                        // 1. SealKV Eq. (6): q' * mu_hat_j^K ONCE per 16 tokens!
                         float k_bias[4] = {0, 0, 0, 0};
                         if (self->cfg.use_bms && self->cfg.k_codec != SEALKV_CODEC_NONE) {
                             modchip_sealkv_detail::dequant_bms_mean(bk, DK, mu_k);

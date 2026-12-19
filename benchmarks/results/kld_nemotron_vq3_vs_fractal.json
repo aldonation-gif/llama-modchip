@@ -17,7 +17,7 @@
     "prefix_matched_top5_agreement_pct": 99.4,
     "reference_model": {
       "label": "NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64",
-      "server_model_id": "/opt/models/nemotron/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-64.gguf",
+      "server_model_id": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-64.gguf",
       "model_file": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Fractal-64.gguf",
       "model_sha256": "71c22562ab908d5d3373e3a010544e977af2499e3cc476fc7646d402a8a550ee",
       "num_probes": 32,
@@ -27,7 +27,7 @@
     },
     "candidate_model": {
       "label": "NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64",
-      "server_model_id": "/opt/models/deepseek-v4/lcc/NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf",
+      "server_model_id": "NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf",
       "model_file": "NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf",
       "model_sha256": "d273709749aa88fd5a5af59ed3a2d55354283e1ae8ae7483f85737dd01d42b76",
       "num_probes": 32,
@@ -247,8 +247,8 @@
         "probe": "Compiler_SSA_Phi",
         "kld_nats": 3e-06,
         "matched_prefix_steps": 4,
-        "ref_top1": "\ufffd",
-        "cand_top1": "\ufffd",
+        "ref_top1": "�",
+        "cand_top1": "�",
         "top1_match": true,
         "top5_match": true
       },

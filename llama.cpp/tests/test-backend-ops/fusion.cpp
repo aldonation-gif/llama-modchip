@@ -2577,6 +2577,43 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// modchip: regression test for shared-src1 MUL_MAT (tiled K-quant) -> MUL_MAT_ID (tiled/vec_dot) ->
+// intermediate MUL_MAT (clobbering params->wdata with tiled_ws) -> MUL_MAT_ID (sharing ids).
+struct test_mul_mat_shared_before_mmid : public test_case {
+    const ggml_type mmid_type;
+    const int64_t n;
+
+    test_mul_mat_shared_before_mmid(ggml_type mmid_type, int64_t n) : mmid_type(mmid_type), n(n) {}
+
+    std::string vars() override { return VARS_TO_STR2(mmid_type, n); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SHARED"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, n);
+        ggml_tensor * input_ids   = ggml_reshape_3d(ctx, input, 512, 1, n);
+        ggml_tensor * ids         = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * shared_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 512, 128);
+        ggml_tensor * shared_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 512, 128);
+        ggml_tensor * gate_exps   = ggml_new_tensor_3d(ctx, mmid_type, 512, 128, 4);
+        ggml_tensor * up_exps     = ggml_new_tensor_3d(ctx, mmid_type, 512, 128, 4);
+
+        ggml_tensor * sg   = ggml_mul_mat(ctx, shared_gate, input);
+        ggml_tensor * rg   = ggml_mul_mat_id(ctx, gate_exps, input_ids, ids);
+        ggml_tensor * su   = ggml_mul_mat(ctx, shared_up, input);
+        ggml_tensor * ru   = ggml_mul_mat_id(ctx, up_exps, input_ids, ids);
+        ggml_tensor * r_o  = ggml_swiglu_split(ctx, rg, ru);
+        ggml_tensor * s_o  = ggml_swiglu_split(ctx, sg, su);
+        return ggml_add(ctx, r_o, ggml_reshape_3d(ctx, s_o, 128, 1, n));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 4);
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -4499,6 +4536,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n, true));
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ2_S }) {
+        for (int64_t n : { 1, 8, 12 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_before_mmid(type, n));
         }
     }
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
