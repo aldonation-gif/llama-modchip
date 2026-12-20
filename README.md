@@ -7,7 +7,7 @@ High-throughput CPU and hybrid inference for 3B to 763B Sparse Mixture-of-Expert
 [![Release](https://img.shields.io/badge/release-v4.2.0-3fb950?style=flat-square)](https://github.com/synchopate/llama-modchip/releases/tag/v4.2.0)
 [![License](https://img.shields.io/badge/license-Apache%202.0-58a6ff?style=flat-square)](LICENSE)
 [![Technical Paper PDF](https://img.shields.io/badge/paper-technical%20PDF-b31b1b?style=flat-square)](paper/llama-modchip-paper.pdf)
-[![HF Fleet](https://img.shields.io/badge/Hugging%20Face-MaxQ%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-zero-gpu-frontier-fleet-v311-6afb6e2d63dfd573b4b1a95f)
+[![HF Fleet](https://img.shields.io/badge/Hugging%20Face-MaxQ%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-cpu-frontier-fleet-v420-6afb6e2d63dfd573b4b1a95f)
 
 [**Quickstart**](#quickstart) · [**Models & RAM Tiers**](#presets) · [**Benchmarks**](#empirical-signal-fidelity-and-end-to-end-benchmarks) · [**What Is New**](#what-is-new) · [**Multi-Node Cluster**](docs/MULTI_NODE_CLUSTER.md) · [**Hardware**](#supported-chips-and-processor-specific-optimizations) · [**Leaderboard**](#community-cpu-and-hybrid-leaderboard) · [**FAQ**](FAQ.md)
 
