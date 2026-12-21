@@ -2175,7 +2175,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // - L2 Tile: 128 weight rows (64-276 KB) stay resident in core 1MB L2 cache across all N tokens
     // - L1D Tile: 8/4/2 quantized input columns (5.7-22 KB) stay pinned in core 32KB L1D cache across 128 rows
     // - Register Tile: 1 weight block is unpacked ONCE in ZMM/YMM registers and multiplied against 8/4/2 columns
-    if (num_rows_per_vec_dot == 1 && (ir1_end - ir1_start) > 1 && !use_swiglu_skip) {
+    // the multi-column kernels write F32 rows: a BF16 dst takes the per-row path below (from_float_dst)
+    if (num_rows_per_vec_dot == 1 && (ir1_end - ir1_start) > 1 && !use_swiglu_skip && dst->type == GGML_TYPE_F32) {
         ggml_vec_dot_1xN_t vec_dot_1x8 = NULL;
         ggml_vec_dot_1xN_t vec_dot_1x4 = NULL;
         ggml_vec_dot_1xN_t vec_dot_1x3 = NULL;
@@ -2565,7 +2566,7 @@ UseGgmlGemm1:;
     // path below does) and kept as f32 rows, so the bf16 tinyBLAS gets the same B values without converting them in
     // its inner loop (llamafile_sgemm_bf16_f32b: same tiles, products and accumulation order). Bit-identical.
     // MODCHIP_BF16_F32B=0 keeps the bf16 B path.
-    if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && !params->use_ref && modchip_bf16_f32b_enabled() &&
+    if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !params->use_ref && modchip_bf16_f32b_enabled() &&
             ne11 >= 2 && (ne01 % 4) == 0 && ggml_is_contiguous(src1) && nb01 >= (size_t) ne00*2) {
         float * wf = (float *) params->wdata;
         const int64_t nrows1 = ne11 * ne12 * ne13;
@@ -3027,7 +3028,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 
     // 4-Level Register + L1D (32KB) + L2 (1MB) + L3 (64MB) MoE Expert Tiling:
-    if ((ir1_end - ir1_start) > 1 && !use_swiglu_skip) {
+    // the multi-column kernels write F32 rows: a BF16 dst takes the per-row path below (from_float_dst)
+    if ((ir1_end - ir1_start) > 1 && !use_swiglu_skip && dst->type == GGML_TYPE_F32) {
         ggml_vec_dot_1xN_t vec_dot_1x8 = NULL;
         ggml_vec_dot_1xN_t vec_dot_1x4 = NULL;
         ggml_vec_dot_1xN_t vec_dot_1x3 = NULL;
@@ -5343,7 +5345,10 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t K    = ggml_get_op_params_i32(node, 0);
                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
                         const int64_t per_thread = GGML_PAD(S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0), 16);
-                        cur = per_thread * sizeof(float) * n_tasks;
+                        // all threads run the node and the kernels check the scratch against params->nth (the BF16
+                        // reference path also gives threads past the last head an empty chunk): size it for n_threads,
+                        // not for the n_tasks = MIN(n_threads, heads*seqs) above (fewer heads than threads)
+                        cur = per_thread * sizeof(float) * n_threads;
                     } break;
                 case GGML_OP_COUNT:
                     {

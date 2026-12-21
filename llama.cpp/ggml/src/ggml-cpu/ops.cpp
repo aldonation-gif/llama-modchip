@@ -7657,7 +7657,8 @@ static void ggml_compute_forward_im2col_impl(
         return !(e && atoi(e) == 0);
     }();
     if (IC < nth && split_rows_en) {
-        float * const wdata = (float *) dst->data;
+        // the elements are read as TSRC and written as TDST, converted like the channel split below
+        TDST * const wdata = (TDST *) dst->data;
         const int64_t n_rows = N*OH*OW;
         const int64_t r0 = (n_rows*ith)/nth;
         const int64_t r1 = (n_rows*(ith + 1))/nth;
@@ -7667,9 +7668,9 @@ static void ggml_compute_forward_im2col_impl(
             const int64_t ioh = (r/OW) % OH;
             const int64_t iow = r % OW;
 
-            float * dst_data = wdata + r*(IC*KH*KW); // [IC, KH, KW]
+            TDST * dst_data = wdata + r*(IC*KH*KW); // [IC, KH, KW]
             for (int64_t iic = 0; iic < IC; iic++) {
-                const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
+                const TSRC * const src_data = (const TSRC *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
 
                 for (int64_t ikh = 0; ikh < KH; ikh++) {
                     for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -7677,9 +7678,16 @@ static void ggml_compute_forward_im2col_impl(
                         const int64_t iih = ioh*s1 + ikh*d1 - p1;
 
                         if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = TDST();
+                        } else if constexpr (std::is_same_v<TSRC, TDST>) {
+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data[iih*IW + iiw];
+                        } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_fp16_t>) {
+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data[iih*IW + iiw]);
+                        } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_bf16_t>) {
+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
                         } else {
-                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = type_conversion_table<TDST>::from_f32(
+                                type_conversion_table<TSRC>::to_f32(src_data[iih*IW + iiw]));
                         }
                     }
                 }

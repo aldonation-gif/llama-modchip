@@ -6727,7 +6727,7 @@ index 66e32ef5b855cc7f255b13ee8e95f6bfaf233f68..8fe3a79cb3f44328e7891e7caddec1ce
  static inline int64_t ggml_fa_gqa_blk(
          int64_t neq1, int64_t neq2, int64_t nek2, int64_t nev2, int64_t neq3, int64_t nek3, int64_t nev3) {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d757b8de44 100644
+index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..7117356f67cd608459fd1dfaf2cdfb6607b12a97 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -449,6 +449,66 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -7411,7 +7411,17 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  static void ggml_compute_forward_mul_mat_one_chunk(
      const struct ggml_compute_params * params,
      struct ggml_tensor * dst,
-@@ -1588,52 +2184,64 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1579,7 +2175,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+     // - L2 Tile: 128 weight rows (64-276 KB) stay resident in core 1MB L2 cache across all N tokens
+     // - L1D Tile: 8/4/2 quantized input columns (5.7-22 KB) stay pinned in core 32KB L1D cache across 128 rows
+     // - Register Tile: 1 weight block is unpacked ONCE in ZMM/YMM registers and multiplied against 8/4/2 columns
+-    if (num_rows_per_vec_dot == 1 && (ir1_end - ir1_start) > 1 && !use_swiglu_skip) {
++    // the multi-column kernels write F32 rows: a BF16 dst takes the per-row path below (from_float_dst)
++    if (num_rows_per_vec_dot == 1 && (ir1_end - ir1_start) > 1 && !use_swiglu_skip && dst->type == GGML_TYPE_F32) {
+         ggml_vec_dot_1xN_t vec_dot_1x8 = NULL;
+         ggml_vec_dot_1xN_t vec_dot_1x4 = NULL;
+         ggml_vec_dot_1xN_t vec_dot_1x3 = NULL;
+@@ -1588,52 +2185,64 @@ static void ggml_compute_forward_mul_mat_one_chunk(
          if (vec_dot_1x4 != NULL) {
              const int64_t seg_width = (same_src0_cols > 0) ? same_src0_cols : (ir1_end - ir1_start);
              ggml_gemm_panel_t gemm_panel = ggml_get_gemm_panel(type);
@@ -7521,7 +7531,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                      }
                  }
                  return;
-@@ -1738,6 +2346,46 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1738,6 +2347,46 @@ static void ggml_compute_forward_mul_mat_one_chunk(
      }
  }
  
@@ -7568,7 +7578,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  // converts n BF16 values (whole blocks of vec_dot_type) to vec_dot_type: widened directly to F32, otherwise via F32 in chunks
  static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64_t n, enum ggml_type vec_dot_type) {
      if (vec_dot_type == GGML_TYPE_F32) {
-@@ -1817,7 +2465,8 @@ void ggml_compute_forward_mul_mat(
+@@ -1817,7 +2466,8 @@ void ggml_compute_forward_mul_mat(
      }
  
      // If tiled is supported, it will execute the full op here and we return
@@ -7578,7 +7588,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          ggml_compute_forward_mul_mat_scale(params, dst);
          return;
      }
-@@ -1853,6 +2502,35 @@ void ggml_compute_forward_mul_mat(
+@@ -1853,6 +2503,35 @@ void ggml_compute_forward_mul_mat(
      // nb01 >= nb00 - src0 is not transposed
      //   compute by src0 rows
  
@@ -7614,7 +7624,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      // TODO: extract to "extra_op"
  #if GGML_USE_LLAMAFILE
      // broadcast factors
-@@ -1882,6 +2560,61 @@ void ggml_compute_forward_mul_mat(
+@@ -1882,6 +2561,61 @@ void ggml_compute_forward_mul_mat(
  UseGgmlGemm1:;
  #endif
  
@@ -7623,7 +7633,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
 +    // path below does) and kept as f32 rows, so the bf16 tinyBLAS gets the same B values without converting them in
 +    // its inner loop (llamafile_sgemm_bf16_f32b: same tiles, products and accumulation order). Bit-identical.
 +    // MODCHIP_BF16_F32B=0 keeps the bf16 B path.
-+    if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && !params->use_ref && modchip_bf16_f32b_enabled() &&
++    if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !params->use_ref && modchip_bf16_f32b_enabled() &&
 +            ne11 >= 2 && (ne01 % 4) == 0 && ggml_is_contiguous(src1) && nb01 >= (size_t) ne00*2) {
 +        float * wf = (float *) params->wdata;
 +        const int64_t nrows1 = ne11 * ne12 * ne13;
@@ -7676,7 +7686,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      char * wdata_q8 = g_tls_q8_wdata ? (char *) g_tls_q8_wdata : (char *) params->wdata;
      if (src1->type != vec_dot_type && !g_tls_q8_valid) {
          char * wdata = wdata_q8;
-@@ -1905,6 +2638,11 @@ UseGgmlGemm1:;
+@@ -1905,6 +2639,11 @@ UseGgmlGemm1:;
                  from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
                             (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
                             ne10);
@@ -7688,7 +7698,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              }
          } else {
              const int64_t bs = ggml_blck_size(vec_dot_type);
-@@ -1932,6 +2670,20 @@ UseGgmlGemm1:;
+@@ -1932,6 +2671,20 @@ UseGgmlGemm1:;
          }
      }
  
@@ -7709,7 +7719,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      if (!g_tls_q8_valid || (ne1 * ne2 * ne3) > 1 || ((ne0 + 63) / 64) >= nth * 4) {
          if (ith == 0) {
              // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-@@ -1942,7 +2694,8 @@ UseGgmlGemm1:;
+@@ -1942,7 +2695,8 @@ UseGgmlGemm1:;
      }
  
  #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVXVNNI__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
@@ -7719,7 +7729,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) &&
          ne01 >= 4 && (ne00 % 32) == 0 && ggml_get_gemm_panel(src0->type) != NULL;
  #else
-@@ -2020,13 +2773,70 @@ UseGgmlGemm2:;
+@@ -2020,13 +2774,70 @@ UseGgmlGemm2:;
      // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.
      //   Also, chunking by thread was measured to have perform better on NUMA systems.  See https://github.com/ggml-org/llama.cpp/pull/6915
      //   In theory, chunking should be just as useful on NUMA and non NUMA systems, but testing disagreed with that.
@@ -7796,7 +7806,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          }
      } else if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
          // distribute the thread work across the inner or outer loop based on which one is larger
-@@ -2035,12 +2845,21 @@ UseGgmlGemm2:;
+@@ -2035,12 +2846,21 @@ UseGgmlGemm2:;
      }
  
      // The number of elements in each chunk
@@ -7819,7 +7829,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      while (current_chunk < nchunk0 * nchunk1) {
          const int64_t ith0 = current_chunk % nchunk0;
          const int64_t ith1 = current_chunk / nchunk0;
-@@ -2071,6 +2890,10 @@ UseGgmlGemm2:;
+@@ -2071,6 +2891,10 @@ UseGgmlGemm2:;
  
          current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
      }
@@ -7830,7 +7840,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      ggml_cpu_nt_stream_active = prev_nt_active;
  
      ggml_compute_forward_mul_mat_scale(params, dst);
-@@ -2085,6 +2908,80 @@ struct mmid_row_mapping {
+@@ -2085,6 +2909,80 @@ struct mmid_row_mapping {
      int32_t i2;
  };
  
@@ -7911,7 +7921,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  static void ggml_compute_forward_mul_mat_id_one_chunk(
      struct ggml_tensor * dst,
      const struct ggml_tensor * src0,
-@@ -2104,6 +3001,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -2104,6 +3002,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
      GGML_TENSOR_BINARY_OP_LOCALS
  
      const enum ggml_type type = src0->type;
@@ -7919,7 +7929,17 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  
      ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
      enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
-@@ -2137,12 +3035,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -2129,7 +3028,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+     }
+ 
+     // 4-Level Register + L1D (32KB) + L2 (1MB) + L3 (64MB) MoE Expert Tiling:
+-    if ((ir1_end - ir1_start) > 1 && !use_swiglu_skip) {
++    // the multi-column kernels write F32 rows: a BF16 dst takes the per-row path below (from_float_dst)
++    if ((ir1_end - ir1_start) > 1 && !use_swiglu_skip && dst->type == GGML_TYPE_F32) {
+         ggml_vec_dot_1xN_t vec_dot_1x8 = NULL;
+         ggml_vec_dot_1xN_t vec_dot_1x4 = NULL;
+         ggml_vec_dot_1xN_t vec_dot_1x3 = NULL;
+@@ -2137,12 +3037,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
          ggml_get_vec_dot_multi(type, &vec_dot_1x8, &vec_dot_1x4, &vec_dot_1x3, &vec_dot_1x2);
          if (vec_dot_1x4 != NULL) {
              ggml_gemm_panel_t gemm_panel = ggml_get_gemm_panel(type);
@@ -7936,7 +7956,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                          const void * src1_cols[64];
                          float * dst_cols[64];
                          for (int k = 0; k < step_n; ++k) {
-@@ -2280,6 +3179,59 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
+@@ -2280,6 +3181,59 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
      return ptr;
  }
  
@@ -7996,7 +8016,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  // apply the scale of as (src[3]) carried by ggml_mul_mat_id_ext: per-tensor [1],
  // per-expert [n_expert] or per-channel-per-expert [n_out, n_expert], indexed via ids
  static void ggml_compute_forward_mul_mat_id_scale(
-@@ -2485,7 +3437,11 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2485,7 +3439,11 @@ static void ggml_compute_forward_mul_mat_id(
          }
      }
  
@@ -8009,7 +8029,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          // reset current_chunk
          for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
              atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-@@ -2493,7 +3449,7 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2493,7 +3451,7 @@ static void ggml_compute_forward_mul_mat_id(
          }
      }
  
@@ -8018,7 +8038,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          ggml_barrier(params->threadpool);
      }
  
-@@ -2530,21 +3486,57 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2530,21 +3488,57 @@ static void ggml_compute_forward_mul_mat_id(
          atomic_store_explicit(&s_tiled_mm_force, tiled_force, memory_order_relaxed);
      }
  
@@ -8079,7 +8099,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                  const int64_t ir0_start = dr0 * sub;
                  const int64_t ir0_end   = MIN(ir0_start + dr0, nr0);
                  if (ir0_start < ir0_end) {
-@@ -2558,21 +3550,24 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2558,21 +3552,24 @@ static void ggml_compute_forward_mul_mat_id(
              }
              task_id = atomic_fetch_add_explicit(global_ctr, 1, memory_order_relaxed);
          }
@@ -8109,7 +8129,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              continue;
          }
  
-@@ -2599,7 +3594,13 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2599,7 +3596,13 @@ static void ggml_compute_forward_mul_mat_id(
          int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
  
          if (nr0 >= nth * 8) {
@@ -8124,7 +8144,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              nchunk1 = 1;
          } else if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
              nchunk0 = nr0 > nr1 ? nth : 1;
-@@ -2620,25 +3621,339 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -2620,25 +3623,339 @@ static void ggml_compute_forward_mul_mat_id(
              const int64_t ir0_start = dr0 * ith0;
              const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
  
@@ -8477,7 +8497,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  
      ggml_compute_forward_mul_mat_id_scale(params, dst);
  }
-@@ -2652,6 +3967,15 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2652,6 +3969,15 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
          return;
      }
  
@@ -8493,7 +8513,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      // extra_buffer op?
      if (ggml_cpu_extra_compute_forward(params, tensor)) {
          if (tensor->op == GGML_OP_MUL_MAT) {
-@@ -3223,6 +4547,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -3223,6 +4549,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
              } break;
          case GGML_OP_UNARY:
              switch (ggml_get_unary_op(node)) {
@@ -8506,7 +8526,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                  case GGML_UNARY_OP_ABS:
                  case GGML_UNARY_OP_SGN:
                  case GGML_UNARY_OP_NEG:
-@@ -3230,11 +4560,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -3230,11 +4562,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                  case GGML_UNARY_OP_TANH:
                  case GGML_UNARY_OP_ELU:
                  case GGML_UNARY_OP_RELU:
@@ -8518,7 +8538,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                  case GGML_UNARY_OP_EXPM1:
                  case GGML_UNARY_OP_FLOOR:
                  case GGML_UNARY_OP_CEIL:
-@@ -3687,6 +5014,11 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+@@ -3687,6 +5016,11 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
  #endif // GGML_USE_OPENMP
  
      const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
@@ -8530,7 +8550,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      ggml_aligned_free(threadpool->workers, workers_size);
      ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
  }
-@@ -3730,6 +5062,24 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
+@@ -3730,6 +5064,24 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
  #endif
  }
  
@@ -8555,7 +8575,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  struct ggml_cplan ggml_graph_plan(
            const struct ggml_cgraph * cgraph,
                                 int   n_threads,
-@@ -3796,6 +5146,16 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3796,6 +5148,16 @@ struct ggml_cplan ggml_graph_plan(
                              cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                          }
                      } break;
@@ -8572,7 +8592,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                  case GGML_OP_ACC:
                      {
                          if (ggml_is_quantized(node->src[0]->type)) {
-@@ -3812,9 +5172,25 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3812,9 +5174,25 @@ struct ggml_cplan ggml_graph_plan(
                          if (node->src[1]->type != vec_dot_type) {
                              cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
                          }
@@ -8598,7 +8618,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                      } break;
                  case GGML_OP_MUL_MAT_ID:
                      {
-@@ -3933,8 +5309,10 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3933,8 +5311,10 @@ struct ggml_cplan ggml_graph_plan(
  
                          // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                          // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q, VKQ and cache-line pad
@@ -8610,7 +8630,19 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  
                          cur += MAX(prefill, decode);
                      } break;
-@@ -4002,18 +5380,468 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3965,7 +5345,10 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t K    = ggml_get_op_params_i32(node, 0);
+                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
+                         const int64_t per_thread = GGML_PAD(S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0), 16);
+-                        cur = per_thread * sizeof(float) * n_tasks;
++                        // all threads run the node and the kernels check the scratch against params->nth (the BF16
++                        // reference path also gives threads past the last head an empty chunk): size it for n_threads,
++                        // not for the n_tasks = MIN(n_threads, heads*seqs) above (fewer heads than threads)
++                        cur = per_thread * sizeof(float) * n_threads;
+                     } break;
+                 case GGML_OP_COUNT:
+                     {
+@@ -4002,18 +5385,468 @@ struct ggml_cplan ggml_graph_plan(
  // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
  static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
  
@@ -9079,7 +9111,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -4036,6 +5864,19 @@ static int ggml_cpu_try_fuse_ops(
+@@ -4036,6 +5869,19 @@ static int ggml_cpu_try_fuse_ops(
      return 0;
  }
  
@@ -9099,7 +9131,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state * state, int node_start, int node_end) {
      struct ggml_threadpool    * tp    = state->threadpool;
  
-@@ -4065,11 +5906,11 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state *
+@@ -4065,11 +5911,11 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state *
              continue;
          }
  
@@ -9113,7 +9145,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          if (n_fused > 0) {
              node_n += n_fused;
          } else {
-@@ -4096,6 +5937,32 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state *
+@@ -4096,6 +5942,32 @@ static thread_ret_t ggml_graph_compute_thread_range(struct ggml_compute_state *
      return 0;
  }
  
@@ -9146,7 +9178,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  static thread_ret_t ggml_graph_compute_thread(void * data) {
      struct ggml_compute_state * state = (struct ggml_compute_state *) data;
      struct ggml_threadpool    * tp    = state->threadpool;
-@@ -4131,17 +5998,36 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4131,17 +6003,36 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          cur_prof_ops = (e && atoi(e) > 0) ? atoi(e) : 0;
          atomic_store_explicit(&s_prof_ops, cur_prof_ops, memory_order_relaxed);
      }
@@ -9184,7 +9216,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
  
      struct {
          uintptr_t src1_data;
-@@ -4153,6 +6039,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4153,6 +6044,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      } q8_cache[GGML_Q8_CACHE_SLOTS];
      memset(q8_cache, 0, sizeof(q8_cache));
      int q8_next_slot = 0;
@@ -9202,7 +9234,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      uintptr_t last_mmid_ids_data = 0;
      uintptr_t last_mmid_ids_base_start = 0;
      uintptr_t last_mmid_ids_base_end = 0;
-@@ -4217,6 +6114,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4217,6 +6119,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              atomic_store_explicit(&s_moe_topk, tk, memory_order_release);
          }
      }
@@ -9240,7 +9272,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
      ggml_barrier(state->threadpool);
      const bool moe_prune_enabled = (s_moe_cfg_mmap != NULL || atomic_load_explicit(&s_moe_topk, memory_order_relaxed) < 6 || s_moe_min_w > 0.0f);
      size_t last_mmid_q8_off = 0;
-@@ -4247,7 +6175,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4247,7 +6180,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              continue;
          }
  
@@ -9249,7 +9281,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              continue;
          }
  
-@@ -4257,7 +6185,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4257,7 +6190,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
@@ -9258,7 +9290,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          if (n_fused > 0) {
              for (int fn = 0; fn <= n_fused; ++fn) {
                  struct ggml_tensor * fnode = cgraph->nodes[node_n + fn];
-@@ -4272,6 +6200,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4272,6 +6205,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                          q8_cache[s].src1_data = 0;
                      }
                  }
@@ -9270,7 +9302,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              }
              last_mmid_ids_data = 0;
              node_n += n_fused;
-@@ -4288,12 +6221,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4288,12 +6226,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              // into params->wdata (never tp->q8_cache_buf[s]), which otherwise poisons subsequent
              // shared-src1 un-repacked matmuls (e.g. MTP blk.48 shared experts after Q2_K routed MoE).
              if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && !params.use_ref &&
@@ -9290,7 +9322,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                      (vdt == GGML_TYPE_Q8_0 || vdt == GGML_TYPE_Q8_1 || vdt == GGML_TYPE_Q8_K)) {
                      if (src1->type == GGML_TYPE_F32 && src1->type != vdt) {
                          const size_t q_bytes = ggml_row_size(vdt, ggml_nelements(src1));
-@@ -4330,6 +6268,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4330,6 +6273,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                                  g_tls_q8_wdata = tp->q8_cache_buf[s];
                                  g_tls_q8_valid = false;
                              }
@@ -9330,7 +9362,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
                          }
                      }
                      if (node->op == GGML_OP_MUL_MAT_ID) {
-@@ -4417,6 +6388,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4417,6 +6393,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              ggml_compute_forward(&params, node);
              ggml_cpu_nt_stream_active = false;
  
@@ -9345,7 +9377,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              g_tls_q8_wdata = NULL;
              g_tls_q8_valid = false;
              g_tls_mmid_ids_valid = false;
-@@ -4435,6 +6414,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4435,6 +6419,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                      q8_cache[s].src1_data = 0;
                  }
              }
@@ -9357,7 +9389,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              if (last_mmid_ids_data && ws < last_mmid_ids_base_end && last_mmid_ids_base_start < we) {
                  last_mmid_ids_data = 0;
              }
-@@ -4533,6 +6517,32 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4533,6 +6522,32 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                  prof_us[orig_op][orig_t0] += dt;
                  prof_cnt[orig_op][orig_t0] += 1;
              }
@@ -9390,7 +9422,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          }
      }
      if (do_prof) {
-@@ -4544,9 +6554,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4544,9 +6559,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (s_graph_idx >= 45 && s_graph_idx <= 55) {
              fprintf(stderr, "[GRAPH #%d] wall=%.2f ms, gap=%.2f ms, skip_csa=%d, n_nodes=%d\n", s_graph_idx, g_ms, gap_ms, skip_csa_comp, cgraph->n_nodes);
          }
@@ -9402,7 +9434,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
              for (int o = 0; o < GGML_OP_COUNT; o++) {
                  for (int t = 0; t < GGML_TYPE_COUNT; t++) {
                      if (prof_cnt[o][t] > 0) {
-@@ -4559,6 +6569,27 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -4559,6 +6574,27 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
              }
              fprintf(stderr, "  TOTAL GRAPH TIME: %.2f ms (%.2f tok/s)\n===================================================\n",
                      tot_us / 1000.0, 1000000.0 / (tot_us > 0 ? tot_us : 1));
@@ -9430,7 +9462,7 @@ index 38306a23a6a135b7cfe3d2a1bf47b9d18337fa33..334ee1eb1011e44521845f1967c525d7
          }
      }
  
-@@ -4739,6 +6770,12 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+@@ -4739,6 +6775,12 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
          threadpool->poll             = tpp->poll;
          threadpool->prio             = tpp->prio;
          threadpool->ec               = GGML_STATUS_SUCCESS;
@@ -9642,7 +9674,7 @@ index 867b0c04aee846915938802be8fb5fcfea1ff2cb..886ae3923a685ce741952e513ad76ce2
  }
  #endif
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131ad3b0fc57 100644
+index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..4479d469d0bfac2a1fe34f32c8b3599d9699a67c 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -9,8 +9,15 @@
@@ -10495,7 +10527,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                      }
  
                      last_i2 = i2;
-@@ -6990,6 +7648,46 @@ static void ggml_compute_forward_im2col_impl(
+@@ -6990,6 +7648,54 @@ static void ggml_compute_forward_im2col_impl(
      GGML_ASSERT(nb10 == sizeof(TSRC));
  
      // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
@@ -10508,7 +10540,8 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
 +        return !(e && atoi(e) == 0);
 +    }();
 +    if (IC < nth && split_rows_en) {
-+        float * const wdata = (float *) dst->data;
++        // the elements are read as TSRC and written as TDST, converted like the channel split below
++        TDST * const wdata = (TDST *) dst->data;
 +        const int64_t n_rows = N*OH*OW;
 +        const int64_t r0 = (n_rows*ith)/nth;
 +        const int64_t r1 = (n_rows*(ith + 1))/nth;
@@ -10518,9 +10551,9 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
 +            const int64_t ioh = (r/OW) % OH;
 +            const int64_t iow = r % OW;
 +
-+            float * dst_data = wdata + r*(IC*KH*KW); // [IC, KH, KW]
++            TDST * dst_data = wdata + r*(IC*KH*KW); // [IC, KH, KW]
 +            for (int64_t iic = 0; iic < IC; iic++) {
-+                const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
++                const TSRC * const src_data = (const TSRC *)((char *) src1->data + in*ofs0 + iic*ofs1); // [IH, IW]
 +
 +                for (int64_t ikh = 0; ikh < KH; ikh++) {
 +                    for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -10528,9 +10561,16 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
 +                        const int64_t iih = ioh*s1 + ikh*d1 - p1;
 +
 +                        if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
++                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = TDST();
++                        } else if constexpr (std::is_same_v<TSRC, TDST>) {
++                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data[iih*IW + iiw];
++                        } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_fp16_t>) {
++                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data[iih*IW + iiw]);
++                        } else if constexpr (std::is_same_v<TSRC, float> && std::is_same_v<TDST, ggml_bf16_t>) {
++                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
 +                        } else {
-+                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = (src_data[iih*IW + iiw]);
++                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = type_conversion_table<TDST>::from_f32(
++                                type_conversion_table<TSRC>::to_f32(src_data[iih*IW + iiw]));
 +                        }
 +                    }
 +                }
@@ -10542,7 +10582,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      {
          TDST * const wdata = (TDST *) dst->data;
  
-@@ -8605,6 +9303,46 @@ static void ggml_compute_forward_pad_f32(
+@@ -8605,6 +9311,46 @@ static void ggml_compute_forward_pad_f32(
      const int64_t nrows = ne1 * ne2 * ne3;
      const bool src_row_contig = src0->nb[0] == sizeof(float);
  
@@ -10589,7 +10629,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      for (int64_t row = ith; row < nrows; row += nth) {
          const int64_t i1 = row % ne1;
          const int64_t i2 = (row / ne1) % ne2;
-@@ -8879,6 +9617,62 @@ struct cmp_argsort {
+@@ -8879,6 +9625,62 @@ struct cmp_argsort {
      }
  };
  
@@ -10652,7 +10692,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  static void ggml_compute_forward_argsort_f32(
      const ggml_compute_params * params,
      ggml_tensor * dst) {
-@@ -8896,11 +9690,24 @@ static void ggml_compute_forward_argsort_f32(
+@@ -8896,11 +9698,24 @@ static void ggml_compute_forward_argsort_f32(
  
      ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
  
@@ -10677,7 +10717,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          for (int64_t j = 0; j < ne0; j++) {
              dst_data[j] = j;
          }
-@@ -8947,6 +9754,90 @@ struct cmp_top_k {
+@@ -8947,6 +9762,90 @@ struct cmp_top_k {
      }
  };
  
@@ -10768,7 +10808,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  static void ggml_compute_forward_top_k_f32(
      const ggml_compute_params * params,
      ggml_tensor * dst) {
-@@ -8966,9 +9857,25 @@ static void ggml_compute_forward_top_k_f32(
+@@ -8966,9 +9865,25 @@ static void ggml_compute_forward_top_k_f32(
  
      int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
  
@@ -10794,7 +10834,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          for (int64_t j = 0; j < ne00; j++) {
              tmp[j] = j;
          }
-@@ -9439,7 +10346,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+@@ -9439,7 +10354,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
          const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
  
          // bias rows of this query and head, queries of all streams are flattened
@@ -10807,7 +10847,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
  
          // online softmax / attention
-@@ -9623,10 +10534,54 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+@@ -9623,10 +10542,54 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
  
  // GQA-batched single-query decode chunk: loads K, V, and mask once per KV column
  // across g_cnt (1..GGML_FA_GQA_MAX) query heads sharing (ik2, ik3).
@@ -10862,7 +10902,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          const int64_t ik2,
          const int64_t h0,
          const int     g_cnt,
-@@ -9643,6 +10598,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9643,6 +10606,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
      const ggml_tensor * mask    = dst->src[3];
      const ggml_tensor * sinks   = dst->src[4];
      const ggml_tensor * kv_rows = dst->src[5];
@@ -10871,7 +10911,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
      GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
      GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
-@@ -9708,7 +10665,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9708,7 +10673,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
          VKQ_ptrs[g] = VKQ32[g];
          memset(VKQ_ptrs[g], 0, (size_t) DV * sizeof(float));
  
@@ -10880,7 +10920,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          if (q_to_vec_dot) {
              q_to_vec_dot(pq, Q_q[g], DK);
          } else {
-@@ -9716,18 +10673,40 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9716,18 +10681,40 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
          }
          Q_ptrs[g] = Q_q[g];
  
@@ -10923,7 +10963,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  #endif
  
      auto flush_block = [&](const int64_t * ik1_buf, const float (*mv_buf)[GGML_FA_GQA_MAX], const bool (*act_buf)[GGML_FA_GQA_MAX], int cnt) {
-@@ -9739,7 +10718,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9739,7 +10726,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
              const char * k_data = k_head_base + ik1_buf[m]*nbk1;
  #if GGML_FA_USE_AVX2
              if (k_q8_fast) {
@@ -10932,7 +10972,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              } else
  #endif
              {
-@@ -9752,14 +10731,80 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9752,14 +10739,80 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
          }
  
          float vs_buf[GGML_FA_GQA_MAX][8];
@@ -11021,7 +11061,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                  }
                  any_g = true;
                  float sg = s_buf[m][g] * scale;
-@@ -9795,7 +10840,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9795,7 +10848,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
              }
  #if GGML_FA_USE_AVX2
              const __m256 vdiff = _mm256_sub_ps(_mm256_loadu_ps(blk_scores), _mm256_set1_ps(M[g]));
@@ -11030,7 +11070,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              _mm256_storeu_ps(vs_buf[g], vexp);
              S[g] += fa_avx2_hsum_ps(vexp);
  #else
-@@ -9809,6 +10854,30 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9809,6 +10862,30 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
  #endif
          }
  
@@ -11061,7 +11101,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          for (int m = 0; m < cnt; ++m) {
              if (m + 2 < cnt) {
                  fa_prefetch_t0(v_head_base + ik1_buf[m + 2]*nbv1);
-@@ -9866,7 +10935,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9866,7 +10943,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
          }
  
          bool any_active = false;
@@ -11082,7 +11122,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const float m_base = mp0 ? GGML_CPU_FP16_TO_FP32(mp0[ic]) : 0.0f;
              for (int g = 0; g < g_cnt; ++g) {
                  const float m = m_base * slope[g];
-@@ -9947,7 +11028,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9947,7 +11036,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
      if (partials_base) {
          const int64_t partial_size = 2 + DV;
          for (int g = 0; g < g_cnt; ++g) {
@@ -11091,7 +11131,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              partial[0] = M[g];
              partial[1] = S[g];
              memcpy(partial + 2, VKQ_ptrs[g], (size_t) DV * sizeof(float));
-@@ -9958,13 +11039,362 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
+@@ -9958,13 +11047,362 @@ static void ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
              ggml_vec_scale_f32(DV, VKQ_ptrs[g], S_inv);
              const int64_t i2 = h0 + g;
              const int64_t i3 = iq3;
@@ -11455,7 +11495,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  static void ggml_compute_forward_flash_attn_ext_tiled(
          const ggml_compute_params * params,
          ggml_tensor * dst,
-@@ -10057,6 +11487,25 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -10057,6 +11495,25 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
      const ggml_tensor * bias_idxs = dst->src[7];
      const int64_t n_bins = bias ? bias->ne[0] : 0;
  
@@ -11481,7 +11521,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      // padding rows are masked, read row 0 for them
      const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
      auto kv_row = [rows](int64_t i) -> int64_t { return rows ? std::max<int32_t>(rows[i], 0) : i; };
-@@ -10107,24 +11556,41 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -10107,24 +11564,41 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
          }
      }
  
@@ -11524,7 +11564,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
              for (int tk = 0; tk < kv_tile; ++tk) {
                  float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-@@ -10166,6 +11632,201 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -10166,6 +11640,201 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
              shared_mask_ready = true;
          }
  
@@ -11726,7 +11766,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          // Pack K tile once for all g_cnt query heads sharing this KV head.
          {
              int tk = 0;
-@@ -10248,8 +11909,63 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -10248,8 +11917,63 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                  }
              }
  
@@ -11792,7 +11832,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              ggml_vec_scale_f32(tile_rows * KV_TILE_SZ, KQ, scale);
  
              if (logit_softcap != 0.0f) {
-@@ -10345,13 +12061,40 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -10345,13 +12069,40 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                      memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                  }
              }
@@ -11834,7 +11874,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          if (sinks) {
              const float s = ((float *)((char *) sinks->data))[iq2];
              for (int tq = 0; tq < tile_rows; ++tq) {
-@@ -10434,8 +12177,11 @@ static void ggml_flash_attn_ext_reduce_partials(
+@@ -10434,8 +12185,11 @@ static void ggml_flash_attn_ext_reduce_partials(
      const int64_t ne2 = dst->ne[2];
      const size_t  nb1 = dst->nb[1];
  
@@ -11848,7 +11888,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          float   M_final   = -INFINITY;
          float   S_final   = 0.0f;
          float * VKQ_final = thread_wdata;
-@@ -10446,7 +12192,7 @@ static void ggml_flash_attn_ext_reduce_partials(
+@@ -10446,7 +12200,7 @@ static void ggml_flash_attn_ext_reduce_partials(
              const int64_t ic_start = chunk_idx * chunk_size;
              if (ic_start >= n_kv_cols) continue;
  
@@ -11857,7 +11897,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const float   M_chunk   = partial[0];
              const float   S_chunk   = partial[1];
              const float * VKQ_chunk = partial + 2;
-@@ -10469,42 +12215,1003 @@ static void ggml_flash_attn_ext_reduce_partials(
+@@ -10469,42 +12223,1003 @@ static void ggml_flash_attn_ext_reduce_partials(
              const float S_inv = 1.0f / S_final;
              ggml_vec_scale_f32(DV, VKQ_final, S_inv);
          }
@@ -12889,7 +12929,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
      GGML_ASSERT(neq0 == DK);
      GGML_ASSERT(nek0 == DK);
-@@ -10557,18 +13264,20 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10557,18 +13272,20 @@ static void ggml_compute_forward_flash_attn_ext_f16(
      // Set LLAMA_MODCHIP_GQA_FA=0 to disable everywhere, or =2 to opt in on non-AVX2 ISAs.
      static const bool gqa_fa_active = ggml_fa_gqa_is_active();
  
@@ -12914,7 +12954,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
          int64_t n_kv_chunks = 1;
          int64_t chunk_size  = n_kv_cols;
-@@ -10589,10 +13298,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10589,10 +13306,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
              : nullptr;
  
          const int64_t total_tasks = n_base * n_kv_chunks;
@@ -12941,7 +12981,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const int64_t iq3       = t;
              const int64_t g0        = ig * g_blk;
              const int64_t h0        = ik2 * rk2 + g0;
-@@ -10600,7 +13322,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10600,7 +13330,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
              const int64_t ic_start  = chunk_idx * chunk_size;
              const int64_t ic_end    = std::min<int64_t>(ic_start + chunk_size, n_kv_cols);
              ggml_compute_forward_flash_attn_ext_f16_gqa_chunk(
@@ -12950,7 +12990,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                  partials_base, chunk_idx, n_kv_chunks);
          };
  
-@@ -10690,7 +13412,27 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10690,7 +13420,27 @@ static void ggml_compute_forward_flash_attn_ext_f16(
      use_tiled &= (DV % f32_epr == 0);
  #endif
  
@@ -12978,7 +13018,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          const int64_t gqa_blk_alloc = ggml_fa_gqa_blk(neq1, neq2, nek2, nev2, neq3, nek3, nev3);
          int64_t       gqa_blk       = gqa_blk_alloc;
          const int64_t n_q_tiles     = (neq1 + Q_TILE_SZ - 1) / Q_TILE_SZ;
-@@ -10709,7 +13451,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10709,7 +13459,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
          const int64_t total_tiles = n_q_tiles * n_head_grps;
          const bool    rev_causal  = (dst->src[3] != nullptr) && (n_q_tiles > 1) && (total_tiles > nth);
  
@@ -12996,7 +13036,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const int64_t raw_qt  = t / n_head_grps;
              int64_t       rem     = t % n_head_grps;
              const int64_t qt      = rev_causal ? (n_q_tiles - 1 - raw_qt) : raw_qt;
-@@ -10723,7 +13475,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10723,7 +13483,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                  const int64_t g0    = ig * gqa_blk;
                  const int64_t h0    = ih_base * rk2 + g0;
                  const int     g_cnt = (int) std::min<int64_t>(gqa_blk, rk2 - g0);
@@ -13009,7 +13049,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              } else {
                  const int64_t ik2 = ih_base / rk2;
                  const int64_t iv2 = ih_base / rv2;
-@@ -10731,8 +13487,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10731,8 +13495,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
              }
          };
  
@@ -13020,7 +13060,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                  run_tiled_task(t);
              }
          } else {
-@@ -10742,11 +13498,66 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -10742,11 +13506,66 @@ static void ggml_compute_forward_flash_attn_ext_f16(
              ggml_barrier(params->threadpool);
  
              int current_tile = ith;
@@ -13088,7 +13128,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
          return;
      }
  
-@@ -11187,11 +13998,93 @@ static void ggml_compute_forward_ssm_conv_t(
+@@ -11187,11 +14006,93 @@ static void ggml_compute_forward_ssm_conv_t(
      const int ir1 = MIN(ir0 + dr, nr);
      const int ir  = ir1 - ir0;
  
@@ -13187,7 +13227,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const float * GGML_RESTRICT c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
              T * GGML_RESTRICT x = (T *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
  
-@@ -11243,6 +14136,374 @@ void ggml_compute_forward_ssm_conv(
+@@ -11243,6 +14144,374 @@ void ggml_compute_forward_ssm_conv(
      }
  }
  
@@ -13562,7 +13602,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  // ggml_compute_forward_ssm_scan
  
  static void ggml_compute_forward_ssm_scan_f32(
-@@ -12388,13 +15649,190 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+@@ -12388,13 +15657,190 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
  }
  
  // ggml_compute_forward_gated_delta_net
@@ -13756,7 +13796,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
      ggml_tensor * src_q     = dst->src[0];
      ggml_tensor * src_k     = dst->src[1];
-@@ -12430,6 +15868,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12430,6 +15876,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
      const bool kda = (neg0 == S_v);
  
@@ -13768,7 +13808,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
      const int64_t K = ggml_get_op_params_i32(dst, 0);
      GGML_ASSERT(K >= 1);
-@@ -12443,17 +15886,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12443,17 +15894,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      const ggml_tensor * src_n_rep = dst->src[9];
      const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
      const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
@@ -13790,7 +13830,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
      // output layout: [attn_scores | new_states]
      // attn_scores: S_v * H * n_tokens * n_seqs    floats
-@@ -12461,7 +15902,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12461,7 +15910,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
      const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
      float * attn_out_base  = (float *)dst->data;
@@ -13802,7 +13842,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
      // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
      // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
-@@ -12500,126 +15944,50 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12500,126 +15952,50 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
          const int64_t iq3 = iv3 / rq3;
          const int64_t ik3 = iv3 / rk3;
  
@@ -13959,7 +13999,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              }
              continue;
          }
-@@ -12627,28 +15995,193 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12627,28 +16003,193 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
          // attn output pointer for first token of this (head, seq)
          float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
  
@@ -14173,7 +14213,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
              const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
              const float * GGML_RESTRICT g_d = (const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
-@@ -12665,6 +16198,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12665,6 +16206,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  exp_g0 = expf(g_d[0]);
              }
  
@@ -14181,7 +14221,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  #if defined(__AVX512F__)
              if (S_v == 128) {
                  const __m512 k0 = _mm512_loadu_ps(k_d +   0), k1 = _mm512_loadu_ps(k_d +  16);
-@@ -12686,7 +16220,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12686,7 +16228,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  const __m512 g6 = kda ? _mm512_loadu_ps(delta +  96) : g0;
                  const __m512 g7 = kda ? _mm512_loadu_ps(delta + 112) : g0;
  
@@ -14190,7 +14230,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                      const float * s_row = s_src_mat + j * 128;
                      float       * d_row = s_out     + j * 128;
  
-@@ -12733,8 +16267,43 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12733,8 +16275,43 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  }
              } else
  #endif
@@ -14236,7 +14276,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
                      const float * s_row = s_src_mat + j * S_v;
                      float       * d_row = s_out     + j * S_v;
                      int64_t i = 0;
-@@ -12819,6 +16388,256 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12819,6 +16396,256 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
              attn_data += S_v * H; // advance to next token
  
@@ -14493,7 +14533,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              if (K > 1) {
                  const int64_t target_slot = n_tokens - 1 - t;
                  if (target_slot >= 0 && target_slot < K) {
-@@ -12833,24 +16652,112 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12833,24 +16660,112 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
  
  template <typename T>
@@ -14608,7 +14648,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  void ggml_compute_forward_gated_delta_net(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -12859,11 +16766,11 @@ void ggml_compute_forward_gated_delta_net(
+@@ -12859,11 +16774,11 @@ void ggml_compute_forward_gated_delta_net(
      switch (src0->type) {
          case GGML_TYPE_F32:
              {
@@ -14622,7 +14662,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              } break;
          default:
              {
-@@ -13011,6 +16918,18 @@ void ggml_compute_forward_dsv4_hc_comb(
+@@ -13011,6 +16926,18 @@ void ggml_compute_forward_dsv4_hc_comb(
      }
  }
  
@@ -14641,7 +14681,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  // ggml_compute_forward_dsv4_hc_pre
  
  template <typename T>
-@@ -13097,6 +17016,47 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
+@@ -13097,6 +17024,47 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
          return;
      }
  
@@ -14689,7 +14729,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      const int64_t nr  = n_embd * n_tokens;
      const int64_t dr  = (nr + nth - 1) / nth;
      const int64_t ir0 = dr * ith;
-@@ -13456,6 +17416,186 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -13456,6 +17424,186 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      }
  }
  
@@ -14876,7 +14916,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  void ggml_compute_forward_dsv4_hc_post(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -13477,44 +17617,247 @@ void ggml_compute_forward_dsv4_hc_post(
+@@ -13477,44 +17625,247 @@ void ggml_compute_forward_dsv4_hc_post(
      }
  }
  
@@ -15136,7 +15176,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
              for (int64_t c = 0; c < n_kv; ++c) {
                  ((ggml_fp16_t *) dst_row)[c] = ninf;
-@@ -13527,30 +17870,117 @@ void ggml_compute_forward_top_k_mask(
+@@ -13527,30 +17878,117 @@ void ggml_compute_forward_top_k_mask(
  
          auto keep = [&](int32_t c) {
              if (c >= 0 && c < n_kv) {
@@ -15270,7 +15310,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
              }
          }
  
-@@ -13562,6 +17992,7 @@ void ggml_compute_forward_top_k_mask(
+@@ -13562,6 +18000,7 @@ void ggml_compute_forward_top_k_mask(
          }
      }
  }
@@ -15278,7 +15318,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  
  // ggml_compute_forward_top_k_rows
  
-@@ -14416,6 +18847,69 @@ static inline float ggml_fwht_load(const ggml_fp16_t value) {
+@@ -14416,6 +18855,69 @@ static inline float ggml_fwht_load(const ggml_fp16_t value) {
      return ggml_fp16_to_fp32(value);
  }
  
@@ -15348,7 +15388,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  template<typename src_t>
  static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, ggml_tensor * dst) {
      const ggml_tensor * src0 = dst->src[0];
-@@ -14446,6 +18940,8 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
+@@ -14446,6 +18948,8 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
  #if defined(__AVX512F__)
      const __m512 v_scale = _mm512_set1_ps(scale);
      const __m512 v_zero  = _mm512_setzero_ps();
@@ -15357,7 +15397,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  #endif
      int64_t i13 = start_row / (ne11 * ne12);
      int64_t rem = start_row - i13 * (ne11 * ne12);
-@@ -14485,6 +18981,13 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
+@@ -14485,6 +18989,13 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
                  continue;
              }
          }
@@ -15371,7 +15411,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  #endif
  
          for (int64_t j = 0; j < n; j++) {
-@@ -14552,6 +19055,517 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
+@@ -14552,6 +19063,517 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
  
  // ggml_compute_forward_lightning_indexer
  
@@ -15889,7 +15929,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
  void ggml_compute_forward_lightning_indexer(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -14606,6 +19620,44 @@ void ggml_compute_forward_lightning_indexer(
+@@ -14606,6 +19628,44 @@ void ggml_compute_forward_lightning_indexer(
      const int ir0 = dr*ith;
      const int ir1 = MIN(ir0 + dr, nr);
  
@@ -15934,7 +15974,7 @@ index 742762ec33ac926b7f3809fb85a6f479f5ef10e6..0343193b7fbb9c2c8b2868235df3131a
      static const bool use_fast_idx = []() {
          const char * e = std::getenv("MODCHIP_FAST_IDX");
          return !(e && e[0] != '\0' && std::atoi(e) == 0);
-@@ -14678,3 +19730,322 @@ void ggml_compute_forward_lightning_indexer(
+@@ -14678,3 +19738,322 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }
