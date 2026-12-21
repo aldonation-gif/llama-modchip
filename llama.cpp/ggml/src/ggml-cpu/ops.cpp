@@ -4593,7 +4593,26 @@ static void ggml_compute_forward_rms_norm_f32(
     GGML_ASSERT(eps >= 0.0f);
 
     const int64_t n_rows = ne01 * ne02 * ne03;
+#if defined(__AVX2__)
+    static const int mc_rms_fused_scale = []() {
+        const char * e = getenv("MODCHIP_RMS_FUSED_SCALE");
+        return (e && atoi(e) != 0) ? 1 : 0;
+    }();
+    static const int mc_rms_dyn = []() {
+        const char * e = getenv("MODCHIP_RMS_DYN");
+        return (e && atoi(e) != 0) ? 1 : 0;
+    }();
+    const bool use_rms_dyn = mc_rms_dyn && nth > 1 && n_rows >= 32;
+    if (use_rms_dyn) {
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+    }
+    for (int64_t ir = ith; ir < n_rows; ir = use_rms_dyn ? ggml_threadpool_chunk_add(params->threadpool, 1) : (ir + nth)) {
+#else
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
+#endif
         const int64_t i01 = ir % ne01;
         const int64_t i02 = (ir / ne01) % ne02;
         const int64_t i03 = ir / (ne01 * ne02);
@@ -4663,8 +4682,32 @@ static void ggml_compute_forward_rms_norm_f32(
                 y[j00] = x[j00] * scale * w[j00];
             }
         } else {
-            memcpy(y, x, ne00 * sizeof(float));
-            ggml_vec_scale_f32(ne00, y, scale);
+#if defined(__AVX2__)
+            if (mc_rms_fused_scale) {
+                const __m256 vscale = _mm256_set1_ps(scale);
+                int64_t j00 = 0;
+                for (; j00 + 31 < ne00; j00 += 32) {
+                    const __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(x + j00 +  0), vscale);
+                    const __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(x + j00 +  8), vscale);
+                    const __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(x + j00 + 16), vscale);
+                    const __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(x + j00 + 24), vscale);
+                    _mm256_storeu_ps(y + j00 +  0, r0);
+                    _mm256_storeu_ps(y + j00 +  8, r1);
+                    _mm256_storeu_ps(y + j00 + 16, r2);
+                    _mm256_storeu_ps(y + j00 + 24, r3);
+                }
+                for (; j00 + 7 < ne00; j00 += 8) {
+                    _mm256_storeu_ps(y + j00, _mm256_mul_ps(_mm256_loadu_ps(x + j00), vscale));
+                }
+                for (; j00 < ne00; j00++) {
+                    y[j00] = x[j00] * scale;
+                }
+            } else
+#endif
+            {
+                memcpy(y, x, ne00 * sizeof(float));
+                ggml_vec_scale_f32(ne00, y, scale);
+            }
         }
     }
 }
@@ -5663,12 +5706,40 @@ static void ggml_compute_forward_scale_f32(
         const float * x = (const float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
 
         if (b == 0.0f) {
-            if (dst->data != src0->data) {
-                // src0 is same shape as dst => same indices
-                // TODO: add x parameter to ggml_vec_scale_f32 and remove this memcpy
-                memcpy(y, x, nc * sizeof(float));
+#if defined(__AVX2__)
+            static const int mc_sc_fused = []() {
+                const char * e = getenv("MODCHIP_RMS_FUSED_SCALE");
+                return (e && atoi(e) != 0) ? 1 : 0;
+            }();
+            if (mc_sc_fused) {
+                const __m256 vs = _mm256_set1_ps(s);
+                int j = 0;
+                for (; j + 31 < nc; j += 32) {
+                    const __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(x + j +  0), vs);
+                    const __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(x + j +  8), vs);
+                    const __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(x + j + 16), vs);
+                    const __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(x + j + 24), vs);
+                    _mm256_storeu_ps(y + j +  0, r0);
+                    _mm256_storeu_ps(y + j +  8, r1);
+                    _mm256_storeu_ps(y + j + 16, r2);
+                    _mm256_storeu_ps(y + j + 24, r3);
+                }
+                for (; j + 7 < nc; j += 8) {
+                    _mm256_storeu_ps(y + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), vs));
+                }
+                for (; j < nc; j++) {
+                    y[j] = x[j] * s;
+                }
+            } else
+#endif
+            {
+                if (dst->data != src0->data) {
+                    // src0 is same shape as dst => same indices
+                    // TODO: add x parameter to ggml_vec_scale_f32 and remove this memcpy
+                    memcpy(y, x, nc * sizeof(float));
+                }
+                ggml_vec_scale_f32(nc, y, s);
             }
-            ggml_vec_scale_f32(nc, y, s);
         } else {
             ggml_vec_mad1_f32(nc, y, x, s, b);
         }
@@ -14327,6 +14398,11 @@ void ggml_compute_forward_concat_ssm_conv_silu_fused(
         return;
     }
     const int n_vec = C - C % 8;
+    static const int mc_conv_silu_reg = []() {
+        const char * e = getenv("MODCHIP_CONV_SILU_REG");
+        return (e && atoi(e) != 0) ? 1 : 0;
+    }();
+    const bool silu_in_reg = mc_conv_silu_reg && (ir0 % 8 == 0);
 
     // channel blocks: weights and state transposed to [tap][channel], 4 token rows of the block in L1
     enum { CB = 256 };
@@ -14364,21 +14440,31 @@ void ggml_compute_forward_concat_ssm_conv_silu_fused(
                 float * out = (float *) ((char *) dst->data + (int64_t) t*dst->nb[1] + (int64_t) i3*dst->nb[2]);
                 float * o = out + c0;
                 int j = 0;
-                for (; j + 8 <= cb; j += 8) {
-                    __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
-                    _mm256_storeu_ps(o + j, acc);
+                if (silu_in_reg && c0 + cb <= n_vec && (cb % 8) == 0) {
+                    for (; j + 8 <= cb; j += 8) {
+                        __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
+                        _mm256_storeu_ps(o + j, ggml_v_silu(acc));
+                    }
+                } else {
+                    for (; j + 8 <= cb; j += 8) {
+                        __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
+                        _mm256_storeu_ps(o + j, acc);
+                    }
+                    for (; j < cb; j += 4) {
+                        __m128 acc = _mm_mul_ps(_mm_loadu_ps(e[0] + j), _mm_loadu_ps(wT[0] + j));
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[1] + j), _mm_loadu_ps(wT[1] + j), acc);
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[2] + j), _mm_loadu_ps(wT[2] + j), acc);
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[3] + j), _mm_loadu_ps(wT[3] + j), acc);
+                        _mm_storeu_ps(o + j, acc);
+                    }
+                    ggml_ssm_conv_silu_range(out, c0, c0 + cb, n_vec);
                 }
-                for (; j < cb; j += 4) {
-                    __m128 acc = _mm_mul_ps(_mm_loadu_ps(e[0] + j), _mm_loadu_ps(wT[0] + j));
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[1] + j), _mm_loadu_ps(wT[1] + j), acc);
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[2] + j), _mm_loadu_ps(wT[2] + j), acc);
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[3] + j), _mm_loadu_ps(wT[3] + j), acc);
-                    _mm_storeu_ps(o + j, acc);
-                }
-                ggml_ssm_conv_silu_range(out, c0, c0 + cb, n_vec);
             }
         }
     }
@@ -14467,6 +14553,11 @@ void ggml_compute_forward_cont_ssm_conv_silu_fused(
         return;
     }
     const int n_vec = C - C % 8;
+    static const int mc_conv_silu_reg = []() {
+        const char * e = getenv("MODCHIP_CONV_SILU_REG");
+        return (e && atoi(e) != 0) ? 1 : 0;
+    }();
+    const bool silu_in_reg = mc_conv_silu_reg && (ir0 % 8 == 0);
 
     enum { CB = 256 };
     float wT[4][CB];
@@ -14487,21 +14578,31 @@ void ggml_compute_forward_cont_ssm_conv_silu_fused(
                 float * out = (float *) ((char *) dst->data + (int64_t) t*dst->nb[1] + (int64_t) i3*dst->nb[2]);
                 float * o = out + c0;
                 int j = 0;
-                for (; j + 8 <= cb; j += 8) {
-                    __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
-                    _mm256_storeu_ps(o + j, acc);
+                if (silu_in_reg && c0 + cb <= n_vec && (cb % 8) == 0) {
+                    for (; j + 8 <= cb; j += 8) {
+                        __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
+                        _mm256_storeu_ps(o + j, ggml_v_silu(acc));
+                    }
+                } else {
+                    for (; j + 8 <= cb; j += 8) {
+                        __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(e[0] + j), _mm256_loadu_ps(wT[0] + j));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[1] + j), _mm256_loadu_ps(wT[1] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[2] + j), _mm256_loadu_ps(wT[2] + j), acc);
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(e[3] + j), _mm256_loadu_ps(wT[3] + j), acc);
+                        _mm256_storeu_ps(o + j, acc);
+                    }
+                    for (; j < cb; j += 4) {
+                        __m128 acc = _mm_mul_ps(_mm_loadu_ps(e[0] + j), _mm_loadu_ps(wT[0] + j));
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[1] + j), _mm_loadu_ps(wT[1] + j), acc);
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[2] + j), _mm_loadu_ps(wT[2] + j), acc);
+                        acc = _mm_fmadd_ps(_mm_loadu_ps(e[3] + j), _mm_loadu_ps(wT[3] + j), acc);
+                        _mm_storeu_ps(o + j, acc);
+                    }
+                    ggml_ssm_conv_silu_range(out, c0, c0 + cb, n_vec);
                 }
-                for (; j < cb; j += 4) {
-                    __m128 acc = _mm_mul_ps(_mm_loadu_ps(e[0] + j), _mm_loadu_ps(wT[0] + j));
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[1] + j), _mm_loadu_ps(wT[1] + j), acc);
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[2] + j), _mm_loadu_ps(wT[2] + j), acc);
-                    acc = _mm_fmadd_ps(_mm_loadu_ps(e[3] + j), _mm_loadu_ps(wT[3] + j), acc);
-                    _mm_storeu_ps(o + j, acc);
-                }
-                ggml_ssm_conv_silu_range(out, c0, c0 + cb, n_vec);
             }
         }
     }
@@ -16980,8 +17081,18 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
         const int64_t dr  = by_tok ? 0 : (n_embd + nth - 1) / nth;
         const int64_t i00 = by_tok ? 0 : dr * ith;
         const int64_t i01 = by_tok ? n_embd : MIN(i00 + dr, n_embd);
-        if (i00 >= i01) return;
-        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it += by_tok ? nth : 1) {
+        static const int mc_hc_post_dyn = []() {
+            const char * e = getenv("MODCHIP_HC_DYN");
+            return (e && atoi(e) != 0) ? 1 : 0;
+        }();
+        const bool hc_dyn = mc_hc_post_dyn && by_tok && nth > 1 && n_tokens >= nth * 4;
+        if (hc_dyn) {
+            if (ith == 0) ggml_threadpool_chunk_set(params->threadpool, nth);
+            ggml_barrier(params->threadpool);
+        } else if (i00 >= i01) {
+            return;
+        }
+        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it = hc_dyn ? ggml_threadpool_chunk_add(params->threadpool, 1) : (it + (by_tok ? nth : 1))) {
             const float w0 = scale * (*(const float *) ((const char *) weights->data + 0*nbw0 + it*nbw1));
             const float w1 = scale * (*(const float *) ((const char *) weights->data + 1*nbw0 + it*nbw1));
             const float w2 = scale * (*(const float *) ((const char *) weights->data + 2*nbw0 + it*nbw1));
@@ -17032,10 +17143,20 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
         const int64_t dr  = by_tok ? 0 : (((n_embd + nth - 1) / nth + 7) & ~(int64_t) 7);
         const int64_t i00 = by_tok ? 0 : dr * ith;
         const int64_t i01 = by_tok ? n_embd : MIN(i00 + dr, n_embd);
-        if (i00 >= i01) return;
+        static const int mc_hc_dyn = []() {
+            const char * e = getenv("MODCHIP_HC_DYN");
+            return (e && atoi(e) != 0) ? 1 : 0;
+        }();
+        const bool hc_dyn = mc_hc_dyn && by_tok && nth > 1 && n_tokens >= nth * 4;
+        if (hc_dyn) {
+            if (ith == 0) ggml_threadpool_chunk_set(params->threadpool, nth);
+            ggml_barrier(params->threadpool);
+        } else if (i00 >= i01) {
+            return;
+        }
         const __m256 one = _mm256_set1_ps(1.0f);
         const __m256 vs  = _mm256_set1_ps(scale);
-        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it += by_tok ? nth : 1) {
+        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it = hc_dyn ? ggml_threadpool_chunk_add(params->threadpool, 1) : (it + (by_tok ? nth : 1))) {
             const float * xp[4];
             const float * gp[4];
             for (int ih = 0; ih < 4; ++ih) {
@@ -17235,8 +17356,18 @@ static void ggml_compute_forward_dsv4_hc_post_t(
         const int64_t dr  = by_tok ? 0 : (n_embd + nth - 1) / nth;
         const int64_t i00 = by_tok ? 0 : dr * ith;
         const int64_t i01 = by_tok ? n_embd : MIN(i00 + dr, n_embd);
-        if (i00 >= i01) return;
-        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it += by_tok ? nth : 1) {
+        static const int mc_hc_post_dyn = []() {
+            const char * e = getenv("MODCHIP_HC_DYN");
+            return (e && atoi(e) != 0) ? 1 : 0;
+        }();
+        const bool hc_dyn = mc_hc_post_dyn && by_tok && nth > 1 && n_tokens >= nth * 4;
+        if (hc_dyn) {
+            if (ith == 0) ggml_threadpool_chunk_set(params->threadpool, nth);
+            ggml_barrier(params->threadpool);
+        } else if (i00 >= i01) {
+            return;
+        }
+        for (int64_t it = by_tok ? ith : 0; it < n_tokens; it = hc_dyn ? ggml_threadpool_chunk_add(params->threadpool, 1) : (it + (by_tok ? nth : 1))) {
             const float p0 = *(const float *) ((const char *) post->data + 0*nbp0 + it*nbp1);
             const float p1 = *(const float *) ((const char *) post->data + 1*nbp0 + it*nbp1);
             const float p2 = *(const float *) ((const char *) post->data + 2*nbp0 + it*nbp1);

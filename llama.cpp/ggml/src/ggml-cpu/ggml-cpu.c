@@ -633,6 +633,9 @@ struct ggml_threadpool {
     size_t     mc_q8l_cap;               // bytes per slot
     const struct ggml_cgraph * mc_q8l_graph; // last graph sized for it (a reused decode graph is not scanned again)
     int        mc_q8l_graph_nodes;
+    // modchip: 1-slot cache for rounded F32->BF16->F32 src1 activations (MODCHIP_BF16_F32B_CACHE)
+    float *    mc_bf16b_buf;
+    size_t     mc_bf16b_cap;
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -1343,6 +1346,9 @@ static MC_TLS bool   g_tls_q8_valid = false;
 static MC_TLS int  g_tls_q8l_slot = -1;
 static MC_TLS bool g_tls_q8l_bpre = false;
 static MC_TLS bool g_tls_q8l_done = false;
+static MC_TLS bool g_tls_bf16b_en = false;
+static MC_TLS bool g_tls_bf16b_hit = false;
+static MC_TLS bool g_tls_bf16b_done = false;
 
 static bool mc_q8l_enabled(void) {
     static int en = -1;
@@ -2568,20 +2574,45 @@ UseGgmlGemm1:;
     // MODCHIP_BF16_F32B=0 keeps the bf16 B path.
     if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !params->use_ref && modchip_bf16_f32b_enabled() &&
             ne11 >= 2 && (ne01 % 4) == 0 && ggml_is_contiguous(src1) && nb01 >= (size_t) ne00*2) {
-        float * wf = (float *) params->wdata;
         const int64_t nrows1 = ne11 * ne12 * ne13;
-        GGML_ASSERT(params->wsize >= (size_t) nrows1 * ne10 * sizeof(float));
-        ggml_bf16_t tmp[512];
-        for (int64_t ir = ith; ir < nrows1; ir += nth) {
-            const float * x = (const float *) ((const char *) src1->data + ir*nb11);
-            float       * y = wf + ir*ne10;
-            for (int64_t c0 = 0; c0 < ne10; c0 += 512) {
-                const int64_t cn = MIN(512, ne10 - c0);
-                ggml_cpu_fp32_to_bf16(x + c0, tmp, cn);
-                ggml_cpu_bf16_to_fp32(tmp, y + c0, cn);
+        const size_t need_b = (size_t) nrows1 * ne10 * sizeof(float);
+        float * wf = (float *) params->wdata;
+        bool cache_hit = false;
+        if (g_tls_bf16b_en && params->threadpool != NULL && need_b <= ((size_t) 16 << 20)) {
+            struct ggml_threadpool * tp = params->threadpool;
+            if (!g_tls_bf16b_hit) {
+                if (ith == 0 && tp->mc_bf16b_cap < need_b) {
+                    if (tp->mc_bf16b_buf != NULL) {
+                        ggml_aligned_free(tp->mc_bf16b_buf, tp->mc_bf16b_cap);
+                    }
+                    tp->mc_bf16b_buf = (float *) ggml_aligned_malloc(need_b);
+                    tp->mc_bf16b_cap = tp->mc_bf16b_buf ? need_b : 0;
+                }
+                ggml_barrier(tp);
             }
+            if (tp->mc_bf16b_buf != NULL && tp->mc_bf16b_cap >= need_b) {
+                wf = tp->mc_bf16b_buf;
+                cache_hit = g_tls_bf16b_hit;
+                g_tls_bf16b_done = true;
+            } else {
+                GGML_ASSERT(params->wsize >= need_b);
+            }
+        } else {
+            GGML_ASSERT(params->wsize >= need_b);
         }
-        ggml_barrier(params->threadpool);
+        if (!cache_hit) {
+            ggml_bf16_t tmp[512];
+            for (int64_t ir = ith; ir < nrows1; ir += nth) {
+                const float * x = (const float *) ((const char *) src1->data + ir*nb11);
+                float       * y = wf + ir*ne10;
+                for (int64_t c0 = 0; c0 < ne10; c0 += 512) {
+                    const int64_t cn = MIN(512, ne10 - c0);
+                    ggml_cpu_fp32_to_bf16(x + c0, tmp, cn);
+                    ggml_cpu_bf16_to_fp32(tmp, y + c0, cn);
+                }
+            }
+            ggml_barrier(params->threadpool);
+        }
         for (int64_t i13 = 0; i13 < ne13; i13++) {
             for (int64_t i12 = 0; i12 < ne12; i12++) {
                 const bool ok = llamafile_sgemm_bf16_f32b(params, ne01, ne11, ne00,
@@ -2603,10 +2634,17 @@ UseGgmlGemm1:;
     // the extra buffer costs more: +6%)
     ggml_gemm_panel_pre_t mc_bpre_fn  = NULL;
     char *                mc_bpre_buf = NULL;
+    static atomic_int s_bpre_min_rows = -1;
+    int bpre_min_rows = atomic_load_explicit(&s_bpre_min_rows, memory_order_relaxed);
+    if (bpre_min_rows < 0) {
+        const char * e = getenv("MODCHIP_BPRE_MIN_ROWS");
+        bpre_min_rows = (e && e[0] != '\0') ? atoi(e) : 512;
+        atomic_store_explicit(&s_bpre_min_rows, bpre_min_rows, memory_order_relaxed);
+    }
     if (!params->use_ref && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_0 &&
             ((g_tls_q8_wdata == NULL && !g_tls_q8_valid) || g_tls_q8l_slot >= 0) &&
             ne12 == 1 && ne13 == 1 && ne11 >= nth && ne11 >= modchip_panel_min_cols(src0->type, ne00) &&
-            dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) && ne01 >= 512 && (ne00 % 32) == 0) {
+            dst->nb[0] == sizeof(float) && src0->nb[0] == ggml_type_size(src0->type) && ne01 >= bpre_min_rows && (ne00 % 32) == 0) {
         const size_t off  = GGML_PAD(ggml_row_size(GGML_TYPE_Q8_0, ne10) * ne11, 64);
         const size_t need = off + ggml_panel_q8_0_prepack_size(ne10, ne11);
         if (g_tls_q8l_slot >= 0 || params->wsize >= need) {
@@ -2794,8 +2832,20 @@ UseGgmlGemm2:;
                 // the 1xN kernels, so neither the 24-row panel minimum nor the rows-first split below applies
                 const bool mc_fewcols = mc_prefer_avxvnni_panel && nr1 < modchip_panel_min_cols(src0->type, ne00) && modchip_mm_fewcols_enabled();
                 if (mc_prefer_avxvnni_panel) {
-                    c0 = ((c0 + 7) / 8) * 8;
-                    if (c0 < (mc_fewcols ? 8 : 24)) c0 = mc_fewcols ? 8 : 24;
+                    static atomic_int s_c0_16 = -1;
+                    int c0_16 = atomic_load_explicit(&s_c0_16, memory_order_relaxed);
+                    if (c0_16 < 0) {
+                        const char * e = getenv("MODCHIP_MM_C0_16");
+                        c0_16 = (e && atoi(e) != 0) ? 1 : 0;
+                        atomic_store_explicit(&s_c0_16, c0_16, memory_order_relaxed);
+                    }
+                    if (c0_16 && !mc_fewcols) {
+                        c0 = ((c0 + 15) / 16) * 16;
+                        if (c0 < 32) c0 = 32;
+                    } else {
+                        c0 = ((c0 + 7) / 8) * 8;
+                        if (c0 < (mc_fewcols ? 8 : 24)) c0 = mc_fewcols ? 8 : 24;
+                    }
                 } else if (c0 < 16) {
                     c0 = 16;
                 }
@@ -3528,7 +3578,16 @@ static void ggml_compute_forward_mul_mat_id(
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : wdata_q8;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         const int64_t nr0 = ne01;
-        const int n_sub = (nr0 >= 2048) ? 8 : 4;
+        static atomic_int s_mmid_nsub = -1;
+        int nsub_env = atomic_load_explicit(&s_mmid_nsub, memory_order_relaxed);
+        if (nsub_env < 0) {
+            const char * e = getenv("MODCHIP_MMID_NSUB");
+            nsub_env = (e && e[0] != '\0') ? atoi(e) : 0;
+            atomic_store_explicit(&s_mmid_nsub, nsub_env, memory_order_relaxed);
+        }
+        int n_sub = (nr0 >= 2048) ? 8 : 4;
+        if (nsub_env == 5) n_sub = (nr0 >= 2048) ? 16 : 8;
+        else if (nsub_env == 7) n_sub = 8;
         const int64_t dr0 = (((nr0 + n_sub - 1) / n_sub) + 15) & ~15LL;
         const int total_tasks = n_active * n_sub;
         atomic_int * global_ctr = (atomic_int *)(atomic_current_chunk + mc_flat_ctr);
@@ -5021,6 +5080,9 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
             ggml_aligned_free(threadpool->mc_q8l_buf[s], threadpool->mc_q8l_cap);
         }
     }
+    if (threadpool->mc_bf16b_buf != NULL) {
+        ggml_aligned_free(threadpool->mc_bf16b_buf, threadpool->mc_bf16b_cap);
+    }
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
 }
@@ -6055,6 +6117,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     } q8l[MC_Q8L_SLOTS];
     memset(q8l, 0, sizeof(q8l));
     int q8l_next = 0;
+    static atomic_int s_bf16b_cache_en = -1;
+    int bf16b_cache_en = atomic_load_explicit(&s_bf16b_cache_en, memory_order_relaxed);
+    if (bf16b_cache_en < 0) {
+        const char * e = getenv("MODCHIP_BF16_F32B_CACHE");
+        bf16b_cache_en = (e && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&s_bf16b_cache_en, bf16b_cache_en, memory_order_relaxed);
+    }
+    uintptr_t bf16b_src1 = 0, bf16b_bs = 0, bf16b_be = 0;
+    int64_t bf16b_rows = 0, bf16b_ne10 = 0;
+    size_t bf16b_nb11 = 0;
     uintptr_t last_mmid_ids_data = 0;
     uintptr_t last_mmid_ids_base_start = 0;
     uintptr_t last_mmid_ids_base_end = 0;
@@ -6210,13 +6282,29 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                         q8l[s].src1_data = 0;
                     }
                 }
+                if (bf16b_src1 && ws < bf16b_be && bf16b_bs < we) {
+                    bf16b_src1 = 0;
+                }
             }
             last_mmid_ids_data = 0;
             node_n += n_fused;
         } else {
             g_tls_q8_wdata = NULL;
             g_tls_q8_valid = false;
+            g_tls_bf16b_en = bf16b_cache_en != 0;
+            g_tls_bf16b_hit = false;
+            g_tls_bf16b_done = false;
             g_tls_mmid_ids_valid = false;
+            if (bf16b_cache_en && node->op == GGML_OP_MUL_MAT && !params.use_ref &&
+                node->src[0]->type == GGML_TYPE_BF16 && node->src[1]->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 2) {
+                const struct ggml_tensor * s1 = node->src[1];
+                const int64_t nrows1 = s1->ne[1] * s1->ne[2] * s1->ne[3];
+                if (bf16b_src1 == (uintptr_t) s1->data && bf16b_rows == nrows1 &&
+                    bf16b_ne10 == s1->ne[0] && bf16b_nb11 == s1->nb[1]) {
+                    g_tls_bf16b_hit = true;
+                }
+            }
             g_tls_moe_skip_mask = 0;
             ggml_cpu_nt_stream_active = false;
 
@@ -6423,6 +6511,24 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 if (q8l[s].src1_data && ws < q8l[s].base_end && q8l[s].base_start < we) {
                     q8l[s].src1_data = 0;
                 }
+            }
+            if (g_tls_bf16b_done) {
+                if (!g_tls_bf16b_hit) {
+                    const struct ggml_tensor * s1 = node->src[1];
+                    const struct ggml_tensor * s1_base = s1;
+                    while (s1_base->view_src) s1_base = s1_base->view_src;
+                    bf16b_src1 = (uintptr_t) s1->data;
+                    bf16b_bs   = (uintptr_t) s1_base->data;
+                    bf16b_be   = bf16b_bs + ggml_nbytes(s1_base);
+                    bf16b_rows = s1->ne[1] * s1->ne[2] * s1->ne[3];
+                    bf16b_ne10 = s1->ne[0];
+                    bf16b_nb11 = s1->nb[1];
+                }
+                g_tls_bf16b_done = false;
+            }
+            g_tls_bf16b_hit = false;
+            if (bf16b_src1 && ws < bf16b_be && bf16b_bs < we) {
+                bf16b_src1 = 0;
             }
             if (last_mmid_ids_data && ws < last_mmid_ids_base_end && last_mmid_ids_base_start < we) {
                 last_mmid_ids_data = 0;
@@ -6781,6 +6887,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->mc_q8l_cap       = 0;
         threadpool->mc_q8l_graph     = NULL;
         threadpool->mc_q8l_graph_nodes = 0;
+        threadpool->mc_bf16b_buf     = NULL;
+        threadpool->mc_bf16b_cap     = 0;
     }
 
     // Allocate and init workers state

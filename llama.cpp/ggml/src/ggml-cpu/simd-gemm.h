@@ -29,6 +29,41 @@ static inline void simd_gemm_ukernel(
 {
     static constexpr int KN = GGML_F32_EPR;
 
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__AVX2__) || defined(__AVX__))
+    // Explicit register accumulators prevent GCC -fprofile-use from placing acc[RM][RN] on stack
+    if constexpr (RM >= 1 && RM <= 6 && (RN == 1 || RN == 2)) {
+        GGML_F32_VEC a00 = GGML_F32_VEC_LOAD(C + 0 * N);
+        GGML_F32_VEC a10{}, a20{}, a30{}, a40{}, a50{};
+        GGML_F32_VEC a01{}, a11{}, a21{}, a31{}, a41{}, a51{};
+        if constexpr (RN == 2) a01 = GGML_F32_VEC_LOAD(C + 0 * N + KN);
+        if constexpr (RM > 1) { a10 = GGML_F32_VEC_LOAD(C + 1 * N); if constexpr (RN == 2) a11 = GGML_F32_VEC_LOAD(C + 1 * N + KN); }
+        if constexpr (RM > 2) { a20 = GGML_F32_VEC_LOAD(C + 2 * N); if constexpr (RN == 2) a21 = GGML_F32_VEC_LOAD(C + 2 * N + KN); }
+        if constexpr (RM > 3) { a30 = GGML_F32_VEC_LOAD(C + 3 * N); if constexpr (RN == 2) a31 = GGML_F32_VEC_LOAD(C + 3 * N + KN); }
+        if constexpr (RM > 4) { a40 = GGML_F32_VEC_LOAD(C + 4 * N); if constexpr (RN == 2) a41 = GGML_F32_VEC_LOAD(C + 4 * N + KN); }
+        if constexpr (RM > 5) { a50 = GGML_F32_VEC_LOAD(C + 5 * N); if constexpr (RN == 2) a51 = GGML_F32_VEC_LOAD(C + 5 * N + KN); }
+
+        for (int64_t kk = 0; kk < K; kk++) {
+            const GGML_F32_VEC b0 = GGML_F32_VEC_LOAD(B + kk * N);
+            GGML_F32_VEC b1{};
+            if constexpr (RN == 2) b1 = GGML_F32_VEC_LOAD(B + kk * N + KN);
+            { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[0 * K + kk]); a00 = GGML_F32_VEC_FMA(a00, b0, p); if constexpr (RN == 2) a01 = GGML_F32_VEC_FMA(a01, b1, p); }
+            if constexpr (RM > 1) { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[1 * K + kk]); a10 = GGML_F32_VEC_FMA(a10, b0, p); if constexpr (RN == 2) a11 = GGML_F32_VEC_FMA(a11, b1, p); }
+            if constexpr (RM > 2) { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[2 * K + kk]); a20 = GGML_F32_VEC_FMA(a20, b0, p); if constexpr (RN == 2) a21 = GGML_F32_VEC_FMA(a21, b1, p); }
+            if constexpr (RM > 3) { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[3 * K + kk]); a30 = GGML_F32_VEC_FMA(a30, b0, p); if constexpr (RN == 2) a31 = GGML_F32_VEC_FMA(a31, b1, p); }
+            if constexpr (RM > 4) { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[4 * K + kk]); a40 = GGML_F32_VEC_FMA(a40, b0, p); if constexpr (RN == 2) a41 = GGML_F32_VEC_FMA(a41, b1, p); }
+            if constexpr (RM > 5) { const GGML_F32_VEC p = GGML_F32_VEC_SET1(A[5 * K + kk]); a50 = GGML_F32_VEC_FMA(a50, b0, p); if constexpr (RN == 2) a51 = GGML_F32_VEC_FMA(a51, b1, p); }
+        }
+
+        GGML_F32_VEC_STORE(C + 0 * N, a00); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 0 * N + KN, a01);
+        if constexpr (RM > 1) { GGML_F32_VEC_STORE(C + 1 * N, a10); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 1 * N + KN, a11); }
+        if constexpr (RM > 2) { GGML_F32_VEC_STORE(C + 2 * N, a20); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 2 * N + KN, a21); }
+        if constexpr (RM > 3) { GGML_F32_VEC_STORE(C + 3 * N, a30); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 3 * N + KN, a31); }
+        if constexpr (RM > 4) { GGML_F32_VEC_STORE(C + 4 * N, a40); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 4 * N + KN, a41); }
+        if constexpr (RM > 5) { GGML_F32_VEC_STORE(C + 5 * N, a50); if constexpr (RN == 2) GGML_F32_VEC_STORE(C + 5 * N + KN, a51); }
+        return;
+    }
+#endif
+
     GGML_F32_VEC acc[RM][RN];
     for (int64_t i = 0; i < RM; i++) {
         for (int r = 0; r < RN; r++) {
