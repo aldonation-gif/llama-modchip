@@ -940,7 +940,7 @@ index 3fc319a7dcb0c1818a822e5d8bc5bfca8507e2b6..0c9de9a185b09145c165489f9232f0d1
  // tokenizer and input processing utils
  //
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index dd17355d53d53e46b642d76d785a3412e4c285ae..4395e8340b6ec6d63e262e1d027b2b0c95878d7c 100644
+index df2b2c4c3462637cbc5592b80664091425d83ca8..7abf1c5ef30d22775d3fbb4248c0d602a9920016 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1825,6 +1825,19 @@ private:

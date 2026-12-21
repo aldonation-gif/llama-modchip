@@ -595,12 +595,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         // modchip: see mix_views_enabled; control() and norm_rms() copy a strided view on their non-fused paths
         const bool mix_views = layer_on_cpu && modchip_ink2::mix_views_enabled();
-        for (int j = 0; j < 3; ++j) {
-            if (mixed->ne[0] == n_embd && mixed->ne[1] != n_embd) {
-                ggml_tensor * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
+        if (mixed->ne[0] == n_embd && mixed->ne[1] != n_embd) {
+            // SWA layers mix one input: one view (or copy) shared by Q, K and V, as upstream does below
+            const int n_inputs = is_swa ? 1 : 3;
+            for (int j = 0; j < n_inputs; ++j) {
+                ggml_tensor * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
                 inputs[j] = (n_tokens == 1 || mix_views) ? v : ggml_cont(ctx0, v);
-            } else {
-                inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+            }
+            if (is_swa) {
+                inputs[1] = inputs[2] = inputs[0];
+            }
+        } else if (is_swa) {
+            inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], j*mixed->nb[0])), n_embd, n_tokens);
             }
         }
     }

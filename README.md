@@ -339,11 +339,11 @@ llama-modchip/
 ├── release_manifest.json                      # Canonical Manifest (v4.2.0 artifacts, ABI 41..45 & 143, SHA-256s, benchmark links)
 ├── README.md / ARCHITECTURE.md / FAQ.md       # Overview, Systems Architecture & Engineering FAQ
 ├── RELEASE_NOTES.md                           # v4.2.0 & Historical Release Notes
-├── llama.cpp/                                 # Engine source: llama.cpp b13500 (f35cbcac1) + llama-modchip v4.2.0 (multi-node RPC cluster included) + this fork, plain files
+├── llama.cpp/                                 # Engine source: llama.cpp b13564 (d106dbe71) + llama-modchip v4.2.0 (multi-node RPC cluster included) + this fork, plain files
 ├── patches/                                   # The same tree as layers (scripts/fork_patches.py check|export)
 │   ├── llama-modchip-v4.2.0.patch             # llama-modchip v4.2.0 onto llama.cpp @ 0e66caddc (b13449), byte-identical
 │   ├── modchip-rpc-cluster.patch              # llama-modchip multi-node RPC patch, byte-identical
-│   ├── fork/                                  # series, 0000 upstream b13449 -> b13500, 0001..0005 this fork's changes by area
+│   ├── fork/                                  # series, 0000 upstream b13449 -> b13564, 0001..0005 this fork's changes by area
 │   └── archive/                               # Archived v3.0 to v4.1.0 & superseded additive patches
 ├── scripts/                                   # Builders (build_zen5_llama.sh builds the in-repo llama.cpp/, pins the b13129 UI), preflight checks, GGUF profiler, modchip_cluster.py, chat & readiness
 ├── speculative/                               # RouteCrack 2.0, L1 Micro-Arbiter, HARP Radix, & 3-ISA ASan/UBSan tests
@@ -355,7 +355,7 @@ llama-modchip/
 └── docs/                                      # BENCHMARK_METHODOLOGY.md, MULTI_NODE_CLUSTER.md, model & hardware guides
 ```
 
-The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ f35cbcac1` / `b13500` with llama-modchip v4.2.0 merged in, the multi-node RPC cluster code included; built as it is, no patch applied). [`patches/fork/`](patches/fork/README.md) keeps the same tree as layers (llama-modchip's patches byte-identical, the upstream bump, this fork's changes by area), checked by `scripts/fork_patches.py check`. Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
+The engine source is the plain-file [`llama.cpp/`](llama.cpp/) tree (`ggml-org/llama.cpp @ d106dbe71` / `b13564` with llama-modchip v4.2.0 merged in, the multi-node RPC cluster code included; built as it is, no patch applied). [`patches/fork/`](patches/fork/README.md) keeps the same tree as layers (llama-modchip's patches byte-identical, the upstream bump, this fork's changes by area), checked by `scripts/fork_patches.py check`. Manual source compilation on Linux or macOS (binaries in `workspace/llama.cpp/build/bin`):
 ```bash
 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```

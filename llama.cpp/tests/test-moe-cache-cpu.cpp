@@ -1207,6 +1207,8 @@ static void test_routecrack2_and_cli_wiring() {
 
 int main() {
     llama_backend_init();
+    // the hit/miss/eviction checks start from an empty cache: no MoE cache warmup at load (upstream #35301)
+    set_env_var("LLAMA_MOE_CACHE_WARMUP", "0");
     try {
         test_boot_and_parity_f32_and_q4();
         test_deepseek41_ple_lazy_mode();

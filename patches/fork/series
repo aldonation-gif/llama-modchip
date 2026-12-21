@@ -6,8 +6,8 @@ base 0e66caddc718cfabf35b7c04c4097a8cfa26eb4e
 patches/llama-modchip-v4.2.0.patch
 patches/modchip-rpc-cluster.patch
 
-# upstream 0e66caddc (b13449) -> f35cbcac1 (b13500), merged with llama-modchip
-patches/fork/0000-upstream-f35cbcac.patch
+# upstream 0e66caddc (b13449) -> d106dbe71 (b13564), merged with llama-modchip
+patches/fork/0000-upstream-d106dbe7.patch
 
 # this fork's own changes, one patch per area (scripts/fork_patches.py export writes them)
 patches/fork/0001-cpu-kernels.patch            ggml/src/ggml-cpu/

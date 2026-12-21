@@ -147,7 +147,7 @@ For historical comparison only, `v2.5.x` shipped earlier 3-shard checkpoints usi
 # Install & SHA-256 verify the recommended v4.1.0 100%-standard-ggml DeepSeek-V4-Flash MaxQ-v4 checkpoint (57.99 GiB):
 ./install.sh --preset dsv4-maxq --yes
 
-# Or build the unified llama-modchip v4.2.0 engine from source (in-repo llama.cpp/ tree, llama.cpp b13500 + llama-modchip):
+# Or build the unified llama-modchip v4.2.0 engine from source (in-repo llama.cpp/ tree, llama.cpp b13564 + llama-modchip):
 BUILD_TESTS=1 ./scripts/build_zen5_llama.sh ./workspace/llama.cpp
 ```
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build_zen5_llama.sh — Build the llama-modchip v4.2.0 engine from the in-repo llama.cpp/ source tree
-# Source tree : llama.cpp/ (ggml-org/llama.cpp b13500 @ f35cbcac + llama-modchip v4.2.0 + CPU decode/prefill optimizations)
+# Source tree : llama.cpp/ (ggml-org/llama.cpp b13564 @ d106dbe7 + llama-modchip v4.2.0 + CPU decode/prefill optimizations)
 # Architectures: Qwen4-35B-A3B & Qwen3.8-Flash-Next (qwen4exp), DeepSeek-V4 (deepseek4), Nemotron-3.5 (nemotron_h_moe), Qwen3.5-MoE, Inkling-2-Mini (inkling2)
 # Speculative  : RouteCrack 2.0 (--spec-type routecrack2: MTP / RCPredictor + Two-Zone Suffix + Stockfish-PVS + L1 Micro-Arbiter)
 # Custom Types : GGML_TYPE_FRACTAL_64 = 44 (30 B/64, CPU + Metal GPU), GGML_TYPE_VQ3_64 = 45 (24 B/64, CPU)
@@ -13,8 +13,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LLAMA_SRC="${LLAMA_SRC:-${REPO_ROOT}/llama.cpp}"
 LLAMA_OUT="${1:-${REPO_ROOT}/workspace/llama.cpp}"
 BUILD_DIR="${BUILD_DIR:-${LLAMA_OUT}/build}"
-LLAMA_COMMIT="f35cbcac1201cf73000ad5ad808ee16d8b1e87ed"
-LLAMA_BUILD_NUM="13500"
+LLAMA_COMMIT="d106dbe71754139eb02cee17317ee915e8ffc0cd"
+LLAMA_BUILD_NUM="13564"
 export HF_UI_VERSION="${HF_UI_VERSION:-b13129}"
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"

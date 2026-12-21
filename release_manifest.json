@@ -7,8 +7,8 @@
   "patch_sha256": "9e3863eea061840b843ca96dff3b7c5a2a2fae525e72c67d0c9d97c6a2217d01",
   "patch_series": "patches/fork/series",
   "upstream_llama_cpp": {
-    "commit": "f35cbcac1",
-    "build_number": 13500
+    "commit": "d106dbe71",
+    "build_number": 13564
   },
   "abi_enums": {
     "41": {

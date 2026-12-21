@@ -800,7 +800,7 @@ if [[ "$ENGINE_MODE_EXPLICIT" == "0" ]]; then
             echo " ENGINE INSTALLATION MODE (Linux x86_64 - CPUID matched: ${X86_PREBUILT_ASSET})"
             echo "------------------------------------------------------------------------------"
             echo "  1) Compile the engine from the in-repo llama.cpp/ tree [Recommended, ~5-15 min]"
-            echo "     llama.cpp b13500 + llama-modchip v4.2.0 + the CPU decode/prefill optimizations (needs cmake + g++)."
+            echo "     llama.cpp b13564 + llama-modchip v4.2.0 + the CPU decode/prefill optimizations (needs cmake + g++)."
             echo "  2) Download the precompiled v4.2.0 release binary (${X86_PREBUILT_ASSET}, ~5s)"
             echo "     Upstream release built from the v4.2.0 patch: without the in-repo tree and its optimizations"
             echo "     (static libgomp/libstdc++, GLIBC <= 2.30; zero C++ compiler required)."

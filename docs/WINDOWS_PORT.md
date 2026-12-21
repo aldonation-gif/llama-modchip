@@ -37,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File windows\build_patched_engine.ps1
 powershell -ExecutionPolicy Bypass -File windows\build_patched_engine.ps1 -Cuda
 ```
 
-The script clones `ggml-org/llama.cpp` at **`f35cbcac1`** (`f35cbcac1201cf73000ad5ad808ee16d8b1e87ed`, `b13500`), applies the single unified `llama.cpp/` tree (which includes `vq3_codebook.h` for `FRACTAL_64 = 44` / `VQ3_64 = 45`, `RouteCrack 2.0` + `RouteCrack 2.0 L1 Micro-Arbiter` headers in `common/`, `rc_harp_radix.h` in `tools/server/`, Quantized Split-KV Decode, 0-GPU CPU-RAM MoE Cache `--moe-cache-cpu-mib`, `qwen4exp` + `deepseek4` + `nemotron_h_moe` + `inkling2` support, and Windows x64 portability guards), and builds a statically linked `windows/bin-modchip/llama-server.exe`.
+The script clones `ggml-org/llama.cpp` at **`d106dbe71`** (`d106dbe71754139eb02cee17317ee915e8ffc0cd`, `b13564`), applies the single unified `llama.cpp/` tree (which includes `vq3_codebook.h` for `FRACTAL_64 = 44` / `VQ3_64 = 45`, `RouteCrack 2.0` + `RouteCrack 2.0 L1 Micro-Arbiter` headers in `common/`, `rc_harp_radix.h` in `tools/server/`, Quantized Split-KV Decode, 0-GPU CPU-RAM MoE Cache `--moe-cache-cpu-mib`, `qwen4exp` + `deepseek4` + `nemotron_h_moe` + `inkling2` support, and Windows x64 portability guards), and builds a statically linked `windows/bin-modchip/llama-server.exe`.
 
 Key flags: `-DGGML_NATIVE=ON -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static -Wl,--stack,16777216" -D_WIN32_WINNT=0x0A00`.
 

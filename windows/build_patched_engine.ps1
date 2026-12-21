@@ -10,7 +10,7 @@
 )
 
 # Builds the llama-modchip v4.2.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA) from the in-repo llama.cpp\ tree
-# (llama.cpp b13500 @ f35cbcac1 + llama-modchip v4.2.0 + CPU decode/prefill optimizations).
+# (llama.cpp b13564 @ d106dbe71 + llama-modchip v4.2.0 + CPU decode/prefill optimizations).
 # Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
 #   - GGML_TYPE_Q2_0       = 42 (upstream 18 B/64 untouched)
 #   - GGML_TYPE_F8_E4M3    = 43 (upstream untouched)
@@ -23,8 +23,8 @@ $WindowsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = Split-Path -Parent $WindowsDir
 if (-not $SrcRoot) { $SrcRoot = Join-Path $RepoRoot "workspace" }
 
-$BaseCommit = "f35cbcac1201cf73000ad5ad808ee16d8b1e87ed"
-$BuildNum   = "13500"
+$BaseCommit = "d106dbe71754139eb02cee17317ee915e8ffc0cd"
+$BuildNum   = "13564"
 $env:HF_UI_VERSION = "b13129"
 $LlamaDir   = Join-Path $RepoRoot "llama.cpp"
 $OutDir     = if ($Cuda) { Join-Path $WindowsDir "bin-modchip-cuda" } else { Join-Path $WindowsDir "bin-modchip" }
@@ -78,7 +78,7 @@ call "$vcvars" >nul 2>&1
 set "PATH=$cudaRoot\bin;%PATH%"
 set "HF_UI_VERSION=b13129"
 cd /d "$LlamaDir"
-cmake -S "$LlamaDir" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=13500 -DLLAMA_BUILD_COMMIT=$($BaseCommit.Substring(0, 9)) -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
+cmake -S "$LlamaDir" -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=13564 -DLLAMA_BUILD_COMMIT=$($BaseCommit.Substring(0, 9)) -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
 if errorlevel 1 exit /b 1
 cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench llama-perplexity llama-quantize
 "@
@@ -123,7 +123,7 @@ cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench l
         Write-Host "[*] Configuring ..." -ForegroundColor Cyan
         & cmake -S $LlamaDir -B $BuildDir -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DLLAMA_BUILD_NUMBER=13500 `
+            -DLLAMA_BUILD_NUMBER=13564 `
             -DLLAMA_BUILD_COMMIT=$($BaseCommit.Substring(0, 9)) `
             @mingwIsaArgs `
             -DGGML_OPENMP=OFF `
