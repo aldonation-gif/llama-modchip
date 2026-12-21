@@ -7,7 +7,7 @@ High-throughput CPU and hybrid inference for 3B to 763B Sparse Mixture-of-Expert
 [![Release](https://img.shields.io/badge/release-v4.2.0-3fb950?style=flat-square)](https://github.com/synchopate/llama-modchip/releases/tag/v4.2.0)
 [![License](https://img.shields.io/badge/license-Apache%202.0-58a6ff?style=flat-square)](LICENSE)
 [![Technical Paper PDF](https://img.shields.io/badge/paper-technical%20PDF-b31b1b?style=flat-square)](paper/llama-modchip-paper.pdf)
-[![HF Fleet](https://img.shields.io/badge/Hugging%20Face-MaxQ%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-zero-gpu-frontier-fleet-v311-6afb6e2d63dfd573b4b1a95f)
+[![HF Fleet](https://img.shields.io/badge/Hugging%20Face-MaxQ%20Fleet-ffcc00?style=flat-square)](https://huggingface.co/collections/Synchopate/maxq-cpu-frontier-fleet-v420-6afb6e2d63dfd573b4b1a95f)
 
 [**Quickstart**](#quickstart) · [**Models & RAM Tiers**](#presets) · [**Benchmarks**](#empirical-signal-fidelity-and-end-to-end-benchmarks) · [**What Is New**](#what-is-new) · [**Multi-Node Cluster**](docs/MULTI_NODE_CLUSTER.md) · [**Hardware**](#supported-chips-and-processor-specific-optimizations) · [**Leaderboard**](#community-cpu-and-hybrid-leaderboard) · [**FAQ**](FAQ.md)
 
@@ -27,6 +27,16 @@ High-throughput CPU and hybrid inference for 3B to 763B Sparse Mixture-of-Expert
 </table>
 
 </div>
+
+---
+
+## TL;DR
+
+`llama-modchip` (`v4.2.0`, Apache 2.0) is a set of C/C++ runtime optimizations and prebuilt portable binaries layered onto `ggml-org/llama.cpp` (`0e66caddc` / `b13449`) to run 3B to 763B Sparse Mixture-of-Experts models on standard 16 to 64 GB CPU and hybrid workstations without requiring datacenter GPUs. Every release publishes reproducible SHA-256 verified binaries, raw JSON benchmark logs, a technical paper ([PDF](paper/llama-modchip-paper.pdf)), and full methodology ([`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md)). For the companion continual-learning research track by Paolo Colombo, see [synchopate/darwin-ood454-scorecard](https://github.com/synchopate/darwin-ood454-scorecard), the drop-in frozen release [Darwin Reverse Engineering (Frozen)](https://huggingface.co/Synchopate/Darwin-Reverse-Engineering-Frozen-GGUF) (`18.20 GiB`, zero runtime hooks), and the [working Google Colab notebook](https://colab.research.google.com/github/synchopate/llama-modchip/blob/main/notebooks/darwin_re_frozen_colab.ipynb).
+
+- **Who this is for:** Engineers, researchers, and local-AI users running 16 to 64 GB laptops, desktops, Mac Studios, or small LAN clusters who want single-user interactive speeds on 30B to 763B open-weight MoE models with zero GPU or modest VRAM.
+- **Who this is NOT for:** High-concurrency multi-user production APIs (GPU clusters remain far better for batched serving) or workflows that cannot accept any quantization error relative to BF16.
+- **Honest trade-offs and limits:** Sub-2.5-bit compression trades measurable perplexity and KL divergence for memory fit (we report exact blind PPL, KLD, and greedy SHA-256 parity alongside every speed number); the 763B NVMe MoE cache requires 1 to 2 turns to warm up before reaching steady-state hit rates (`94%` to `95.5%`); and all headline throughput figures are single-user (`-np 1`) measurements on a 16-core AMD Zen 5 CPU.
 
 ---
 
@@ -120,28 +130,12 @@ Each row targets a specific host memory tier at 32K context with zero swap on a 
 | **64 GB** *(NVMe Cache)* | **`DeepSeek-V4.1-Flash-1214` (`763.2B`)** | `213.45 GiB` (9 shards) | `59.08` to `61.57 GiB` (`0 B` swap) | `5.87` RC2 / `6.44` DSpark (`8.16` peak) | Standard GGUF with `--moe-cache-cpu-mib` + `O_DIRECT` |
 | **64 GB** | **[`Qwen3.8-MaxQ-64GB`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF)** | `53.99 GiB` | `48.35 GiB` (`<= 60` cap) | `15.64` avg / `22.00` code tok/s | Standard GGUF with zero-copy repacking |
 | **64 GB** | **[`DeepSeek-V4-MaxQ-v4`](https://huggingface.co/Synchopate/DeepSeek-V4-Flash-0731-MaxQ-v4-64GB-CPU-GGUF)** | `57.99 GiB` | `~60.5 GiB` working set | `7.79` avg / `12.31` code tok/s | Standard types; needs `modchip` bias loader |
-| **64 GB** *(Opt-In)* | **[`Nemotron-120B-MaxQ-64GB`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated-GGUF)** | `54.27 GiB` + vision/MTP | `64.1 GiB` at `256K` ctx | `9.8` to `14.7` tok/s | Standard GGUF; `v4.2.0` includes baked EOS/EOM pinning |
 | **32 GB** | **[`Qwen3.8-MaxQ-32GB`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-32GB-GGUF)** | `35.71 GiB` (lazy PLE) | `28.26 GiB` (`<= 28.5` cap) | `14.58` avg / `15.31` code tok/s | NVMe `mmap` PLE with `modchip` bias loader |
 | **16 GB** | **[`Nemotron-30B-MaxQ-16GB`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB-GGUF)** / `VQ3-64` | `13.30` to `14.36 GiB` | `~15.0` to `17.3 GiB` | `22.64` base / `28.20` speculative | `MaxQ-16GB` standard GGUF; `VQ3-64` uses slot `45` |
 | **16–32 GB** | **[`Inkling-2-Mini Monza-RS v3`](https://huggingface.co/Synchopate/Inkling-2-Mini-Monza-RS-v3-GGUF)** | `14.34 GiB` | Fits `24 GB` Mac / `32 GB` PC | `227.4` prefill / `13.87` decode | Standard GGUF; Apache 2.0 (`--preset monza`) |
+| **24-32 GB** | **[`Darwin Reverse Engineering (Frozen)`](https://huggingface.co/Synchopate/Darwin-Reverse-Engineering-Frozen-GGUF)** | `18.20 GiB` | Fits `24-32 GB` CPU / Mac | `133.8` prefill / `11-12` agg (`-np 2`) | 100% Standard GGUF (`0` hooks; `36/36` Gen, `15/21` OOD-454 discordant, `12/21` Pass 1; [Colab notebook](https://colab.research.google.com/github/synchopate/llama-modchip/blob/main/notebooks/darwin_re_frozen_colab.ipynb)) |
 | **24–64 GB** | **[`Synchopate-Qwen4-35B-A3B`](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-GGUF)** | `16.3` to `49.1 GB` | `18.52` to `38.49 GiB` | `17.06` to `28.25` tok/s | Standard GGUF (`Q8-Smart`, `AllInOne`, `SignedQ2_0`) |
 | **8 GB+** | **[`baidu/Unlimited-SVG MaxQ`](https://huggingface.co/Synchopate/Unlimited-SVG-GGUF)** | `2.22 GiB` + vision | `4.83` to `5.58 GiB` | `85.0` to `100.3` tok/s | Standard GGUF; MIT (`--preset unlimited-svg`) |
-
-<details>
-<summary><b>Opt-In Alignment &amp; Refusal-Geometry Research Variants (Authorized Security Evaluation Only)</b></summary>
-<br/>
-
-> [!CAUTION]
-> **Responsible-Use Disclaimer:** Optional abliterated research checkpoints (`qwen38-64gb-ablit`, `qwen38-32gb-ablit`, `nemotron-ablit`, and `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated`) remove upstream safety refusal directions and cannot be relied upon for content moderation. `./install.sh` requires explicit `[y/N]` confirmation (or `--accept-abliterated` in `--yes` mode) before downloading `*-ablit` presets. Reserve these builds for authorized security research, red-team auditing, CTF, and code auditing.
-
-| Opt-In Preset | Checkpoint & Verified Scope | Disk Size | Delta vs. Aligned Twin | Peak Memory |
-| :--- | :--- | :---: | :--- | :---: |
-| Direct HF download (`100%` std `ggml`) | [`NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated-GGUF) (black-box cyber-security & bilingual IT/EN anti-refusal calibration vs. matched control; `8/8` `Reasoning-8` @ `medium_effort=true`) | `54.27 GiB` + `0.90 GiB` `mmproj` + `2.11 GiB` `MTP` | `0.2525` paired WT2 KLD vs `128.5 GB Q8_0` (`85.7%` top-1) | `64.1 GiB` `VmRSS` (`256K` + `mmproj` + `MTP`, `0` swap) |
-| `--preset qwen38-64gb-ablit` | [`Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-GGUF) (late-layer refusal projection + `blk.48` MTP sync; `0/100` refusals at `0.0818` KLD) | `53.99 GiB` (`57,969,748,352 B`) | `1,058` trunk tensors bit-identical to `MaxQ-64GB`; shares `10.73 GiB` PLE | `46.34 GiB` (`RssAnon = 2.31 GiB`) |
-| `--preset qwen38-32gb-ablit` | [`Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated`](https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated-GGUF) (aligned ConeCollapse bias + `blk.48` MTP sync; use `--temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 0.2 --repeat-penalty 1.05`) | `35.71 GiB` (`38,341,683,424 B`) | `1,095` trunk tensors bit-identical to `MaxQ-32GB`; shares `10.73 GiB` PLE | `28.40 GiB <= 28.5 GiB` |
-| `--preset nemotron-ablit` | [`NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64`](https://huggingface.co/Synchopate/NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64-CPU-GGUF) (`types 44/45` CPU-Turbo) | `13.30 GiB` (`14,282,559,488 B`) | `76` edited / `325` copied (`0.0308 nats` KLD vs `VQ3-64`) | `14.3–16.0 GiB` |
-
-</details>
 
 <details>
 <summary><b>Pinned Fleet GGUF, Binary &amp; Patch `SHA-256` Checksums (`./modchip checksums`)</b></summary>
@@ -150,10 +144,8 @@ Each row targets a specific host memory tier at 32K context with zero swap on a 
 ```text
 # 32 GB & 64 GB Tiers: Qwen3.8-Flash-Next-MaxQ
 f2b8bc79acb4b4d79033acd91c9c360ba96da92cd5841512befc450e15f4786f  Qwen3.8-Flash-Next-MaxQ-64GB-00001-of-00002.gguf (46,449,692,736 B)
-1dac27e81a3a73dcec21edea78f224eb48393a726e3f9ee7676c603d3174e82f  Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-00001-of-00002.gguf (46,449,692,736 B)
 06cb65f9cf6e510cd16500ca1719701a0ffa13dcaa4c4d0cc135e4f2071a8b4d  Qwen3.8-Flash-Next-MaxQ-32GB-00001-of-00002.gguf (26,821,627,808 B)
-09b54c335505f9f609415dbc774868ad5ae188f17e873dead3ec743ec84e1009  Qwen3.8-Flash-Next-MaxQ-32GB-Abliterated-00001-of-00002.gguf (26,821,627,808 B)
-86b79714867743ddf5911ee7dff2717ae275f870551d86469cbdbf026c6b552e  Qwen3.8-Flash-Next-MaxQ-{64GB,32GB}[-Abliterated]-00002-of-00002.gguf (11,520,055,616 B)
+86b79714867743ddf5911ee7dff2717ae275f870551d86469cbdbf026c6b552e  Qwen3.8-Flash-Next-MaxQ-{64GB,32GB}-00002-of-00002.gguf (11,520,055,616 B)
 ef2af1d6aa8a22740c7252bc7ce40c5c2f1249aa8d9c8499a4d4572c3cfdf9df  mmproj-Qwen3.8-Flash-Next-BF16.gguf (907,542,880 B)
 
 # 64 GB Tier: DeepSeek-V4-Flash-0731-MaxQ-v4 (284B)
@@ -161,19 +153,14 @@ ef2af1d6aa8a22740c7252bc7ce40c5c2f1249aa8d9c8499a4d4572c3cfdf9df  mmproj-Qwen3.8
 5d85c740992b70395da5c3e4a856b3fad6ef725271722c8d837b35befe28330d  DeepSeek-V4-Flash-0731-MaxQ-v4-00002-of-00003.gguf (35,543,586,816 B)
 a8654d4d5fedf748d6f2b6404a8b7f9e19435a8aa8e2bb97ce9a66bc012c0f3a  DeepSeek-V4-Flash-0731-MaxQ-v4-00003-of-00003.gguf (26,721,192,096 B)
 
-# 64 GB Tier (Multimodal · Opt-In Security): NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated
-8b04cb21118fe03e871e1f44cc9a2f565285c351836f5cfd833060c57c015e18  NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-MaxQ-64GB-Abliterated.gguf (58,272,927,776 B · 54.27 GiB)
-5687736375f1056b25441f07293ad043107fe8418ed62795da8cae1e61f0aa88  mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf (966,925,568 B · 0.90 GiB)
-a4d0dcda6a81636e796f1acb58bbd1fa2d56502be48debc4dea3953c95c9b0a7  mtp-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf (2,270,017,280 B · 2.11 GiB)
-
 # 16 GB Tier: NVIDIA-Nemotron-3.5-30B-A3B
 26b884d70a52046a7198c4e01cac397af8bf44584b04cdcf59f896145587db67  NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB.gguf (14,382,336,640 B · 100% std ggml)
 04a460cdd831002d80b2f47ec5d70e7a92227abcf0a57f31ad73fe0bd50e711f  NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf (14,282,559,040 B · types 44/45)
 3a3a09eac29b5906397ca6a93d2ff0f566fca0bdd365294d067aeb5d0ebf4a1b  NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64.gguf (15,420,034,624 B · type 44)
-75da8372f3896bfacd103f3cb85bf22b729d39cb1efce82fb3c838ab2af53e57  NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf (14,282,559,488 B · types 44/45)
 
-# Looped-MoE Reasoning: Inkling-2-Mini Monza-RS v3 (Apache 2.0)
+# Looped-MoE Reasoning: Inkling-2-Mini Monza-RS v3 & Darwin Reverse Engineering (Frozen) (Apache 2.0)
 5f1df36927b56d761ede5359c1212d8443cee8330269062c0a0a3c96ed616038  Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf (15,398,405,888 B · 100% std ggml)
+2053c652f7a730eda46de88649a4024941fbe3b67c8f9bdc102a0b0c459f7767  Darwin-Reverse-Engineering-Frozen.gguf (19,538,982,272 B · 100% std ggml, 0 hooks)
 
 # Synchopate Qwen4-35B-A3B Lineup (Live Post-Dec-7 MTP Update: AllInOne, Modular, --ple Engrams, Vision mmproj)
 394541f95be770527871c91d8b4a802410bfccd8c93671a759abc966fab35ad3  Synchopate-Qwen4-35B-A3B-Q8-Smart-AllInOne.gguf
@@ -391,6 +378,6 @@ On Windows (MinGW-w64 + CMake + Ninja, binaries in `windows/bin-modchip`):
 
 <div align="center">
 
-**[Benchmark Methodology (`docs/BENCHMARK_METHODOLOGY.md`)](docs/BENCHMARK_METHODOLOGY.md)** · **[Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md)** · **[Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md)** · **[Hardware Matrix (`docs/HARDWARE_OPTIMIZATIONS.md`)](docs/HARDWARE_OPTIMIZATIONS.md)** · **[FAQ (`FAQ.md`)](FAQ.md)**
+**[Benchmark Methodology (`docs/BENCHMARK_METHODOLOGY.md`)](docs/BENCHMARK_METHODOLOGY.md)** · **[Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md)** · **[Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md)** · **[Hardware Matrix (`docs/HARDWARE_OPTIMIZATIONS.md`)](docs/HARDWARE_OPTIMIZATIONS.md)** · **[Security Policy (`SECURITY.md`)](SECURITY.md)** · **[Opt-In Security Models](docs/OPT_IN_SECURITY_MODELS.md)** · **[FAQ (`FAQ.md`)](FAQ.md)** · **[Darwin OOD-454 Scorecard](https://github.com/synchopate/darwin-ood454-scorecard)**
 
 </div>

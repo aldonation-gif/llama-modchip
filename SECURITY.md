@@ -41,12 +41,12 @@ systems or data that are not yours.
 This project is maintained by a single developer and releases frequently.
 Security fixes are made on `main` and shipped in the next release; only the
 **latest release** is supported. Older releases do not receive backported
-security fixes — please upgrade before reporting, and check whether the
+security fixes. Please upgrade before reporting, and check whether the
 problem still reproduces on the latest release or current `main`.
 
 ## Scope
 
-In scope — code and artifacts shipped by this repository, including:
+In scope: code and artifacts shipped by this repository, including:
 
 - the installer and CLI (`install.sh`, `modchip`) and the start scripts they
   generate;
@@ -61,7 +61,7 @@ In scope — code and artifacts shipped by this repository, including:
 Out of scope:
 
 - vulnerabilities in upstream llama.cpp/ggml or in third-party model weights
-  themselves — please report those to the respective upstream project. If
+  themselves. Please report those to the respective upstream project. If
   llama-modchip's integration *exposes or worsens* an upstream issue, that
   integration problem is in scope here;
 - model output content, including the documented opt-in "abliterated"
@@ -77,7 +77,7 @@ and it will be triaged.
 
 This is a single-maintainer project, so responses are **best effort**: there
 is no guaranteed acknowledgement or fix timeline. Reports are read and
-acknowledged as soon as practical — normally within a few days, but travel,
+acknowledged as soon as practical, normally within a few days, but travel,
 work, and release work can make it longer. A lack of immediate reply does not
 mean the report was ignored.
 
@@ -85,3 +85,7 @@ Please allow reasonable time for a fix to be prepared and released before any
 public disclosure, and coordinate the disclosure timing through the advisory
 thread. Fixes are announced in the release notes (and a GitHub security
 advisory where appropriate), with credit to the reporter if they wish.
+
+## Repository history
+
+Prior to `v4.2.0`, git history underwent a one-time hygiene cleanup to redact local lab filesystem paths and hostnames that had appeared in early benchmark logs and commit metadata. No source code, benchmarks, or release artifacts were hidden, and from `v4.2.0` onward repository history is strictly append-only with pinned release tags and CI preflight checks on every push.
